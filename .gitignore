@@ -1,0 +1,52 @@
+# ---- build output
+/target/
+
+# ---- private: notes, AI instructions, ideas (stay on this machine, never pushed)
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.claude/
+.cursor/
+.aider*
+/private/
+/notes/
+/ideas/
+*.private.*
+*.local.md
+/docs/DESIGN-PROMPT.md
+
+# ---- your own projects and mods (they hold your paths and firmware names)
+*.mpsde
+!/examples/*.mpsde
+mpsde-mods/
+/projects/
+
+# ---- Microchip installers and tools: their licenses do not allow redistributing them
+MPLABX-v*
+xc-dsc-v*
+xc16-v*
+xc8-v*
+xc32-v*
+*.run
+*.dmg
+/microchip/
+
+# ---- MDB and debugger logs (they contain your paths and the probe's serial number)
+defmplabxtrace.log*
+MPLABXLog.xml*
+*.log
+
+# ---- firmware build products
+*.elf
+*.hex
+*.map
+
+# ---- editors and OS
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
+*~
+.env
+.env.*

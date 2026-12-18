@@ -1,0 +1,24 @@
+# MPSDE project. Relative paths are relative to this file: put it in your firmware folder.
+# MDB, the compiler and the device pack are found automatically; [paths] overrides them.
+name = "my-board"
+pic = ""                      # your chip, e.g. "dsPIC33CK256MP508" or "PIC24FJ128GA010"
+
+[tool]
+hwtool = "pickit5"            # pickit5, pickit4, icd5, snap, sim, ... (anything MDB's Hwtool takes)
+power_target = false          # true: the debug probe powers the board
+voltage = 3.3                 # volts, only used when power_target = true
+# complex_breakpoints = 3     # optional: from the datasheet ("Three Complex, Five Simple Breakpoints")
+# simple_breakpoints = 5
+
+[build]
+command = ""                  # e.g. "make debug" or "./build.sh debug"; runs in this file's folder
+elf = ""                      # e.g. "build/debug/app.elf"
+source_root = "."             # the folder the compiler ran in
+# defines = ["MY_FLAG=1"]     # -D macros of the build, for greying inactive #if branches
+
+# [mdb_options]               # more MDB tool options, sent as `set <key> <value>`
+# "programoptions.pgmspeed" = "Med"
+
+# [paths]                     # only when automatic detection picks the wrong thing
+# mdb = "/opt/microchip/mplabx/v6.xx/mplab_platform/bin/mdb.sh"
+# toolchain_bin = "/opt/microchip/xc-dsc/v3.xx/bin"
