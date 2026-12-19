@@ -341,11 +341,15 @@ fn newest(dir: &Path) -> Option<PathBuf> {
         .max_by_key(|p| version_key(&p.file_name().unwrap().to_string_lossy()))
 }
 
+// MDB from an MPLAB X install, from a trimmed MDB-only tree (<root>/mdb/vX/bin/mdb), or `mdb`
+// on PATH.
 pub fn find_mdb() -> Option<PathBuf> {
-    microchip_roots().iter().find_map(|root| {
-        let p = newest(&root.join("mplabx"))?.join("mplab_platform/bin/mdb.sh");
-        p.exists().then_some(p)
-    })
+    let roots = microchip_roots();
+    roots
+        .iter()
+        .find_map(|root| Some(newest(&root.join("mplabx"))?.join("mplab_platform/bin/mdb.sh")).filter(|p| p.exists()))
+        .or_else(|| roots.iter().find_map(|root| Some(newest(&root.join("mdb"))?.join("bin/mdb")).filter(|p| exe_exists(p))))
+        .or_else(|| on_path("mdb"))
 }
 
 // The newest installed compiler for the family (any compiler when the chip is not set yet), as
@@ -383,7 +387,8 @@ fn pack_version(dir: &Path) -> Vec<u32> {
 pub fn installed_packs(mdb: Option<&Path>) -> Vec<PathBuf> {
     let mut nested: Vec<PathBuf> = Vec::new();
     let mut flat: Vec<PathBuf> = Vec::new();
-    if let Some(m) = mdb.and_then(|m| m.ancestors().nth(3)) {
+    // the packs of the install MDB belongs to: the folder above it that has packs/
+    if let Some(m) = mdb.and_then(|m| m.canonicalize().ok()).and_then(|m| m.ancestors().find(|a| a.join("packs/Microchip").is_dir()).map(Path::to_path_buf)) {
         nested.push(m.join("packs/Microchip"));
     }
     for root in microchip_roots() {

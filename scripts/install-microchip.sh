@@ -25,6 +25,8 @@ case "$(uname -s)" in
     Linux) OS=linux; ROOT="${MPSDE_MICROCHIP_DIR:-/opt/microchip}" ;;
     *) echo "MPSDE runs on macOS and Linux; on $(uname -s) use Microchip's installers directly." >&2; exit 1 ;;
 esac
+# a user-local install (no root) lives in ~/microchip; MPSDE looks there too
+if [ -z "${MPSDE_MICROCHIP_DIR:-}" ] && [ ! -d "$ROOT" ] && [ -d "$HOME/microchip" ]; then ROOT="$HOME/microchip"; fi
 
 say() { printf '\n== %s\n' "$*"; }
 
@@ -39,6 +41,11 @@ check() {
     local ok=1 x mdb tc=""
     x="$(newest "$ROOT/mplabx")"
     mdb="${x:+$x/mplab_platform/bin/mdb.sh}"
+    if [ -z "$mdb" ] || [ ! -x "$mdb" ]; then
+        x="$(newest "$ROOT/mdb")"
+        mdb="${x:+$x/bin/mdb}"
+        [ -n "$mdb" ] && [ -x "$mdb" ] || mdb="$(command -v mdb || true)"
+    fi
     if [ -n "$mdb" ] && [ -x "$mdb" ]; then echo "  MDB:      $mdb"; else echo "  MDB:      not found (install MPLAB X IDE)"; ok=0; fi
     for c in xc8 xc16 xc-dsc xc32; do
         x="$(newest "$ROOT/$c")"

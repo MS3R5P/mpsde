@@ -114,7 +114,8 @@ header = "syslog.h"
 # sfr_linker_script, device_edc
 ```
 
-Found automatically: the newest MPLAB X (`mdb.sh`), the newest compiler for the chip's family,
+Found automatically: the newest MPLAB X (`mdb.sh`), or else an MDB-only tree
+(`<install folder>/mdb/vX/bin/mdb`) or `mdb` on your PATH; the newest compiler for the chip's family,
 and the newest device pack that has the chip (in MPLAB X's packs, `~/.mchp_packs` and
 `<install folder>/packs`). The device header, the linker script and the EDC file come from that
 pack.
@@ -132,6 +133,15 @@ mpsde check path/to/your.mpsde
 prints what MPSDE finds for the project without opening a window or starting MDB: the chip
 family, compiler, `nm`/`readelf`, MDB, pack, device header, SFRs, the ELF's symbols and variables,
 and which `#if` lines it greys. Start here when something is not found.
+
+```bash
+mpsde check path/to/your.mpsde --sim
+```
+
+runs the project on MDB's simulator with the same code the window uses: it programs the ELF,
+stops at `main`, steps over two lines, reads every global, writes a 16-bit value, a bitfield and a
+byte and reads them back, reads memory and `PORTA`, and resets. It needs MDB and the chip's device
+pack (MDB reads its own pack folder; it did not accept symlinked pack folders when tested).
 
 Power: connecting always sends `set poweroptions.powerenable false` unless `power_target` is on;
 then it sends `set voltagevalue <V>` and `set poweroptions.powerenable true`. The toolbar shows a

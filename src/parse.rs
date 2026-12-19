@@ -48,7 +48,8 @@ pub struct Fed {
 
 impl StreamParser {
     pub fn feed(&mut self, raw: &str) -> Fed {
-        let line = clean(raw);
+        // MDB's prompt can land at the end of a run-state line too: "Stop at>", "file:main.c>"
+        let line = clean(raw).trim_end_matches('>');
         let mut events = Vec::new();
 
         if let Some(stop) = self.stop.as_mut() {

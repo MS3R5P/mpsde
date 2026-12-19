@@ -290,7 +290,7 @@ impl Gui {
             egui::Grid::new("paths").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 let p = &mut draft.paths;
                 let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
-                opt_field(ui, "mdb.sh", &mut p.mdb, &shown(&cfg.mdb));
+                opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
                 opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
                 opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
                 opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));

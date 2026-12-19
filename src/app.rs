@@ -595,10 +595,12 @@ impl App {
                 // "Target device X found." means connected; the tool's version table can say
                 // "BLE version ....Query failed" even then, so it is not read for errors.
                 let found = lines.iter().any(|l| l.starts_with("Target device") && l.ends_with(" found.") && !l.contains("not found"));
+                // "W0107-SIM: ... Error Interrupt may not be supported" is a warning, not a failure
+                let warning = |l: &str| l.len() > 6 && l.starts_with('W') && l[1..5].bytes().all(|b| b.is_ascii_digit()) && l.as_bytes()[5] == b'-';
                 let failed = !found
-                    && lines.iter().any(|l| {
+                    && lines.iter().filter(|l| !warning(l.trim_start())).any(|l| {
                         let l = l.to_lowercase();
-                        !l.contains("....") && (l.contains("failed") || l.contains("unable") || l.contains("error") || l.contains("not found"))
+                        !l.contains("....") && (l.contains("failed") || l.contains("unable") || l.contains("error") || l.contains("not found") || l.contains("device must be set"))
                     });
                 if failed {
                     self.status = format!("{cmd} failed, see the console");
@@ -630,11 +632,15 @@ impl App {
                 }
             }
             Tag::Reset => self.send("Print /x PC", Tag::Pc),
-            Tag::Pc => {
-                if let Some(pc) = parse::parse_print(lines).ok().and_then(|v| parse::parse_hex(&v)) {
-                    self.on_stop(Stop { address: pc, file: None, line: None });
+            Tag::Pc => match parse::parse_print(lines).ok().and_then(|v| parse::parse_hex(&v)) {
+                Some(pc) => self.on_stop(Stop { address: pc, file: None, line: None }),
+                // MDB has no PC symbol for PIC32: the chip waits at its reset vector, which has no
+                // source line
+                None => {
+                    self.stop = None;
+                    self.refresh();
                 }
-            }
+            },
             Tag::BreakSet(id) => self.on_break_set(id, lines),
             Tag::Backtrace => {
                 self.frames = parse::parse_backtrace(lines);

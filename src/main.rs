@@ -28,6 +28,7 @@ use std::path::PathBuf;
 // mpsde [project.mpsde]   (without one it opens the last project)
 // mpsde mcp                (the MCP server for AI sessions; talks to the open window)
 // mpsde check p.mpsde      (what MPSDE finds for a project: compiler, pack, SFRs, ELF)
+// mpsde check p.mpsde --sim  (the same project debugged on MDB's simulator)
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         mcp::serve_stdio();
@@ -35,10 +36,12 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("check") {
         let Some(p) = std::env::args().nth(2) else {
-            eprintln!("usage: mpsde check project.mpsde");
+            eprintln!("usage: mpsde check project.mpsde [--sim]");
             std::process::exit(2);
         };
-        std::process::exit(check::run(std::path::Path::new(&p)));
+        let sim = std::env::args().skip(3).any(|a| a == "--sim");
+        let p = std::path::Path::new(&p);
+        std::process::exit(if sim { check::sim(p) } else { check::run(p) });
     }
     let project = std::env::args().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
