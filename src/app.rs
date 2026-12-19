@@ -222,7 +222,7 @@ pub struct App {
     elf_seen: Option<(SystemTime, u64)>,
     disk_checked: Instant,
     // the preprocessor run that greys the open file's inactive #if branches
-    cond_job: Option<(PathBuf, std::sync::mpsc::Receiver<cond::Result>)>,
+    pub(crate) cond_job: Option<(PathBuf, std::sync::mpsc::Receiver<cond::Result>)>,
     // the time base of value history (seconds since this project was opened)
     started: Instant,
     next_id: u64,
@@ -305,10 +305,9 @@ impl App {
         self.sfrs.clear();
         self.modules.clear();
         if let Some(h) = self.cfg.sfr_header.clone() {
-            match self.cfg.linker_script().map(|g| device::load_sfrs(&h, &g)) {
-                Some(Ok(s)) => self.sfrs = s,
-                Some(Err(e)) => problems.push(e),
-                None => {}
+            match device::load_sfrs(&h, self.cfg.linker_script().as_deref()) {
+                Ok(s) => self.sfrs = s,
+                Err(e) => problems.push(e),
             }
         }
         self.hw_complex = self.cfg.complex_breakpoints.or_else(|| self.cfg.edc_path().and_then(|p| device::hw_breakpoints(&p)));
@@ -369,12 +368,10 @@ impl App {
         }
     }
 
-    // The flags the build compiles with, as far as the preprocessor cares: the chip and its pack
-    // (from the device header's place in the pack), -D, and every source folder as -I.
+    // The flags the build compiles with, as far as the preprocessor cares: the chip and its pack,
+    // -D, and every source folder as -I.
     fn cond_flags(&self) -> Option<cond::Flags> {
-        let h = self.cfg.sfr_header.as_ref()?;
-        let cpu = h.file_stem()?.to_str()?.strip_prefix('p')?;
-        let mut args = vec![format!("-mcpu={cpu}"), format!("-mdfp={}", h.ancestors().nth(4)?.display())];
+        let mut args = self.cfg.chip_flags()?;
         if self.symbols.absolute.contains("__DEBUG") {
             args.push("-D__DEBUG".into());
         }
@@ -384,10 +381,10 @@ impl App {
             args.push(format!("-I{}", d.path.display()));
             dirs.extend(&d.dirs);
         }
-        Some(cond::Flags { gcc: self.cfg.tool_path("gcc"), args })
+        Some(cond::Flags { gcc: self.cfg.compiler(), args })
     }
 
-    fn poll_cond(&mut self) {
+    pub(crate) fn poll_cond(&mut self) {
         if let Some((path, rx)) = &self.cond_job {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -444,15 +441,15 @@ impl App {
             };
             return;
         }
-        match Symbols::load(&self.cfg.tool_path("nm"), &self.cfg.elf) {
+        match Symbols::load(&self.cfg.binutil("nm"), &self.cfg.elf, self.cfg.family.is_none_or(|f| f.underscore())) {
             Ok(s) => self.symbols = s,
             Err(e) => self.status = format!("nm: {e}"),
         }
-        match LineTable::load(&self.cfg.tool_path("readelf"), &self.cfg.elf, &self.cfg.source_root, &self.sources) {
+        match LineTable::load(&self.cfg.binutil("readelf"), &self.cfg.elf, &self.cfg.source_root, &self.sources) {
             Ok(t) => self.lines = t,
             Err(e) => self.status = format!("readelf: {e}"),
         }
-        match Dwarf::load(&self.cfg.tool_path("readelf"), &self.cfg.elf) {
+        match Dwarf::load(&self.cfg.binutil("readelf"), &self.cfg.elf) {
             Ok(d) => self.dwarf = d,
             Err(e) => self.status = format!("readelf: {e}"),
         }
@@ -651,8 +648,9 @@ impl App {
                 self.set_watch(id, v);
             }
             Tag::WatchMem(id, addr, ty, start) => {
+                let unit = self.unit();
                 let v = parse::parse_x(lines).map(|words| {
-                    let bytes = to_bytes(&words);
+                    let bytes = to_bytes(&words, unit);
                     let expr = self.watches.iter().find(|w| w.id == id).map_or(String::new(), |w| w.expr.clone());
                     self.dwarf.decode(&expr, ty, bytes.get((addr - start) as usize..).unwrap_or(&[]), addr)
                 });
@@ -661,7 +659,7 @@ impl App {
             Tag::EditRead(e) => {
                 let (edit, value) = *e;
                 match parse::parse_x(lines) {
-                    Ok(words) => self.write_words(&edit, value, to_bytes(&words)),
+                    Ok(words) => self.write_words(&edit, value, to_bytes(&words, self.unit())),
                     Err(err) => self.status = format!("edit: cannot read 0x{:x}: {err}", edit.addr),
                 }
             }
@@ -682,7 +680,7 @@ impl App {
             Tag::Sfr(start) => {
                 if let Ok(words) = parse::parse_x(lines) {
                     for (i, w) in words.into_iter().enumerate() {
-                        self.sfr_view.values.insert(start + 2 * i as u32, w);
+                        self.sfr_view.values.insert(start + self.unit() * i as u32, w);
                     }
                 }
             }
@@ -1037,9 +1035,10 @@ impl App {
             // straight from memory: every field, decoded with the ELF's types
             Some((addr, ty)) => {
                 let size = self.dwarf.size_of(ty).clamp(1, MAX_WATCH_BYTES);
-                let start = addr & !1;
-                let words = (addr + size - start).div_ceil(2);
-                self.send_quiet(format!("x /rxh{words} 0x{start:x}"), Tag::WatchMem(w.id, addr, ty, start));
+                let u = self.unit();
+                let start = addr - addr % u;
+                let words = (addr + size - start).div_ceil(u);
+                self.send_quiet(format!("x /rx{}{words} 0x{start:x}", self.unit_letter()), Tag::WatchMem(w.id, addr, ty, start));
             }
             None => self.send_quiet(format!("Print {}", w.expr), Tag::Watch(w.id)),
         }
@@ -1242,19 +1241,21 @@ impl App {
                 return;
             }
         };
-        let (start, words) = edit_span(edit);
-        if edit.bits.is_none() && edit.addr == start && edit.size == words * 2 {
+        let u = self.unit();
+        let (start, words) = edit_span(edit, u);
+        if edit.bits.is_none() && edit.addr == start && edit.size == words * u {
             self.write_words(edit, value, vec![0; edit.size as usize]);
         } else {
-            self.send_quiet(format!("x /rxh{words} 0x{start:x}"), Tag::EditRead(Box::new((edit.clone(), value))));
+            self.send_quiet(format!("x /rx{}{words} 0x{start:x}", self.unit_letter()), Tag::EditRead(Box::new((edit.clone(), value))));
         }
     }
 
     fn write_words(&mut self, edit: &Edit, value: u64, mut bytes: Vec<u8>) {
-        let (start, words) = edit_span(edit);
-        bytes.resize(words as usize * 2, 0);
+        let u = self.unit();
+        let (start, words) = edit_span(edit, u);
+        bytes.resize((words * u) as usize, 0);
         splice(&mut bytes, (edit.addr - start) as usize, edit.size as usize, edit.bits, value);
-        let list: Vec<String> = bytes.chunks(2).map(|c| format!("0x{:04x}", c[0] as u16 | (c[1] as u16) << 8)).collect();
+        let list: Vec<String> = bytes.chunks(u as usize).map(|c| format!("0x{:0w$x}", c.iter().rev().fold(0u32, |a, b| a << 8 | *b as u32), w = 2 * u as usize)).collect();
         self.send(format!("write /r 0x{start:x} {}", list.join(" ")), Tag::Write);
     }
 
@@ -1293,10 +1294,11 @@ impl App {
             return;
         };
         let count = self.memory.count.clamp(1, 4096);
-        if self.memory.program {
+        if self.memory.program && self.cfg.family.is_none_or(|f| f.program_memory()) {
             self.send_quiet(format!("x /pxw{count} 0x{:x}", addr & !1), Tag::Memory(addr & !1));
         } else {
-            self.send_quiet(format!("x /rxh{count} 0x{:x}", addr & !1), Tag::Memory(addr & !1));
+            let start = addr - addr % self.unit();
+            self.send_quiet(format!("x /rx{}{count} 0x{start:x}", self.unit_letter()), Tag::Memory(start));
         }
     }
 
@@ -1307,7 +1309,8 @@ impl App {
 
     // Reads only the listed registers, grouped into short contiguous runs.
     pub fn read_sfrs(&mut self) {
-        let shown: Vec<(u32, u32)> = self.shown_sfrs().iter().take(256).map(|r| (r.address & !1, r.address + r.bytes)).collect();
+        let u = self.unit();
+        let shown: Vec<(u32, u32)> = self.shown_sfrs().iter().take(256).map(|r| (r.address - r.address % u, r.address + r.bytes)).collect();
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for (a, end) in shown {
             match runs.last_mut() {
@@ -1316,14 +1319,30 @@ impl App {
             }
         }
         for (start, end) in runs {
-            let n = (end - start).div_ceil(2);
-            self.send_quiet(format!("x /rxh{n} 0x{start:x}"), Tag::Sfr(start));
+            let n = (end - start).div_ceil(u);
+            self.send_quiet(format!("x /rx{}{n} 0x{start:x}", self.unit_letter()), Tag::Sfr(start));
         }
     }
 
+    // The register's bytes, from the data words they were read in (little endian).
     pub fn sfr_value(&self, r: &Sfr) -> Option<u32> {
-        let w = *self.sfr_view.values.get(&(r.address & !1))?;
-        Some(if r.bytes == 1 && r.address & 1 == 1 { w >> 8 } else if r.bytes == 1 { w & 0xff } else { w })
+        let u = self.unit();
+        let mut v = 0u32;
+        for k in (0..r.bytes.min(4)).rev() {
+            let a = r.address + k;
+            let w = *self.sfr_view.values.get(&(a - a % u))?;
+            v = v << 8 | (w >> (8 * (a % u))) & 0xff;
+        }
+        Some(v)
+    }
+
+    // Bytes per word in MDB's memory commands for this chip: 1, 2 or 4.
+    pub fn unit(&self) -> u32 {
+        self.cfg.family.map_or(2, |f| f.data_unit())
+    }
+
+    pub fn unit_letter(&self) -> char {
+        self.cfg.family.map_or('h', |f| f.unit_letter())
     }
 
     pub fn read_log(&mut self) {
@@ -1404,15 +1423,15 @@ fn build_path() -> String {
     path
 }
 
-// "x /rxh" words -> bytes, low byte first
-fn to_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| [*w as u8, (*w >> 8) as u8]).collect()
+// "x /rx" words of `unit` bytes -> bytes, low byte first
+fn to_bytes(words: &[u32], unit: u32) -> Vec<u8> {
+    words.iter().flat_map(|w| (0..unit).map(move |i| (*w >> (8 * i)) as u8)).collect()
 }
 
-// the aligned 16-bit words that hold an edited value
-fn edit_span(e: &Edit) -> (u32, u32) {
-    let start = e.addr & !1;
-    (start, (e.addr + e.size - start).div_ceil(2))
+// the aligned data words that hold an edited value: (first address, number of words)
+fn edit_span(e: &Edit, unit: u32) -> (u32, u32) {
+    let start = e.addr - e.addr % unit;
+    (start, (e.addr + e.size - start).div_ceil(unit))
 }
 
 // Put `value` into bytes[at..at + size] (little endian), only into `bits` when it is a bitfield.

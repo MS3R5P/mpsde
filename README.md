@@ -1,6 +1,6 @@
 # MPSDE
 
-A fast, native debugger for Microchip PIC and dsPIC firmware, written in Rust with
+A fast, native debugger for Microchip PIC, dsPIC and PIC32 firmware, written in Rust with
 [egui](https://github.com/emilk/egui). It runs on Linux and macOS.
 
 MPSDE does not replace Microchip's debug engine: it drives **MDB** (`mdb.sh`), the command-line
@@ -16,10 +16,23 @@ marks the end of the reply. Halts can arrive at any time and are parsed from the
 > MPSDE is an independent project. It is not made, endorsed or supported by Microchip Technology
 > Inc. See [Microchip software](#microchip-software) below.
 
+## Supported chips
+
+| Chips | Compiler |
+|---|---|
+| PIC10, PIC12, PIC16, PIC18 | XC8 |
+| PIC24, dsPIC30, dsPIC33 | XC-DSC or XC16 |
+| dsPIC33A | XC-DSC |
+| PIC32M | XC32 |
+
+MPSDE picks the compiler from the chip name in the project (`pic = "PIC16F18877"`).
+
 ## Requirements
 
 - **MPLAB X IDE** (tested with v6.35) for MDB and the device packs.
-- **MPLAB XC-DSC** (or the older **XC16**) for `nm`, `readelf` and the preprocessor.
+- The **MPLAB XC compiler** for your chip (table above), for its preprocessor and, where it has
+  them, `nm` and `readelf`. XC8 has neither: MPSDE then uses GNU binutils (`readelf`, `nm`) from
+  your PATH, or XC32's if it is installed.
 - **Rust** (stable, edition 2024) to build MPSDE.
 - A debug probe MDB supports (PICkit 4/5, ICD 4/5, Snap, ...) or MDB's simulator.
 
@@ -37,8 +50,9 @@ scripts/install-microchip.sh FILE...   # runs the installers you name
 scripts/install-microchip.sh --check   # shows what MPSDE finds
 ```
 
-It installs into Microchip's default folders, where MPSDE looks: `/opt/microchip` on Linux,
-`/Applications/microchip` on macOS (or set `MPSDE_MICROCHIP_DIR`). On Linux the MPLAB X installer
+MPSDE looks in Microchip's default folders, `/opt/microchip` on Linux and
+`/Applications/microchip` on macOS, in `~/microchip` (an install without root), and in
+`MPSDE_MICROCHIP_DIR` if you set it. On Linux the MPLAB X installer
 also adds the udev rules that let you use the probe without root; plug the probe in again
 afterwards.
 
@@ -100,9 +114,24 @@ header = "syslog.h"
 # sfr_linker_script, device_edc
 ```
 
-Found automatically: the newest MPLAB X (`mdb.sh`), the newest XC-DSC (else XC16), and the
-device header in the packs (`p33CK256MP508.h` for `dsPIC33CK256MP508`, newest pack version, in
-MPLAB X's packs and `~/.mchp_packs`). The linker script and EDC file come from the same pack.
+Found automatically: the newest MPLAB X (`mdb.sh`), the newest compiler for the chip's family,
+and the newest device pack that has the chip (in MPLAB X's packs, `~/.mchp_packs` and
+`<install folder>/packs`). The device header, the linker script and the EDC file come from that
+pack.
+
+**XC8 debug builds:** XC8 leaves no mark of a debug build in the ELF, so add
+`defines = ["__DEBUG"]` under `[build]` when you debug a debug build; otherwise MPSDE greys the
+`#ifdef __DEBUG` code as if it were left out.
+
+### Checking a project
+
+```bash
+mpsde check path/to/your.mpsde
+```
+
+prints what MPSDE finds for the project without opening a window or starting MDB: the chip
+family, compiler, `nm`/`readelf`, MDB, pack, device header, SFRs, the ELF's symbols and variables,
+and which `#if` lines it greys. Start here when something is not found.
 
 Power: connecting always sends `set poweroptions.powerenable false` unless `power_target` is on;
 then it sends `set voltagevalue <V>` and `set poweroptions.powerenable true`. The toolbar shows a
@@ -171,7 +200,7 @@ on macOS.
   amber with a dot. Each value has its own format menu: dec, hex, char or bool (enums also
   by name), with a preview of the value in each.
   **Double-click a value to change it** (target halted): it is written with `write /r`; a byte
-  or a bitfield is read first so the rest of its 16-bit word stays as it was. You can type the
+  or a bitfield is read first so the rest of its data word stays as it was. You can type the
   value in any format (`2500`, `0x9C4`, `'$'`, `true`). Values on the stack (plain locals)
   cannot be changed, only globals and statics.
   **Live**: each top-level watch has a LIVE button; a struct is live as a whole, with all its
@@ -183,7 +212,8 @@ on macOS.
 - **MDB console**: every command and reply; type any MDB command. JVM log lines are hidden
   unless you tick the box.
 - **Memory**: an address, an ELF symbol or an SFR name (`RCON`, `0xF80`, `uptime_ms`);
-  RAM as 16-bit words, or program memory as 24-bit words. Re-read on every halt.
+  data memory in the chip's word size (8, 16 or 32 bits), or on PIC24/dsPIC program memory as
+  24-bit words. Re-read on every halt.
 - **SFRs**: all registers of the device with their bit fields. Only the registers matching
   the filter are read (max 256). Careful: reading some SFRs has side effects (reading
   `UxRXREG` pops the receive FIFO), so filter before reading.

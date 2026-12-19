@@ -1,9 +1,11 @@
 use eframe::egui;
 mod app;
+mod check;
 mod cond;
 mod device;
 mod dwarf;
 mod elf;
+mod family;
 mod files;
 mod mcp;
 mod mods;
@@ -25,10 +27,18 @@ use std::path::PathBuf;
 
 // mpsde [project.mpsde]   (without one it opens the last project)
 // mpsde mcp                (the MCP server for AI sessions; talks to the open window)
+// mpsde check p.mpsde      (what MPSDE finds for a project: compiler, pack, SFRs, ELF)
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         mcp::serve_stdio();
         return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("check") {
+        let Some(p) = std::env::args().nth(2) else {
+            eprintln!("usage: mpsde check project.mpsde");
+            std::process::exit(2);
+        };
+        std::process::exit(check::run(std::path::Path::new(&p)));
     }
     let project = std::env::args().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {

@@ -1,5 +1,5 @@
-// What we need from the ELF: symbol addresses (xc-dsc-nm) and the DWARF line table
-// (xc-dsc-readelf), used for exact file:line breakpoints and address -> source lookups.
+// What we need from the ELF: symbol addresses (nm) and the DWARF line table (readelf), used for
+// exact file:line breakpoints and address -> source lookups.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -26,16 +26,17 @@ pub struct Symbols {
 }
 
 impl Symbols {
-    pub fn load(nm: &Path, elf: &Path) -> Result<Symbols, String> {
+    // `underscore`: C names carry a leading "_" (XC8, XC16, XC-DSC; not XC32).
+    pub fn load(nm: &Path, elf: &Path, underscore: bool) -> Result<Symbols, String> {
         let out = Command::new(nm).arg("-S").arg(elf).output().map_err(|e| format!("{}: {e}", nm.display()))?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());
         }
-        Ok(Self::parse(&String::from_utf8_lossy(&out.stdout)))
+        Ok(Self::parse(&String::from_utf8_lossy(&out.stdout), underscore))
     }
 
-    // "00003164 00000032 d _motor" or "000039d8 W _main"; C names carry a leading "_".
-    pub fn parse(text: &str) -> Symbols {
+    // "00003164 00000032 d _motor" or "000039d8 W _main"; XC32: "a0000008 00000014 B motor".
+    pub fn parse(text: &str, underscore: bool) -> Symbols {
         let mut map = HashMap::new();
         let mut absolute = std::collections::HashSet::new();
         for l in text.lines() {
@@ -49,11 +50,19 @@ impl Symbols {
             if kind == 'A' {
                 absolute.insert(name.to_string());
             }
-            if !matches!(kind, 'b' | 'B' | 'd' | 'D' | 'V' | 'v' | 't' | 'T' | 'w' | 'W' | 'r' | 'R') {
+            // s/S and g/G: small data and bss (PIC32)
+            if !matches!(kind, 'b' | 'B' | 'd' | 'D' | 'V' | 'v' | 't' | 'T' | 'w' | 'W' | 'r' | 'R' | 's' | 'S' | 'g' | 'G') {
                 continue;
             }
             let name = name.rsplit(':').next().unwrap();
-            let Some(name) = name.strip_prefix('_') else { continue };
+            let name = if underscore {
+                let Some(n) = name.strip_prefix('_') else { continue };
+                n
+            } else if name.starts_with('_') || name.starts_with('.') || name.contains('$') {
+                continue; // compiler and linker internals
+            } else {
+                name
+            };
             let sym = Symbol { address, size, kind };
             // keep the entry that knows its size
             match map.get(name) {

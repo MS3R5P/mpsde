@@ -1,6 +1,7 @@
 // A project is one .mpsde file (TOML). Relative paths in it are relative to the file's folder.
 // What it leaves out is found automatically: MDB, the compiler and the device pack.
 
+use crate::family::Family;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -82,6 +83,8 @@ pub struct Paths {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub toolchain_prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sfr_header: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sfr_linker_script: Option<String>,
@@ -140,6 +143,8 @@ pub struct Config {
     pub file: ProjectFile,
     pub name: String,
     pub device: String,
+    // from the chip name; None when it is empty or not a PIC MDB knows
+    pub family: Option<Family>,
     pub tool: String,
     pub power_target: bool,
     pub voltage: f64,
@@ -150,6 +155,8 @@ pub struct Config {
     pub mdb: Option<PathBuf>,
     pub toolchain_bin: Option<PathBuf>,
     pub toolchain_prefix: String,
+    // the device pack (DFP) that has this chip
+    pub pack: Option<PathBuf>,
     pub sfr_header: Option<PathBuf>,
     pub sfr_linker_script: Option<PathBuf>,
     pub device_edc: Option<PathBuf>,
@@ -173,15 +180,18 @@ impl Config {
         let abs = |s: &str| crate::elf::normalize(&dir.join(s));
         let opt = |s: &Option<String>| s.as_deref().filter(|s| !s.trim().is_empty()).map(abs);
 
+        let device = file.pic.trim().to_string();
+        let family = Family::of(&device);
         let mdb = opt(&file.paths.mdb).or_else(find_mdb);
         let (toolchain_bin, found_prefix) = match opt(&file.paths.toolchain_bin) {
             Some(b) => {
                 let p = prefix_in(&b);
                 (Some(b), p)
             }
-            None => find_toolchain().map_or((None, "xc-dsc".into()), |(b, p)| (Some(b), p)),
+            None => find_toolchain(family).map_or((None, family.map_or("xc-dsc", |f| f.compilers()[0]).to_string()), |(b, p)| (Some(b), p)),
         };
-        let sfr_header = opt(&file.paths.sfr_header).or_else(|| find_header(mdb.as_deref()?, &file.pic));
+        let pack = opt(&file.paths.pack).or_else(|| find_pack(&device, mdb.as_deref()));
+        let sfr_header = opt(&file.paths.sfr_header).or_else(|| family?.header(pack.as_ref()?, &device));
         let syslog = file.syslog.clone().map(|mut s| {
             s.header = abs(&s.header).to_string_lossy().into_owned();
             s
@@ -197,7 +207,8 @@ impl Config {
         Config {
             path: path.to_path_buf(),
             name,
-            device: file.pic.trim().to_string(),
+            device,
+            family,
             tool: file.tool.hwtool.trim().to_string(),
             power_target: file.tool.power_target,
             voltage: file.tool.voltage,
@@ -208,6 +219,7 @@ impl Config {
             mdb,
             toolchain_bin,
             toolchain_prefix: file.paths.toolchain_prefix.clone().filter(|p| !p.is_empty()).unwrap_or(found_prefix),
+            pack,
             sfr_header,
             sfr_linker_script: opt(&file.paths.sfr_linker_script),
             device_edc: opt(&file.paths.device_edc),
@@ -221,31 +233,58 @@ impl Config {
         }
     }
 
-    pub fn tool_path(&self, tool: &str) -> PathBuf {
-        let name = format!("{}-{tool}", self.toolchain_prefix);
+    // The compiler driver: xc8-cc for XC8, <prefix>-gcc for the others.
+    pub fn compiler(&self) -> PathBuf {
+        let name = if self.toolchain_prefix == "xc8" { "xc8-cc".to_string() } else { format!("{}-gcc", self.toolchain_prefix) };
         match &self.toolchain_bin {
             Some(b) => b.join(name),
             None => name.into(),
         }
     }
 
-    // The linker script sits next to the header: .../h/p33X.h -> .../gld/p33X.gld
+    // nm or readelf. XC8 has neither: any GNU binutils read its ELF, so take the ones on PATH,
+    // else another XC compiler's (XC32's read every PIC's ELF).
+    pub fn binutil(&self, tool: &str) -> PathBuf {
+        let own = self.toolchain_bin.as_ref().map(|b| b.join(format!("{}-{tool}", self.toolchain_prefix)));
+        if let Some(p) = own.as_ref().filter(|p| exe_exists(p)) {
+            return p.clone();
+        }
+        if let Some(p) = on_path(tool) {
+            return p;
+        }
+        for c in ["xc32", "xc-dsc", "xc16"] {
+            for root in microchip_roots() {
+                if let Some(v) = newest(&root.join(c)) {
+                    let p = v.join("bin").join(format!("{c}-{tool}"));
+                    if exe_exists(&p) {
+                        return p;
+                    }
+                }
+            }
+        }
+        own.unwrap_or_else(|| tool.into())
+    }
+
+    // The linker script with the SFR addresses (PIC24/dsPIC only: the others have them in the header).
     pub fn linker_script(&self) -> Option<PathBuf> {
         if self.sfr_linker_script.is_some() {
             return self.sfr_linker_script.clone();
         }
-        let h = self.sfr_header.as_ref()?;
-        let stem = h.file_stem()?.to_str()?;
-        Some(h.parent()?.parent()?.join("gld").join(format!("{stem}.gld")))
+        self.family?.sfr_linker_script(self.sfr_header.as_ref()?)
     }
 
-    // The device's EDC file is in the pack: <pack>/edc/<DEVICE>.PIC, pack = 5 levels above the header.
+    // The device's EDC file: <pack>/edc/<DEVICE>.PIC
     pub fn edc_path(&self) -> Option<PathBuf> {
         if self.device_edc.is_some() {
             return self.device_edc.clone();
         }
-        let pack = self.sfr_header.as_ref()?.ancestors().nth(5)?;
-        Some(pack.join("edc").join(format!("{}.PIC", self.device.to_uppercase())))
+        Some(self.pack.as_ref()?.join("edc").join(format!("{}.PIC", self.device.to_uppercase())))
+    }
+
+    // -mcpu/-mprocessor and -mdfp for the compiler, when the chip and its pack are known.
+    pub fn chip_flags(&self) -> Option<Vec<String>> {
+        let f = self.family?;
+        Some(vec![f.cpu_flag(&self.device), format!("-mdfp={}", f.dfp(self.pack.as_ref()?).display())])
     }
 }
 
@@ -260,17 +299,32 @@ pub fn relative_to(dir: &Path, p: &Path) -> String {
 
 // ---- finding the Microchip installation
 
-// Where Microchip's installers put MPLAB X and the XC compilers: /Applications/microchip on macOS,
-// /opt/microchip on Linux. MPSDE_MICROCHIP_DIR points at another install folder.
+// Where Microchip's installers put MPLAB X, the XC compilers and packs: /Applications/microchip on
+// macOS, /opt/microchip on Linux, ~/microchip for an install without root. MPSDE_MICROCHIP_DIR
+// points at another install folder.
 pub fn microchip_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(d) = std::env::var_os("MPSDE_MICROCHIP_DIR").filter(|d| !d.is_empty()) {
         roots.push(PathBuf::from(d));
     }
     roots.push(PathBuf::from(if cfg!(target_os = "macos") { "/Applications/microchip" } else { "/opt/microchip" }));
+    if let Some(home) = home() {
+        roots.push(home.join("microchip"));
+    }
     roots
 }
 
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+fn exe_exists(p: &Path) -> bool {
+    p.is_file()
+}
+
+fn on_path(tool: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(tool)).find(|p| exe_exists(p))
+}
 
 fn version_key(name: &str) -> Vec<u32> {
     name.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect()
@@ -294,51 +348,86 @@ pub fn find_mdb() -> Option<PathBuf> {
     })
 }
 
-pub fn find_toolchain() -> Option<(PathBuf, String)> {
-    microchip_roots().iter().find_map(|root| {
-        ["xc-dsc", "xc16"].iter().find_map(|c| {
+// The newest installed compiler for the family (any compiler when the chip is not set yet), as
+// its bin folder and tool prefix.
+pub fn find_toolchain(family: Option<Family>) -> Option<(PathBuf, String)> {
+    let wanted: &[&str] = family.map_or(&["xc-dsc", "xc16", "xc32", "xc8"], |f| f.compilers());
+    wanted.iter().find_map(|c| {
+        microchip_roots().iter().find_map(|root| {
             let bin = newest(&root.join(c))?.join("bin");
-            bin.join(format!("{c}-nm")).exists().then(|| (bin, c.to_string()))
+            exe_exists(&bin.join(driver(c))).then(|| (bin, c.to_string()))
         })
     })
 }
 
+fn driver(prefix: &str) -> String {
+    if prefix == "xc8" { "xc8-cc".into() } else { format!("{prefix}-gcc") }
+}
+
+// Which compiler a bin folder belongs to, by its driver.
 fn prefix_in(bin: &Path) -> String {
-    if bin.join("xc16-nm").exists() && !bin.join("xc-dsc-nm").exists() { "xc16".into() } else { "xc-dsc".into() }
+    ["xc-dsc", "xc16", "xc32", "xc8"].iter().find(|c| bin.join(driver(c)).exists()).unwrap_or(&"xc-dsc").to_string()
 }
 
-// dsPIC33CK1024MP710 -> p33CK1024MP710.h, PIC24FJ128GA010 -> p24FJ128GA010.h
-fn header_name(pic: &str) -> String {
-    let core = pic.trim();
-    let core = core.strip_prefix("ds").or_else(|| core.strip_prefix("DS")).unwrap_or(core);
-    let core = if core.len() > 3 && core[..3].eq_ignore_ascii_case("pic") { &core[3..] } else { core };
-    format!("p{core}.h")
+// The trailing version of a pack folder: 1.32.471 in Microchip.PIC16F1xxxx_DFP.1.32.471 or in .../1.32.471
+fn pack_version(dir: &Path) -> Vec<u32> {
+    let name = dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let parts: Vec<&str> = name.split('.').collect();
+    let start = parts.iter().rposition(|p| !p.chars().all(|c| c.is_ascii_digit()) || p.is_empty()).map_or(0, |i| i + 1);
+    parts[start..].iter().filter_map(|p| p.parse().ok()).collect()
 }
 
-// Packs live next to MDB (<mplabx>/vX/packs) and in ~/.mchp_packs.
-fn find_header(mdb: &Path, pic: &str) -> Option<PathBuf> {
-    if pic.trim().is_empty() {
-        return None;
+// Every installed pack, newest version of each. Packs live next to MPLAB X (<mplabx>/vX/packs),
+// in ~/.mchp_packs, and in <root>/packs, either as Microchip/<Family>/<version> or as
+// Microchip.<Family>.<version>.
+pub fn installed_packs(mdb: Option<&Path>) -> Vec<PathBuf> {
+    let mut nested: Vec<PathBuf> = Vec::new();
+    let mut flat: Vec<PathBuf> = Vec::new();
+    if let Some(m) = mdb.and_then(|m| m.ancestors().nth(3)) {
+        nested.push(m.join("packs/Microchip"));
     }
-    let want = header_name(pic).to_lowercase();
-    let mut roots = vec![mdb.ancestors().nth(3)?.join("packs/Microchip")];
-    if let Ok(home) = std::env::var("HOME") {
-        roots.push(Path::new(&home).join(".mchp_packs/Microchip"));
+    for root in microchip_roots() {
+        if let Some(x) = newest(&root.join("mplabx")) {
+            nested.push(x.join("packs/Microchip"));
+        }
+        nested.push(root.join("packs/Microchip"));
+        flat.push(root.join("packs"));
     }
-    for root in roots {
-        let Ok(families) = std::fs::read_dir(&root) else { continue };
-        for fam in families.flatten() {
-            let Some(ver) = newest(&fam.path()) else { continue };
-            let Ok(subs) = std::fs::read_dir(ver.join("xc16/support")) else { continue };
-            for sub in subs.flatten() {
-                let Ok(hs) = std::fs::read_dir(sub.path().join("h")) else { continue };
-                for h in hs.flatten() {
-                    if h.file_name().to_string_lossy().to_lowercase() == want {
-                        return Some(h.path());
-                    }
-                }
+    if let Some(h) = home() {
+        nested.push(h.join(".mchp_packs/Microchip"));
+    }
+    let mut out = Vec::new();
+    for dir in nested {
+        let Ok(families) = std::fs::read_dir(&dir) else { continue };
+        out.extend(families.flatten().filter_map(|f| newest(&f.path())));
+    }
+    for dir in flat {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut best: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !p.is_dir() || !name.starts_with("Microchip.") {
+                continue;
+            }
+            let v = pack_version(&p);
+            let family = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').to_string();
+            if best.get(&family).is_none_or(|b| pack_version(b) < v) {
+                best.insert(family, p);
             }
         }
+        out.extend(best.into_values());
     }
-    None
+    out.sort();
+    out.dedup();
+    out
+}
+
+// The newest installed pack that has the chip (its EDC file is <pack>/edc/<DEVICE>.PIC).
+pub fn find_pack(device: &str, mdb: Option<&Path>) -> Option<PathBuf> {
+    if device.trim().is_empty() {
+        return None;
+    }
+    let edc = format!("{}.PIC", device.trim().to_uppercase());
+    installed_packs(mdb).into_iter().filter(|p| p.join("edc").join(&edc).is_file()).max_by_key(|p| pack_version(p))
 }

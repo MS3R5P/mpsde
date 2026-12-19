@@ -84,6 +84,25 @@ impl Die {
     }
 }
 
+// Newer readelf puts the DWARF form before each value: "(data1) 20", "(string) motor",
+// "(strp) (offset: 0x14c): uptime_ms", "(ref4) <0x3f7>, long unsigned int". Older ones do not.
+fn strip_form(v: &str) -> &str {
+    let mut v = v;
+    if let Some(rest) = v.strip_prefix('(')
+        && let Some((form, after)) = rest.split_once(')')
+        && !form.is_empty()
+        && form.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        v = after.trim_start();
+    }
+    if v.starts_with("(offset: ") || v.starts_with("(indirect") {
+        if let Some((_, after)) = v.split_once("): ") {
+            v = after;
+        }
+    }
+    v.trim()
+}
+
 fn number(v: &str) -> Option<i64> {
     if let Some(i) = v.find("DW_OP_plus_uconst: ") {
         return v[i + 19..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok();
@@ -116,7 +135,7 @@ impl Dwarf {
             } else if let (Some(d), Some(i)) = (dies.last_mut(), t.find("DW_AT_")) {
                 let rest = &t[i..];
                 if let Some((k, v)) = rest.split_once(':') {
-                    d.attrs.push((k.trim().to_string(), v.trim().to_string()));
+                    d.attrs.push((k.trim().to_string(), strip_form(v.trim()).to_string()));
                 }
             }
         }
@@ -160,12 +179,21 @@ impl Dwarf {
                         .filter_map(|m| {
                             let ty = m.reference("DW_AT_type")?;
                             let storage = m.number("DW_AT_byte_size").unwrap_or(0) as u32;
+                            let mut offset = m.number("DW_AT_data_member_location").unwrap_or(0) as u32;
+                            let mut storage = storage;
                             let bits = m.number("DW_AT_bit_size").map(|w| {
                                 let w = w as u32;
+                                // DWARF 4+: bits from the start of the struct, low bit first
+                                if let Some(from_start) = m.number("DW_AT_data_bit_offset") {
+                                    let from_start = from_start as u32;
+                                    offset = from_start / 8;
+                                    storage = (from_start % 8 + w).div_ceil(8);
+                                    return (from_start % 8, w);
+                                }
                                 let from_msb = m.number("DW_AT_bit_offset").unwrap_or(0) as u32;
                                 ((storage * 8).saturating_sub(from_msb + w), w)
                             });
-                            Some(Member { name: m.name().unwrap_or_default(), offset: m.number("DW_AT_data_member_location").unwrap_or(0) as u32, ty, bits, storage })
+                            Some(Member { name: m.name().unwrap_or_default(), offset, ty, bits, storage })
                         })
                         .collect();
                     Some(Ty::Struct { name: d.name(), size: d.number("DW_AT_byte_size").unwrap_or(0) as u32, members, union: d.tag == "DW_TAG_union_type" })

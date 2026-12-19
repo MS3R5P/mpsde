@@ -671,8 +671,11 @@ impl App {
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.label("count");
             ui.add(egui::DragValue::new(&mut self.memory.count).range(1..=4096));
-            ui.label(if self.memory.program { "words (24-bit)" } else { "words (16-bit)" });
-            ui.checkbox(&mut self.memory.program, "program memory");
+            let program_space = self.cfg.family.is_none_or(|f| f.program_memory());
+            ui.label(if self.memory.program && program_space { "words (24-bit)".to_string() } else { format!("words ({}-bit)", 8 * self.unit()) });
+            if program_space {
+                ui.checkbox(&mut self.memory.program, "program memory");
+            }
             let can = self.mdb.is_some() && self.target == Target::Halted;
             if (ui.add_enabled(can, egui::Button::new("Read")).clicked() || (enter && can)) && !self.memory.input.is_empty() {
                 self.read_memory();
@@ -685,21 +688,23 @@ impl App {
             ui.weak("Re-read on every halt once read. Reading needs a halted target.");
             return;
         };
-        let per_row = 8;
-        let step = 2; // program memory also advances by 2 per 24-bit word
+        let program = self.memory.program && self.cfg.family.is_none_or(|f| f.program_memory());
+        let unit = self.unit() as usize;
+        let per_row = 16 / unit;
+        let step = if program { 2 } else { unit }; // program memory advances by 2 per 24-bit word
         let rows = self.memory.words.len().div_ceil(per_row);
         let h = ui.text_style_height(&egui::TextStyle::Monospace);
         ScrollArea::vertical().auto_shrink(false).show_rows(ui, h, rows, |ui, range| {
             for row in range {
                 let words = &self.memory.words[row * per_row..((row + 1) * per_row).min(self.memory.words.len())];
                 let addr = base + (row * per_row * step) as u32;
-                let hex: Vec<String> = words.iter().map(|w| if self.memory.program { format!("{w:06x}") } else { format!("{w:04x}") }).collect();
-                let ascii: String = if self.memory.program {
+                let hex: Vec<String> = words.iter().map(|w| if program { format!("{w:06x}") } else { format!("{w:0n$x}", n = 2 * unit) }).collect();
+                let ascii: String = if program {
                     String::new()
                 } else {
-                    words.iter().flat_map(|w| [(w & 0xff) as u8, (w >> 8) as u8]).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
+                    words.iter().flat_map(|w| (0..unit).map(move |i| (*w >> (8 * i)) as u8)).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
                 };
-                ui.monospace(format!("{addr:06x}  {}  {ascii}", hex.join(" ")));
+                ui.monospace(format!("{addr:08x}  {}  {ascii}", hex.join(" ")));
             }
         });
     }
@@ -1011,7 +1016,7 @@ fn mod_body(ui: &mut Ui, m: &mods::Mod, live_on: &mut bool, actions: &mut Vec<mo
                 place = Some(mods::Place { shown: true, window: !m.place.window });
             }
             if ui.small_button("Reveal").on_hover_text(m.dir.to_string_lossy()).clicked() {
-                let _ = std::process::Command::new("open").arg(&m.dir).spawn();
+                crate::files::open_external(m.dir.as_os_str(), false);
             }
             if m.manifest.live {
                 widgets::tag(ui, "INTRUSIVE", theme::WARN, theme::WARN_BG).on_hover_text("Each live read halts the CPU for a moment");

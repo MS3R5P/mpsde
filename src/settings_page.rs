@@ -167,7 +167,7 @@ impl Gui {
         ui.horizontal(|ui| {
             ui.label(RichText::new(cfg.path.to_string_lossy()).monospace());
             if ui.small_button("Reveal").clicked() {
-                let _ = std::process::Command::new("open").arg("-R").arg(&cfg.path).spawn();
+                crate::files::open_external(cfg.path.as_os_str(), true);
             }
         });
         ui.weak("Relative paths are relative to the project file's folder.");
@@ -293,6 +293,7 @@ impl Gui {
                 opt_field(ui, "mdb.sh", &mut p.mdb, &shown(&cfg.mdb));
                 opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
                 opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
+                opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
                 opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
                 opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
                 opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));

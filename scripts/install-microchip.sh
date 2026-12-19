@@ -2,12 +2,13 @@
 # Install the Microchip tools MPSDE needs, using Microchip's own installers.
 #
 #   scripts/install-microchip.sh            open the download pages, then run the installers found in ~/Downloads
-#   scripts/install-microchip.sh FILE...    run these installers (MPLAB X .tar/.sh/.dmg, XC-DSC/XC16 .run/.dmg)
+#   scripts/install-microchip.sh FILE...    run these installers (MPLAB X .tar/.sh/.dmg, XC compilers .run/.dmg)
 #   scripts/install-microchip.sh --check    only show what MPSDE finds
 #
 # MPSDE needs:
 #   - MPLAB X IDE: for MDB (mdb.sh, the command-line debugger) and the device packs
-#   - MPLAB XC-DSC (or the older XC16): for nm, readelf and the preprocessor
+#   - the MPLAB XC compiler for your chip: XC8 (PIC10/12/16/18), XC16 or XC-DSC (PIC24, dsPIC),
+#     XC32 (PIC32). MPSDE uses its preprocessor and, where it has them, nm and readelf.
 #
 # Microchip's licenses do not allow anyone else to redistribute these tools, so this script never
 # downloads or bundles them. You download them yourself from microchip.com and accept Microchip's
@@ -39,11 +40,11 @@ check() {
     x="$(newest "$ROOT/mplabx")"
     mdb="${x:+$x/mplab_platform/bin/mdb.sh}"
     if [ -n "$mdb" ] && [ -x "$mdb" ]; then echo "  MDB:      $mdb"; else echo "  MDB:      not found (install MPLAB X IDE)"; ok=0; fi
-    for c in xc-dsc xc16; do
+    for c in xc8 xc16 xc-dsc xc32; do
         x="$(newest "$ROOT/$c")"
-        if [ -n "$x" ] && [ -x "$x/bin/$c-nm" ]; then tc="$x/bin ($c)"; break; fi
+        if [ -n "$x" ] && [ -d "$x/bin" ]; then echo "  $(printf '%-9s' "$c:") $x"; tc=1; fi
     done
-    if [ -n "$tc" ]; then echo "  Compiler: $tc"; else echo "  Compiler: not found (install MPLAB XC-DSC or XC16)"; ok=0; fi
+    if [ -z "$tc" ]; then echo "  Compiler: not found (install the MPLAB XC compiler for your chip)"; ok=0; fi
     if [ "$OS" = linux ] && [ -n "$mdb" ]; then
         if ls /etc/udev/rules.d/ 2>/dev/null | grep -qi microchip; then
             echo "  USB:      Microchip udev rules present"
@@ -60,25 +61,24 @@ open_url() {
     if [ "$OS" = mac ]; then open "$1"; elif command -v xdg-open >/dev/null; then xdg-open "$1" >/dev/null 2>&1 & else echo "  open: $1"; fi
 }
 
-# The newest installer of each tool in the downloads folder: MPLAB X, then XC-DSC (XC16 only
-# when there is no XC-DSC).
+# The newest installer of each tool in the downloads folder: MPLAB X, then every XC compiler.
 newest_file() {
     find "$DOWNLOADS" -maxdepth 2 -type f -iname "$1" 2>/dev/null | sort -V | tail -n1
 }
 
 find_installers() {
-    local mplabx xc
+    local mplabx c f
     if [ "$OS" = mac ]; then
         mplabx="$(newest_file 'MPLABX-v*.dmg')"
-        xc="$(newest_file 'xc-dsc-v*.dmg')"
-        [ -n "$xc" ] || xc="$(newest_file 'xc16-v*.dmg')"
     else
         mplabx="$(newest_file 'MPLABX-v*linux*.tar')"
         [ -n "$mplabx" ] || mplabx="$(newest_file 'MPLABX-v*linux*.sh')"
-        xc="$(newest_file 'xc-dsc-v*linux*.run')"
-        [ -n "$xc" ] || xc="$(newest_file 'xc16-v*linux*.run')"
     fi
-    for f in "$mplabx" "$xc"; do [ -n "$f" ] && echo "$f"; done
+    [ -n "$mplabx" ] && echo "$mplabx"
+    for c in xc8 xc16 xc-dsc xc32; do
+        if [ "$OS" = mac ]; then f="$(newest_file "$c-v*.dmg")"; else f="$(newest_file "$c-v*linux*.run")"; fi
+        [ -n "$f" ] && echo "$f"
+    done
     return 0
 }
 
@@ -130,8 +130,9 @@ cat <<EOF
   Download these from Microchip's site (you may need a free myMicrochip account) and accept
   their licenses there. Pick the $( [ "$OS" = mac ] && echo macOS || echo Linux ) installers.
 
-    MPLAB X IDE:          $MPLABX_PAGE
-    MPLAB XC-DSC (or XC16): $XC_PAGE
+    MPLAB X IDE:       $MPLABX_PAGE
+    MPLAB XC compiler: $XC_PAGE
+                       XC8: PIC10/12/16/18   XC16 or XC-DSC: PIC24, dsPIC   XC32: PIC32
 
   Save them in $DOWNLOADS (or pass their paths to this script).
 EOF

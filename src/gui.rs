@@ -156,7 +156,7 @@ impl Gui {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.heading(RichText::new("MPSDE").size(32.0));
-                ui.weak("Debugger for Microchip PIC and dsPIC, driving MDB");
+                ui.weak("Debugger for Microchip PIC, dsPIC and PIC32, driving MDB");
                 ui.add_space(20.0);
                 let open = self.table.iter().find(|(a, _)| *a == Action::OpenProject).map_or(String::new(), |(_, s)| format!(" ({})", settings::symbols(s)));
                 if ui.button(format!("Open project…{open}")).clicked() {

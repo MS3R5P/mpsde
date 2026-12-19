@@ -110,7 +110,7 @@ pub fn inactive(file: &Path, lines: &[String], spans: &[Vec<Span>], flags: &Flag
     let tmp = std::env::temp_dir().join(format!("mpsde-cond-{}-{}.c", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&tmp, marked(lines, &branches)).map_err(|e| e.to_string())?;
     let dir = file.parent().unwrap_or(Path::new("."));
-    let r = Command::new(&flags.gcc).args(["-E", "-P", "-x", "c"]).args(&flags.args).arg("-iquote").arg(dir).arg(&tmp).output();
+    let r = Command::new(&flags.gcc).args(["-E", "-x", "c"]).args(&flags.args).arg(format!("-I{}", dir.display())).arg(&tmp).output();
     let _ = std::fs::remove_file(&tmp);
     let r = r.map_err(|e| format!("{}: {e}", flags.gcc.display()))?;
     if !r.status.success() {

@@ -1,11 +1,10 @@
 [package]
 name = "mpsde"
-# release v0.2.4d; Cargo needs plain semver here
-version = "0.2.4"
+version = "0.2.5"
 authors = ["Mark Ptičar"]
 license = "GPL-3.0-only"
 edition = "2024"
-description = "A fast native debugger for Microchip PIC/dsPIC firmware that drives MPLAB X's MDB"
+description = "A fast native debugger for Microchip PIC, dsPIC and PIC32 firmware that drives MPLAB X's MDB"
 repository = "https://github.com/MS3R5P/mpsde"
 readme = "README.md"
 publish = false
