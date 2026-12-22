@@ -266,6 +266,7 @@ lines between them to resize.
   while it runs. Right-click a watch to remove it.
 - **Console**: every command and reply; type any MDB command. JVM log lines are hidden
   unless you tick the box.
+  Click in the text, then Cmd+A and Cmd+C copy all of it; the same in **Build**.
 - **Memory**: an address, an ELF symbol or an SFR name (`RCON`, `0xF80`, `uptime_ms`);
   data memory in the chip's word size (8, 16 or 32 bits), or on PIC24/dsPIC program memory as
   24-bit words. Re-read on every halt.

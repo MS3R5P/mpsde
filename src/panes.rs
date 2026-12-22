@@ -767,6 +767,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         let c = theme::c();
         let before = self.bottom_tab;
+        self.select_all_keys(ui);
         let mut items = vec![Tab::new(BottomTab::Console, "Console"), Tab::new(BottomTab::Memory, "Memory"), Tab::new(BottomTab::Sfr, "SFRs")];
         if self.cfg.syslog.is_some() {
             items.push(Tab::new(BottomTab::Log, "Log"));
@@ -793,6 +794,7 @@ impl App {
         }
         drop(items);
         self.bottom_tab = tab;
+        self.text_all &= tab == before;
         {
             let right = Rect::from_min_max(pos2(bar.right() - 84.0, bar.top()), bar.max - vec2(8.0, 0.0));
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -829,6 +831,38 @@ impl App {
                 }
             }
         }
+    }
+
+    // Every line of the Console and Build tabs is a label of its own, and only those on screen
+    // exist, so the labels cannot select or copy the whole text. Cmd+A does it here.
+    fn select_all_keys(&mut self, ui: &Ui) {
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            self.text_active = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| ui.max_rect().contains(p));
+            self.text_all = false;
+        }
+        if !matches!(self.bottom_tab, BottomTab::Console | BottomTab::Build) || ui.ctx().egui_wants_keyboard_input() {
+            self.text_all = false;
+            return;
+        }
+        if self.text_active && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) {
+            self.text_all = true;
+            ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
+        }
+        if self.text_all && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.text_all = false;
+        }
+        if self.text_all && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
+            let text = match self.bottom_tab {
+                BottomTab::Build => self.build.lines.lock().unwrap().join("\n"),
+                _ => self.console_rows().map(|(text, kind)| console_text(text, *kind)).collect::<Vec<_>>().join("\n"),
+            };
+            ui.ctx().copy_text(text);
+        }
+    }
+
+    // the console lines on show
+    fn console_rows(&self) -> impl Iterator<Item = &(String, LineKind)> {
+        self.console.iter().filter(|(_, k)| self.show_noise || *k != LineKind::Noise)
     }
 
     fn mods_menu(&mut self, ui: &mut Ui) {
@@ -939,17 +973,20 @@ impl App {
                 self.console.clear();
             }
         });
-        let show_noise = self.show_noise;
-        let rows: Vec<&(String, LineKind)> = self.console.iter().filter(|(_, k)| show_noise || *k != LineKind::Noise).collect();
+        let rows: Vec<&(String, LineKind)> = self.console_rows().collect();
         Frame::new().inner_margin(Margin { left: 14, right: 4, top: 6, bottom: 2 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::both().id_salt("console").auto_shrink(false).stick_to_bottom(true).show_rows(ui, theme::LINE_H, rows.len(), |ui, range| {
                 for (text, kind) in &rows[range] {
-                    match kind {
-                        LineKind::Command => mono_line(ui, RichText::new(format!("> {text}")).font(theme::mono_semibold(12.0)).color(c.blue)),
-                        LineKind::Reply => mono_line(ui, RichText::new(text).font(theme::mono(12.0)).color(c.tx)),
-                        LineKind::Noise => mono_line(ui, RichText::new(text).font(theme::mono(12.0)).color(c.tx3)),
+                    if self.text_all {
+                        selected_row(ui);
                     }
+                    let (font, color) = match kind {
+                        LineKind::Command => (theme::mono_semibold(12.0), c.blue),
+                        LineKind::Reply => (theme::mono(12.0), c.tx),
+                        LineKind::Noise => (theme::mono(12.0), c.tx3),
+                    };
+                    mono_line(ui, RichText::new(console_text(text, *kind)).font(font).color(color));
                 }
             });
         });
@@ -1154,6 +1191,9 @@ impl App {
             ScrollArea::both().id_salt("build").auto_shrink(false).stick_to_bottom(true).show_rows(ui, theme::LINE_H, lines.len(), |ui, range| {
                 for i in range {
                     let l = &lines[i];
+                    if self.text_all {
+                        selected_row(ui);
+                    }
                     let (color, icon) = match line_level(l) {
                         _ if i == 0 => (c.blue, None),
                         Level::Error => (c.err, Some(Icon::Error)),
@@ -1523,6 +1563,16 @@ fn fill(ui: &mut Ui) {
 }
 
 // One line of console, memory or build text in a list of fixed-height rows.
+fn console_text(text: &str, kind: LineKind) -> String {
+    if kind == LineKind::Command { format!("> {text}") } else { text.to_string() }
+}
+
+// Behind the next text line: it is part of the selection.
+fn selected_row(ui: &Ui) {
+    let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), theme::LINE_H));
+    ui.painter().rect_filled(r, 0.0, theme::c().sel);
+}
+
 fn mono_line(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.allocate_ui_with_layout(vec2(ui.available_width(), theme::LINE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.add(egui::Label::new(text).extend());
@@ -2123,6 +2173,7 @@ mod tests {
         time: f64,
         // every text on screen and where it is
         texts: Vec<(String, Rect)>,
+        copied: Option<String>,
     }
 
     impl Bench {
@@ -2138,7 +2189,7 @@ mod tests {
             theme::install(&ctx);
             theme::sync(&ctx);
             let app = App::new(Config::load(&dir.join("t.mpsde")).unwrap(), ctx.clone());
-            let mut b = Bench { ctx, app, dir, time: 0.0, texts: Vec::new() };
+            let mut b = Bench { ctx, app, dir, time: 0.0, texts: Vec::new(), copied: None };
             b.frame(vec![]);
             b.frame(vec![]);
             b
@@ -2149,6 +2200,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 950.0))), time: Some(self.time), events, focused: true, ..Default::default() };
             let app = &mut self.app;
             let out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            self.copied = out.platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
             self.texts.clear();
             fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
                 match s {
@@ -2266,6 +2318,48 @@ mod tests {
         let x = b.in_text(0, 0).x - 70.0;
         b.press(pos2(x, y), PointerButton::Primary);
         assert_eq!(b.app.breakpoints.iter().map(|b| b.at.clone()).collect::<Vec<_>>(), [Where::Line(b.dir.join("a.c"), 2)]);
+    }
+
+    #[test]
+    fn select_all_takes_the_whole_console_and_build_output() {
+        let mut b = Bench::new("select-all", &[("a.c", "int a;\n")]);
+        // more lines than fit on screen
+        b.app.console = (0..300).map(|i| (format!("line {i}"), LineKind::Reply)).collect();
+        b.app.console[0].1 = LineKind::Command;
+        b.app.console[1].1 = LineKind::Noise;
+        b.app.build.lines.lock().unwrap().extend((0..300).map(|i| format!("built {i}")));
+        let built = b.app.build.lines.lock().unwrap().join("\n");
+        b.frame(vec![]);
+        b.frame(vec![]);
+        b.click("line 299");
+        b.key(Key::A, Modifiers::COMMAND);
+        b.frame(vec![Event::Copy]);
+        let text = b.copied.clone().unwrap();
+        assert!(text.starts_with("> line 0\nline 2\n") && text.ends_with("line 299") && text.lines().count() == 299, "{text}");
+        // a click ends it: back to the clicked line
+        b.click("line 298");
+        b.frame(vec![Event::Copy]);
+        assert_eq!(b.copied.as_deref(), Some("line 298"));
+        b.app.bottom_tab = BottomTab::Build;
+        b.frame(vec![]);
+        b.click("built 5");
+        b.key(Key::A, Modifiers::COMMAND);
+        b.frame(vec![Event::Copy]);
+        assert_eq!(b.copied.as_deref(), Some(built.as_str()));
+        // in the command field and in the source, Cmd+A stays theirs
+        b.app.bottom_tab = BottomTab::Console;
+        b.frame(vec![]);
+        b.app.console_input = "help".into();
+        b.frame(vec![]);
+        b.click("help");
+        b.key(Key::A, Modifiers::COMMAND);
+        b.frame(vec![Event::Copy]);
+        assert_eq!(b.copied.as_deref(), Some("help"));
+        b.click("a.c");
+        b.press(b.in_text(0, 2), PointerButton::Primary);
+        b.key(Key::A, Modifiers::COMMAND);
+        b.frame(vec![Event::Copy]);
+        assert_eq!(b.copied.as_deref(), Some("int a;\n"));
     }
 
     #[test]

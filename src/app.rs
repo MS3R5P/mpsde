@@ -247,6 +247,9 @@ pub struct App {
     pub show_noise: bool,
     pub build: Build,
     pub bottom_tab: BottomTab,
+    // the Console and Build text: whether the last click was in there, and whether Cmd+A took it all
+    pub text_active: bool,
+    pub text_all: bool,
     pub chain: Option<Chain>,
     pub request: Option<Request>,
     pub hints: HashMap<Action, String>,
@@ -316,6 +319,8 @@ impl App {
             show_noise: false,
             build: Build::default(),
             bottom_tab: BottomTab::Console,
+            text_active: false,
+            text_all: false,
             chain: None,
             request: None,
             hints: HashMap::new(),
