@@ -341,7 +341,7 @@ impl App {
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
         let mut top = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min + vec2(12.0, 0.0), row.max - vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
         top.spacing_mut().item_spacing.x = 4.0;
-        if Btn::icon_only(Icon::Rescan, "Rescan").quiet().show(&mut top).on_hover_text("Read the folder, the open file and the ELF again (also done on its own every second)").clicked() {
+        if Btn::icon_only(Icon::Rescan, "Rescan").quiet().show(&mut top).on_hover_text("Read the folder, the open file and the ELF again (also done on its own every second, less often for a huge folder)").clicked() {
             rescan = true;
         }
         let w = top.available_width();
@@ -365,12 +365,18 @@ impl App {
                 let r = tree_row(ui, 0, Some(true), name, false, false);
                 folder_actions(ui, &r, &self.tree, true, &mut cx);
                 tree(ui, &self.tree, 1, &mut cx);
+                if self.scanning() {
+                    note(ui, "Reading the folder…");
+                }
             } else {
-                for p in self.tree.all_files() {
-                    let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy();
-                    if rel.to_lowercase().contains(&f) {
-                        file_row(ui, 0, p, &rel, &mut cx);
-                    }
+                // looked up once, not in every frame
+                if !self.filtered.as_ref().is_some_and(|(q, t, _)| *q == f && std::sync::Arc::ptr_eq(t, &self.tree)) {
+                    let rel = |p: &PathBuf| p.strip_prefix(&root).unwrap_or(p).to_string_lossy().into_owned();
+                    let hits = self.tree.all_files().into_iter().map(|p| (p.clone(), rel(p))).filter(|(_, r)| r.to_lowercase().contains(&f)).collect();
+                    self.filtered = Some((f.clone(), self.tree.clone(), hits));
+                }
+                for (p, rel) in self.filtered.iter().flat_map(|(_, _, hits)| hits) {
+                    file_row(ui, 0, p, rel, &mut cx);
                 }
             }
         });
@@ -1580,7 +1586,7 @@ fn tree(ui: &mut Ui, dir: &Dir, depth: usize, cx: &mut TreeCx) {
         if cx.reveal && inside {
             is_open = true;
         }
-        if !rename_row(ui, depth, &d.path, cx) {
+        if !rename_row(ui, depth, &d.path, cx) && !off_screen(ui) {
             let name = TreeName { text: &d.name, icon: if is_open { Icon::FolderOpen } else { Icon::Folder }, color: theme::c().folder };
             // closed: a dot when something in it is not saved
             let r = tree_row(ui, depth, Some(is_open), name, false, !is_open && cx.dirty.iter().any(|p| p.starts_with(&d.path)));
@@ -1599,11 +1605,24 @@ fn tree(ui: &mut Ui, dir: &Dir, depth: usize, cx: &mut TreeCx) {
     }
 }
 
+// A row scrolled out of sight only takes its place.
+fn off_screen(ui: &mut Ui) -> bool {
+    let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), theme::ROW_H));
+    let off = !ui.is_rect_visible(row);
+    if off {
+        ui.advance_cursor_after_rect(row);
+    }
+    off
+}
+
 fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
     if rename_row(ui, depth, f, cx) {
         return;
     }
     let selected = cx.current == Some(f);
+    if !(cx.reveal && selected) && off_screen(ui) {
+        return;
+    }
     let dirty = cx.dirty.iter().any(|p| p == f);
     let r = tree_row(ui, depth, None, TreeName { text, icon: file_icon(f), color: theme::file_color(f) }, selected, dirty);
     if cx.reveal && selected {
@@ -2345,6 +2364,35 @@ mod tests {
         b.frame(vec![]);
         b.click("Overwrite");
         assert_eq!(b.disk("a.c"), "one!?\n");
+    }
+
+    // How the window feels on a real folder: MPSDE_BENCH_ROOT=~/Documents cargo test --release huge -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn a_huge_folder_stays_quick() {
+        let root = std::env::var("MPSDE_BENCH_ROOT").expect("MPSDE_BENCH_ROOT");
+        let mut b = Bench::new("huge", &[("a.c", "")]);
+        let project = b.dir.join("t.mpsde");
+        std::fs::write(&project, format!("name = \"t\"\n[build]\nsource_root = {root:?}\n")).unwrap();
+        let t = std::time::Instant::now();
+        b.app = App::new(Config::load(&project).unwrap(), b.ctx.clone());
+        println!("open the project: {:?}", t.elapsed());
+        let run = |b: &mut Bench, what: &str| {
+            let (mut worst, mut sum, mut n) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
+            let start = std::time::Instant::now();
+            while start.elapsed().as_secs() < 8 {
+                let t = std::time::Instant::now();
+                b.app.poll();
+                b.frame(vec![]);
+                let e = t.elapsed();
+                (worst, sum, n) = (worst.max(e), sum + e, n + 1);
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            println!("{what}: {n} frames, average {:?}, worst {worst:?}", sum / n);
+        };
+        run(&mut b, "file tree");
+        b.app.file_filter = "main".into();
+        run(&mut b, "filter `main`");
     }
 
     #[test]

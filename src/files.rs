@@ -1,6 +1,8 @@
 // The project's folder as a tree, the way it is on disk (folders first, then files).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Open a folder or link with the desktop's default app (`open` on macOS, `xdg-open` elsewhere).
 // With `reveal` macOS selects the file in Finder; elsewhere its folder opens.
@@ -30,7 +32,17 @@ fn skipped(name: &str) -> bool {
 }
 
 pub fn scan(root: &Path) -> Dir {
-    let mut d = Dir { name: root.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), path: root.to_path_buf(), ..Default::default() };
+    scan_in(root, false)
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
+}
+
+// `linked`: already inside a folder reached through a link. Links in there are not followed, nor
+// one to a folder it lies in, so links in a circle end.
+fn scan_in(root: &Path, linked: bool) -> Dir {
+    let mut d = Dir::empty(root);
     let Ok(rd) = std::fs::read_dir(root) else { return d };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -38,22 +50,97 @@ pub fn scan(root: &Path) -> Dir {
             continue;
         }
         let p = crate::elf::normalize(&e.path());
-        if p.is_dir() {
-            d.dirs.push(scan(&p));
+        let kind = e.file_type();
+        if kind.as_ref().is_ok_and(|k| k.is_symlink()) && p.is_dir() {
+            let above = matches!((p.canonicalize(), root.canonicalize()), (Ok(to), Ok(here)) if here.starts_with(&to));
+            d.dirs.push(if linked || above { Dir::empty(&p) } else { scan_in(&p, true) });
+        } else if kind.is_ok_and(|k| k.is_dir()) {
+            d.dirs.push(scan_in(&p, linked));
         } else {
             d.files.push(p);
         }
     }
-    d.dirs.sort_by_key(|x| x.name.to_lowercase());
-    d.files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    d.dirs.sort_by_cached_key(|x| x.name.to_lowercase());
+    d.files.sort_by_cached_key(|f| name_of(f).to_lowercase());
     d
 }
 
 impl Dir {
+    pub fn empty(root: &Path) -> Dir {
+        Dir { name: name_of(root), path: root.to_path_buf(), ..Default::default() }
+    }
+
     pub fn all_files(&self) -> Vec<&PathBuf> {
-        let mut out: Vec<&PathBuf> = self.dirs.iter().flat_map(|d| d.all_files()).collect();
-        out.extend(&self.files);
+        let mut out = Vec::new();
+        self.each(&mut |d| out.extend(&d.files));
         out
+    }
+
+    // Folders in it first, then itself.
+    fn each<'a>(&'a self, f: &mut impl FnMut(&'a Dir)) {
+        for d in &self.dirs {
+            d.each(f);
+        }
+        f(self);
+    }
+
+    // The C and assembly files.
+    pub fn sources(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.all_files().into_iter().filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("c" | "h" | "s" | "S"))).cloned().collect();
+        out.sort();
+        out
+    }
+
+    // The folders with a header in them or below: where an #include can lead.
+    pub fn include_dirs(&self) -> Vec<&Path> {
+        let mut out = Vec::new();
+        self.add_include_dirs(&mut out);
+        out
+    }
+
+    fn add_include_dirs<'a>(&'a self, out: &mut Vec<&'a Path>) -> bool {
+        let at = out.len();
+        let mut any = self.files.iter().any(|f| matches!(f.extension().and_then(|x| x.to_str()), Some("h" | "inc")));
+        for d in &self.dirs {
+            any |= d.add_include_dirs(out);
+        }
+        if any {
+            out.insert(at, &self.path);
+        }
+        any
+    }
+}
+
+// A folder being read on its own thread, so that a huge one does not stop the window.
+pub struct Scan {
+    rx: std::sync::mpsc::Receiver<Scanned>,
+}
+
+pub struct Scanned {
+    // None: the same as before
+    pub changed: Option<(Arc<Dir>, Vec<PathBuf>)>,
+    pub took: Duration,
+}
+
+impl Scan {
+    pub fn start(root: PathBuf, before: Arc<Dir>, done: impl FnOnce() + Send + 'static) -> Scan {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let tree = scan(&root);
+            let changed = (tree != *before).then(|| {
+                let sources = tree.sources();
+                (Arc::new(tree), sources)
+            });
+            let _ = tx.send(Scanned { changed, took: t.elapsed() });
+            done();
+        });
+        Scan { rx }
+    }
+
+    // The result, waiting for it at most this long.
+    pub fn wait(&self, time: Duration) -> Option<Scanned> {
+        self.rx.recv_timeout(time).ok()
     }
 }
 
@@ -105,6 +192,25 @@ pub fn is_code(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_circle_end_and_includes_need_a_header() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in ["src/a.c", "inc/deep/a.h", "docs/x.txt"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&d, d.join("src/up")).unwrap();
+        std::os::unix::fs::symlink(d.join("inc"), d.join("src/inc")).unwrap();
+        std::os::unix::fs::symlink(d.join("src"), d.join("inc/src")).unwrap();
+        let t = scan(&d);
+        assert!(t.sources().contains(&d.join("src/a.c")) && t.sources().contains(&d.join("src/inc/deep/a.h")));
+        let inc = t.include_dirs();
+        assert!(inc.contains(&d.join("inc").as_path()) && inc.contains(&d.join("inc/deep").as_path()) && !inc.contains(&d.join("docs").as_path()));
+        std::fs::remove_dir_all(d).unwrap();
+    }
 
     #[test]
     fn rename_and_move_never_replace_anything() {

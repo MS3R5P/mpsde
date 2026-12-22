@@ -7,7 +7,7 @@ use crate::project::{Config, VOLTAGE_RANGE};
 use crate::settings::Action;
 use crate::device::{self, Breakpoints, Sfr};
 use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, TypeId};
-use crate::elf::{self, LineTable, Symbols};
+use crate::elf::{LineTable, Symbols};
 use crate::mdb::{LineKind, Out, Session};
 use crate::parse::{self, Event, Frame, Stop};
 use crate::mods::{self, Mods, Sample};
@@ -211,9 +211,14 @@ pub struct App {
     session_sw: bool,
     pub modules: Vec<(u32, String)>,
     pub source: SourceView,
-    pub tree: files::Dir,
+    pub tree: Arc<files::Dir>,
+    // the project folder being read, and how long the last time took
+    scan: Option<files::Scan>,
+    scan_took: Duration,
     pub tree_file: Option<PathBuf>,
     pub file_filter: String,
+    // the files that match it: the filter, the tree they are from, and each with its shown name
+    pub filtered: Option<(String, Arc<files::Dir>, Vec<(PathBuf, String)>)>,
     // the file or folder being renamed in the Files tree, and the text typed so far
     pub renaming: Option<(PathBuf, String)>,
     pub breakpoints: Vec<Breakpoint>,
@@ -250,6 +255,7 @@ pub struct App {
     elf_stamp: Option<(SystemTime, u64)>,
     elf_seen: Option<(SystemTime, u64)>,
     disk_checked: Instant,
+    scanned: Instant,
     // the preprocessor run that greys the open file's inactive #if branches
     pub(crate) cond_job: Option<(PathBuf, std::sync::mpsc::Receiver<cond::Result>)>,
     // the time base of value history (seconds since this project was opened)
@@ -282,9 +288,12 @@ impl App {
             session_sw: false,
             modules: Vec::new(),
             source: SourceView::default(),
-            tree: files::Dir::default(),
+            tree: Arc::default(),
+            scan: None,
+            scan_took: Duration::ZERO,
             tree_file: None,
             file_filter: String::new(),
+            filtered: None,
             renaming: None,
             breakpoints: Vec::new(),
             new_bp: String::new(),
@@ -314,6 +323,7 @@ impl App {
             elf_stamp: None,
             elf_seen: None,
             disk_checked: Instant::now(),
+            scanned: Instant::now(),
             cond_job: None,
             started: Instant::now(),
             next_id: 1,
@@ -393,14 +403,17 @@ impl App {
     // Changes made outside MPSDE (an editor, a terminal build, git): the Files tree follows the
     // folder and a new ELF is loaded once its writer is done with it.
     fn watch_disk(&mut self) {
+        if self.take_scan(Duration::ZERO) && self.cfg.elf.is_file() {
+            // code of files that were not known before
+            self.load_lines();
+        }
         if self.disk_checked.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.disk_checked = Instant::now();
-        let tree = files::scan(&self.cfg.source_root);
-        if tree != self.tree {
-            self.tree = tree;
-            self.sources = elf::source_files(&self.cfg.source_root);
+        // a folder that takes long is read less often: at most a tenth of the time
+        if self.scan.is_none() && self.scanned.elapsed() >= self.scan_took * 10 {
+            self.start_scan();
         }
         if self.build.running {
             return;
@@ -422,18 +435,14 @@ impl App {
     }
 
     // The flags the build compiles with, as far as the preprocessor cares: the chip and its pack,
-    // -D, and every source folder as -I.
+    // -D, and every folder with headers as -I.
     fn cond_flags(&self) -> Option<cond::Flags> {
         let mut args = self.cfg.chip_flags()?;
         if self.symbols.absolute.contains("__DEBUG") {
             args.push("-D__DEBUG".into());
         }
         args.extend(self.cfg.file.build.defines.iter().map(|d| format!("-D{}", d.trim())));
-        let mut dirs = vec![&self.tree];
-        while let Some(d) = dirs.pop() {
-            args.push(format!("-I{}", d.path.display()));
-            dirs.extend(&d.dirs);
-        }
+        args.extend(self.tree.include_dirs().iter().map(|d| format!("-I{}", d.display())));
         Some(cond::Flags { gcc: self.cfg.compiler(), args })
     }
 
@@ -481,8 +490,7 @@ impl App {
         self.source.cond_wanted = true;
         self.elf_stamp = source::stamp(&self.cfg.elf);
         self.elf_seen = self.elf_stamp;
-        self.sources = elf::source_files(&self.cfg.source_root);
-        self.tree = files::scan(&self.cfg.source_root);
+        self.scan_files();
         if !self.cfg.elf.is_file() {
             self.symbols = Symbols::default();
             self.lines = LineTable::default();
@@ -498,12 +506,16 @@ impl App {
             Ok(s) => self.symbols = s,
             Err(e) => self.status = format!("nm: {e}"),
         }
-        match LineTable::load(&self.cfg.binutil("readelf"), &self.cfg.elf, &self.cfg.source_root, &self.sources) {
-            Ok(t) => self.lines = t,
-            Err(e) => self.status = format!("readelf: {e}"),
-        }
+        self.load_lines();
         match Dwarf::load(&self.cfg.binutil("readelf"), &self.cfg.elf) {
             Ok(d) => self.dwarf = d,
+            Err(e) => self.status = format!("readelf: {e}"),
+        }
+    }
+
+    fn load_lines(&mut self) {
+        match LineTable::load(&self.cfg.binutil("readelf"), &self.cfg.elf, &self.cfg.source_root, &self.sources) {
+            Ok(t) => self.lines = t,
             Err(e) => self.status = format!("readelf: {e}"),
         }
     }
@@ -903,9 +915,45 @@ impl App {
         };
     }
 
+    // Read the project folder now. A normal one is done at once; a huge one goes on in the
+    // background and watch_disk takes it when it is ready.
     fn scan_files(&mut self) {
-        self.tree = files::scan(&self.cfg.source_root);
-        self.sources = elf::source_files(&self.cfg.source_root);
+        self.start_scan();
+        self.take_scan(Duration::from_millis(200));
+    }
+
+    fn start_scan(&mut self) {
+        if self.tree.path != self.cfg.source_root {
+            self.tree = Arc::new(files::Dir::empty(&self.cfg.source_root));
+            self.sources.clear();
+        }
+        let ctx = self.ctx.clone();
+        self.scan = Some(files::Scan::start(self.cfg.source_root.clone(), self.tree.clone(), move || ctx.request_repaint()));
+    }
+
+    // True when the folder was read and something in it changed.
+    fn take_scan(&mut self, wait: Duration) -> bool {
+        let Some(s) = self.scan.as_ref().and_then(|s| s.wait(wait)) else { return false };
+        self.scan = None;
+        self.scanned = Instant::now();
+        self.scan_took = s.took;
+        let Some((tree, sources)) = s.changed else { return false };
+        self.tree = tree;
+        let new = sources != self.sources;
+        self.sources = sources;
+        new
+    }
+
+    // Still reading the folder for the first time.
+    pub fn scanning(&self) -> bool {
+        self.scan.is_some() && self.tree.dirs.is_empty() && self.tree.files.is_empty()
+    }
+
+    // Wait until the whole folder is read (`mpsde check`).
+    pub fn finish_scan(&mut self) {
+        if self.take_scan(Duration::from_secs(120)) && self.cfg.elf.is_file() {
+            self.load_lines();
+        }
     }
 
     pub fn rename_path(&mut self, from: &Path, name: &str) {

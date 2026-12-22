@@ -171,26 +171,3 @@ pub fn normalize(p: &Path) -> PathBuf {
     }
     out
 }
-
-pub fn source_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(d) = dirs.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || name == "build" || name.starts_with("build-") {
-                continue;
-            }
-            if p.is_dir() {
-                dirs.push(p);
-            } else if matches!(p.extension().and_then(|x| x.to_str()), Some("c" | "h" | "s" | "S")) {
-                out.push(normalize(&p));
-            }
-        }
-    }
-    out.sort();
-    out
-}

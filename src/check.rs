@@ -80,6 +80,7 @@ pub fn run(project: &Path) -> i32 {
     }
 
     // the file with main(), as the source view shows it: code lines and greyed #if branches
+    app.finish_scan();
     let Some(file) = app.sources.iter().find(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("main("))).cloned() else { return 0 };
     let code = app.lines.code_lines(&file).map_or(0, |l| l.len());
     row("source", format!("{} ({code} lines with code)", file.display()));
