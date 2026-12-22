@@ -24,6 +24,7 @@ marks the end of the reply. Halts can arrive at any time and are parsed from the
 | PIC24, dsPIC30, dsPIC33 | XC-DSC or XC16 |
 | dsPIC33A | XC-DSC |
 | PIC32M | XC32 |
+| PIC32C (Arm: PIC32CK, CM, CX, CZ) | XC32; new and not tested on a chip yet, no SFR list |
 
 MPSDE picks the compiler from the chip name in the project (`pic = "PIC16F18877"`).
 
@@ -97,6 +98,7 @@ voltage = 3.3            # volts, only used when power_target = true
 [build]
 command = "make debug"              # runs in the project file's folder; output in the Build tab
 elf = "build/debug/app.elf"
+# image = "build/all.hex"           # optional: what Program writes when the ELF is not everything
 source_root = "."                   # folder the compiler ran in; the Files tree shows it
 defines = ["MY_FEATURE=1"]          # optional: -D macros of the build (for greying #if branches)
 
@@ -119,6 +121,12 @@ Found automatically: the newest MPLAB X (`mdb.sh`), or else an MDB-only tree
 and the newest device pack that has the chip (in MPLAB X's packs, `~/.mchp_packs` and
 `<install folder>/packs`). The device header, the linker script and the EDC file come from that
 pack.
+
+**Firmware from two projects** (a bootloader and an application, or the secure and non-secure halves of
+a TrustZone chip): each ELF is only one part, and programming erases the other. **Program** therefore
+writes the unified hex MPLAB X puts next to the ELF (`*.production.unified.hex`) when it is not older
+than the ELF, or the file you name as `image`. **Debug** always loads the ELF, since MDB has no symbols
+with a hex.
 
 **XC8 debug builds:** XC8 leaves no mark of a debug build in the ELF, so add
 `defines = ["__DEBUG"]` under `[build]` when you debug a debug build; otherwise MPSDE greys the

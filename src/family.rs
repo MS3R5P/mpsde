@@ -14,6 +14,8 @@ pub enum Family {
     Dspic33a,
     // PIC32M (MIPS): XC32, 32-bit data
     Pic32,
+    // PIC32C (Arm Cortex-M: PIC32CK, CM, CX, CZ): XC32, 32-bit data
+    Pic32c,
 }
 
 impl Family {
@@ -27,6 +29,7 @@ impl Family {
             "24" | "30" => Family::Pic16,
             "33" if core.starts_with("33A") => Family::Dspic33a,
             "33" => Family::Pic16,
+            "32" if core.starts_with("32C") => Family::Pic32c,
             "32" => Family::Pic32,
             _ => return None,
         })
@@ -38,6 +41,7 @@ impl Family {
             Family::Pic16 => "PIC24 / dsPIC (XC-DSC or XC16)",
             Family::Dspic33a => "dsPIC33A (XC-DSC)",
             Family::Pic32 => "PIC32 (XC32)",
+            Family::Pic32c => "PIC32C, Arm (XC32)",
         }
     }
 
@@ -47,7 +51,7 @@ impl Family {
             Family::Pic8 => &["xc8"],
             Family::Pic16 => &["xc-dsc", "xc16"],
             Family::Dspic33a => &["xc-dsc"],
-            Family::Pic32 => &["xc32"],
+            Family::Pic32 | Family::Pic32c => &["xc32"],
         }
     }
 
@@ -56,7 +60,7 @@ impl Family {
         match self {
             Family::Pic8 => 1,
             Family::Pic16 => 2,
-            Family::Dspic33a | Family::Pic32 => 4,
+            Family::Dspic33a | Family::Pic32 | Family::Pic32c => 4,
         }
     }
 
@@ -71,7 +75,7 @@ impl Family {
 
     // XC8, XC16 and XC-DSC put "_" before C names in the ELF; XC32 does not.
     pub fn underscore(self) -> bool {
-        self != Family::Pic32
+        !matches!(self, Family::Pic32 | Family::Pic32c)
     }
 
     // Program memory as its own space (`x /p`, 24-bit words): PIC24/dsPIC. PIC32 and dsPIC33A
@@ -84,7 +88,7 @@ impl Family {
     pub fn cpu_flag(self, device: &str) -> String {
         let core = core_name(device);
         match self {
-            Family::Pic32 => format!("-mprocessor={core}"),
+            Family::Pic32 | Family::Pic32c => format!("-mprocessor={core}"),
             _ => format!("-mcpu={core}"),
         }
     }
@@ -94,7 +98,7 @@ impl Family {
         match self {
             Family::Pic8 => pack.join("xc8"),
             Family::Pic16 | Family::Dspic33a => pack.join("xc16"),
-            Family::Pic32 => pack.to_path_buf(),
+            Family::Pic32 | Family::Pic32c => pack.to_path_buf(),
         }
     }
 
@@ -118,6 +122,8 @@ impl Family {
                 }
                 (dirs, format!("p{core}.h"))
             }
+            // include/pic32ck2051sg01100.h
+            Family::Pic32c => (vec![pack.join("include")], format!("pic{core}.h")),
         };
         dirs.iter().find_map(|d| {
             std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == want))

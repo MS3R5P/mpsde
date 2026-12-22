@@ -387,6 +387,8 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         ui.add(widgets::mono_field(&mut draft.build.command, "./build.sh debug", w)).on_hover_text("Runs in the project's folder");
     });
     row(ui, "ELF", |ui| path_field(ui, &mut draft.build.elf, &cfg.dir, false));
+    row(ui, "Program with", |ui| opt_path_field(ui, &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
+    hint(ui, "For firmware built from two projects (bootloader and application, secure and non-secure): the combined hex. Debug still loads the ELF.");
     row(ui, "Source root", |ui| path_field(ui, &mut draft.build.source_root, &cfg.dir, true));
     hint(ui, "The source root is the folder the compiler ran in. The Files list shows it.");
 
@@ -528,6 +530,19 @@ fn path_field(ui: &mut Ui, value: &mut String, dir: &Path, folder: bool) {
             *value = project::relative_to(dir, &p);
         }
     }
+}
+
+// A file that may be left empty (then `found` is used).
+fn opt_path_field(ui: &mut Ui, value: &mut Option<String>, dir: &Path, found: &str) {
+    let mut text = value.clone().unwrap_or_default();
+    let w = ui.available_width() - 86.0;
+    ui.add(widgets::mono_field(&mut text, found, w));
+    if Btn::new("Browse…").line().show(ui).clicked()
+        && let Some(p) = rfd::FileDialog::new().set_directory(dir).pick_file()
+    {
+        text = project::relative_to(dir, &p);
+    }
+    *value = (!text.trim().is_empty()).then_some(text);
 }
 
 fn opt_field(ui: &mut Ui, label: &str, value: &mut Option<String>, found: &str) {

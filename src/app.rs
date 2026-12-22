@@ -708,7 +708,7 @@ impl App {
                     self.kill_mdb();
                 } else if self.chain == Some(Chain::FlashConnect) {
                     self.chain = Some(Chain::Flash);
-                    self.send(format!("Program {}", self.cfg.elf.display()), Tag::Flashed);
+                    self.send(format!("Program {}", self.cfg.image().display()), Tag::Flashed);
                 } else {
                     self.target = Target::Halted;
                     self.status = format!("connected to {}", self.cfg.tool);
@@ -740,7 +740,9 @@ impl App {
                 let ok = lines.iter().any(|l| l.contains("Program succeeded"));
                 self.disconnect();
                 self.status = if ok {
-                    format!("programmed: the firmware stays on the chip and runs without {}", self.cfg.tool)
+                    let image = self.cfg.image();
+                    let what = image.file_name().filter(|_| image != self.cfg.elf).map_or(String::new(), |n| format!(" {}", n.to_string_lossy()));
+                    format!("programmed{what}: the firmware stays on the chip and runs without {}", self.cfg.tool)
                 } else {
                     "programming failed, see the console".into()
                 };
@@ -1001,8 +1003,9 @@ impl App {
         if !self.can_program() {
             return;
         }
-        if !self.cfg.elf.is_file() {
-            self.status = format!("no firmware to program: {} is missing, build first", self.cfg.elf.display());
+        let image = self.cfg.image();
+        if !image.is_file() {
+            self.status = format!("no firmware to program: {} is missing, build first", image.display());
             return;
         }
         if self.mdb.is_some() {

@@ -63,6 +63,9 @@ pub fn run(project: &Path) -> i32 {
         return 0;
     }
     row("ELF", app.cfg.elf.display());
+    if app.cfg.image() != app.cfg.elf {
+        row("programs", app.cfg.image().display());
+    }
     row("symbols", app.symbols.len());
     let main = app.symbols.get("main").map(|s| format!("0x{:x}", s.address));
     row("main()", main.unwrap_or_else(|| "not found".into()));

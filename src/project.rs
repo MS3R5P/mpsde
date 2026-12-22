@@ -60,6 +60,11 @@ impl Default for Tool {
 pub struct Build {
     pub command: String,
     pub elf: String,
+    // what Program writes when the ELF is not the whole firmware (a bootloader and an application,
+    // the secure and non-secure halves of a TrustZone chip): the combined hex. Unset: MPLAB X's
+    // unified hex next to the ELF, else the ELF.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     // folder the compiler ran in: DWARF file names are relative to it
     pub source_root: String,
     // -D macros the build passes (NAME or NAME=value), for greying inactive #if branches.
@@ -70,7 +75,7 @@ pub struct Build {
 
 impl Default for Build {
     fn default() -> Build {
-        Build { command: String::new(), elf: String::new(), source_root: ".".into(), defines: Vec::new() }
+        Build { command: String::new(), elf: String::new(), image: None, source_root: ".".into(), defines: Vec::new() }
     }
 }
 
@@ -151,6 +156,8 @@ pub struct Config {
     pub voltage: f64,
     pub software_breakpoints: bool,
     pub elf: PathBuf,
+    // the file Program writes, when the project names one
+    pub own_image: Option<PathBuf>,
     pub build_command: String,
     pub source_root: PathBuf,
     pub mdb: Option<PathBuf>,
@@ -215,6 +222,7 @@ impl Config {
             voltage: file.tool.voltage,
             software_breakpoints: file.tool.software_breakpoints,
             elf: if file.build.elf.is_empty() { PathBuf::new() } else { abs(&file.build.elf) },
+            own_image: opt(&file.build.image),
             build_command: file.build.command.clone(),
             source_root: abs(&file.build.source_root),
             mdb,
@@ -231,6 +239,21 @@ impl Config {
             mods_dir: abs(if file.mods.trim().is_empty() { "mpsde-mods" } else { file.mods.trim() }),
             dir,
             file,
+        }
+    }
+
+    // What Program writes: the project's own image, else the unified hex MPLAB X makes from a project
+    // and its loadables (app.production.elf -> app.production.unified.hex), else the ELF. A unified
+    // hex older than the ELF is from an earlier build.
+    pub fn image(&self) -> PathBuf {
+        if let Some(p) = &self.own_image {
+            return p.clone();
+        }
+        let time = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+        let unified = self.elf.with_extension("unified.hex");
+        match (time(&unified), time(&self.elf)) {
+            (Some(u), Some(e)) if u >= e => unified,
+            _ => self.elf.clone(),
         }
     }
 
@@ -437,11 +460,54 @@ pub fn installed_packs(mdb: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-// The newest installed pack that has the chip (its EDC file is <pack>/edc/<DEVICE>.PIC).
+// The folder of a pack that has the chip's files: the pack itself, or the chip series' folder in it.
+fn device_folder(pack: &Path, edc: &str) -> Option<PathBuf> {
+    let has = |d: &Path| d.join("edc").join(edc).is_file();
+    if has(pack) {
+        return Some(pack.to_path_buf());
+    }
+    std::fs::read_dir(pack).ok()?.flatten().map(|e| e.path()).find(|d| has(d))
+}
+
+// The newest installed pack that has the chip. Its EDC file is <pack>/edc/<DEVICE>.PIC, or for the
+// Arm chips one folder deeper, <pack>/PIC32CK-SG01/edc/<DEVICE>.PIC: then that folder is the one
+// with the headers, and the one -mdfp= takes.
 pub fn find_pack(device: &str, mdb: Option<&Path>) -> Option<PathBuf> {
     if device.trim().is_empty() {
         return None;
     }
     let edc = format!("{}.PIC", device.trim().to_uppercase());
-    installed_packs(mdb).into_iter().filter(|p| p.join("edc").join(&edc).is_file()).max_by_key(|p| pack_version(p))
+    installed_packs(mdb).into_iter().filter_map(|p| Some((pack_version(&p), device_folder(&p, &edc)?))).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, dir)| dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_chip_folder_and_the_image() {
+        let dir = std::env::temp_dir().join(format!("mpsde-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let series = dir.join("pack/PIC32CK-SG01");
+        std::fs::create_dir_all(series.join("edc")).unwrap();
+        std::fs::write(series.join("edc/PIC32CK2051SG01100.PIC"), "").unwrap();
+        assert_eq!(device_folder(&dir.join("pack"), "PIC32CK2051SG01100.PIC"), Some(series.clone()));
+        assert_eq!(device_folder(&series, "PIC32CK2051SG01100.PIC"), Some(series.clone()));
+        assert_eq!(device_folder(&dir.join("pack"), "PIC16F18877.PIC"), None);
+
+        let mut file = ProjectFile::new("t");
+        file.build.elf = "app.X.production.elf".into();
+        let resolve = |f: &ProjectFile| Config::resolve(f.clone(), &dir.join("t.mpsde")).image();
+        let (elf, unified) = (dir.join("app.X.production.elf"), dir.join("app.X.production.unified.hex"));
+        // from an earlier build: not used
+        std::fs::write(&unified, "").unwrap();
+        std::fs::File::options().write(true).open(&unified).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        std::fs::write(&elf, "").unwrap();
+        assert_eq!(resolve(&file), elf);
+        std::fs::write(&unified, "x").unwrap();
+        assert_eq!(resolve(&file), unified);
+        file.build.image = Some("all.hex".into());
+        assert_eq!(resolve(&file), dir.join("all.hex"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
