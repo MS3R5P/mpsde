@@ -46,7 +46,7 @@ pub fn run(project: &Path) -> i32 {
 
     let mut app = App::new(cfg, egui::Context::default());
     println!();
-    row("breakpoints", app.hw_bps.map_or("unknown".to_string(), |n| format!("{n} hardware")));
+    row("breakpoints", app.hw.map_or("unknown".to_string(), |b| format!("{} hardware{}", b.text(), match b.software { Some(true) => ", software breakpoints possible", Some(false) => ", no software breakpoints with this tool", None => "" })));
     row("SFRs", match app.sfrs.len() {
         0 => "none".to_string(),
         n => {

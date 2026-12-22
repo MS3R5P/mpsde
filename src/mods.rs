@@ -374,14 +374,14 @@ pub fn short(v: f64) -> String {
 pub fn color(name: &str) -> Option<Color32> {
     let n = name.trim().to_lowercase();
     Some(match n.as_str() {
-        "red" => theme::ERR,
-        "green" => theme::RUN,
-        "amber" | "orange" | "yellow" => theme::HALT,
-        "blue" => theme::ACC_TX,
-        "purple" => theme::SYN_MACRO,
-        "teal" | "cyan" => theme::FILE_CFG,
-        "grey" | "gray" => theme::TX2,
-        "white" => theme::TX,
+        "red" => theme::c().err,
+        "green" => theme::c().run,
+        "amber" | "orange" | "yellow" => theme::c().stop_shape,
+        "blue" => theme::c().blue,
+        "purple" => theme::c().syn_macro,
+        "teal" | "cyan" => theme::c().file_cfg,
+        "grey" | "gray" => theme::c().tx2,
+        "white" => theme::c().tx,
         _ => {
             let h = n.strip_prefix('#')?;
             let v = u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6)?;
@@ -390,7 +390,11 @@ pub fn color(name: &str) -> Option<Color32> {
     })
 }
 
-const PALETTE: [Color32; 6] = [theme::ACC_TX, theme::RUN, theme::HALT, theme::SYN_MACRO, theme::FILE_CFG, theme::ERR];
+// the colors of series that name none
+fn series_color(i: usize) -> Color32 {
+    let c = theme::c();
+    [c.blue, c.run, c.stop_shape, c.syn_macro, c.file_cfg, c.err][i % 6]
+}
 
 fn opt_color(m: &Map, key: &str) -> Option<Color32> {
     m.get(key).and_then(|d| color(&d.to_string()))
@@ -472,12 +476,12 @@ fn engine(sh: Rc<RefCell<Shared>>) -> Engine {
     let s = sh.clone();
     e.register_fn("xy", move |title: &str, xs: Array, ys: Array| {
         let points = xs.iter().zip(&ys).filter_map(|(x, y)| Some((num(x)?, num(y)?))).collect();
-        s.borrow_mut().push(Widget::Xy { title: title.into(), points, opts: plot_opts(&Map::new()), color: PALETTE[0] });
+        s.borrow_mut().push(Widget::Xy { title: title.into(), points, opts: plot_opts(&Map::new()), color: series_color(0) });
     });
     let s = sh.clone();
     e.register_fn("xy", move |title: &str, xs: Array, ys: Array, opts: Map| {
         let points = xs.iter().zip(&ys).filter_map(|(x, y)| Some((num(x)?, num(y)?))).collect();
-        let color = opt_color(&opts, "color").unwrap_or(PALETTE[0]);
+        let color = opt_color(&opts, "color").unwrap_or(series_color(0));
         s.borrow_mut().push(Widget::Xy { title: title.into(), points, opts: plot_opts(&opts), color });
     });
     let s = sh.clone();
@@ -564,7 +568,7 @@ fn plot(sh: &Shared, title: &str, series: &Array, opts: &Map) -> Widget {
             p.1 = p.1 * scale + offset;
         }
         let label = m.get("label").map(|l| l.to_string()).or(path).unwrap_or_else(|| format!("series {}", i + 1));
-        out.push(Series { label, color: opt_color(&m, "color").unwrap_or(PALETTE[i % PALETTE.len()]), points });
+        out.push(Series { label, color: opt_color(&m, "color").unwrap_or(series_color(i)), points });
     }
     Widget::Plot { title: title.into(), series: out, opts: plot_opts(opts) }
 }
@@ -580,10 +584,10 @@ pub fn draw(ui: &mut Ui, widgets: &[Widget], actions: &mut Vec<Action>) {
 fn draw_one(ui: &mut Ui, w: &Widget, actions: &mut Vec<Action>) {
     match w {
         Widget::Heading(t) => {
-            ui.label(RichText::new(t).font(theme::semibold(14.0)).color(theme::TX));
+            ui.label(RichText::new(t).font(theme::semibold(14.0)).color(theme::c().tx));
         }
         Widget::Label(t, c) => {
-            ui.label(RichText::new(t).color(c.unwrap_or(theme::TX)));
+            ui.label(RichText::new(t).color(c.unwrap_or(theme::c().tx)));
         }
         Widget::Separator => {
             ui.separator();
@@ -609,7 +613,7 @@ fn draw_one(ui: &mut Ui, w: &Widget, actions: &mut Vec<Action>) {
                 Action::Control(c) if c.contains("://") => format!("Open {c}"),
                 Action::Control(c) => c.replace('_', " "),
             };
-            if ui.button(label).on_hover_text(tip).clicked() {
+            if crate::widgets::Btn::new(label).line().show(ui).on_hover_text(tip).clicked() {
                 actions.push(action.clone());
             }
         }
@@ -619,13 +623,14 @@ fn draw_one(ui: &mut Ui, w: &Widget, actions: &mut Vec<Action>) {
 
 fn caption(ui: &mut Ui, t: &str) {
     if !t.is_empty() {
-        ui.label(RichText::new(t).font(theme::medium(11.0)).color(theme::TX2));
+        ui.label(RichText::new(t).font(theme::ui(12.0)).color(theme::c().tx2));
     }
 }
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::LINE)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 8, top: 2, bottom: 2 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 2.0;
         add(ui)
     });
 }
@@ -634,9 +639,9 @@ fn stat(ui: &mut Ui, title: &str, value: &str, unit: &str, color: Option<Color32
     card(ui, |ui| {
         caption(ui, title);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(value).font(theme::mono_semibold(22.0)).color(color.unwrap_or(theme::TX)));
+            ui.label(RichText::new(value).font(theme::semibold(24.0)).color(color.unwrap_or(theme::c().tx)));
             if !unit.is_empty() {
-                ui.label(RichText::new(unit).font(theme::ui(12.0)).color(theme::TX2));
+                ui.label(RichText::new(unit).font(theme::ui(12.0)).color(theme::c().tx2));
             }
         });
     });
@@ -645,24 +650,24 @@ fn stat(ui: &mut Ui, title: &str, value: &str, unit: &str, color: Option<Color32
 fn gauge(ui: &mut Ui, title: &str, value: f64, min: f64, max: f64, unit: &str, color: Option<Color32>) {
     card(ui, |ui| {
         two_ends(ui, 18.0, |ui| caption(ui, title), |ui| {
-            ui.label(RichText::new(format!("{} {unit}", short(value))).font(theme::mono_semibold(13.0)).color(theme::TX));
+            ui.label(RichText::new(format!("{} {unit}", short(value))).font(theme::medium(12.0)).color(theme::c().tx));
         });
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(r, 3.0, theme::SUNKEN);
+        p.rect_filled(r, 2.0, theme::c().line);
         let f = if max > min { ((value - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
         if f.is_finite() && f > 0.0 {
             let fill = Rect::from_min_max(r.min, pos2(r.left() + r.width() * f as f32, r.bottom()));
-            p.rect_filled(fill, 3.0, color.unwrap_or(theme::ACC));
+            p.rect_filled(fill, 2.0, color.unwrap_or(theme::c().blue));
         }
         two_ends(
             ui,
             14.0,
             |ui| {
-                ui.label(RichText::new(short(min)).font(theme::mono(10.0)).color(theme::TX3));
+                ui.label(RichText::new(short(min)).font(theme::ui(11.0)).color(theme::c().tx3));
             },
             |ui| {
-                ui.label(RichText::new(short(max)).font(theme::mono(10.0)).color(theme::TX3));
+                ui.label(RichText::new(short(max)).font(theme::ui(11.0)).color(theme::c().tx3));
             },
         );
     });
@@ -681,21 +686,24 @@ fn bits(ui: &mut Ui, title: &str, value: u64, names: &[String]) {
         caption(ui, title);
         let count = if names.is_empty() { 16 } else { names.len() };
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             for i in 0..count {
                 let name = names.get(i).cloned().unwrap_or_else(|| i.to_string());
                 if name.is_empty() {
                     continue;
                 }
                 let on = value >> i & 1 == 1;
-                let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                // filled when the bit is set, like a register's bits in the SFRs tab
+                let c = theme::c();
+                let font = theme::mono(11.0);
+                let (r, _) = ui.allocate_exact_size(vec2(crate::widgets::text_w(ui, &name, &font) + 14.0, 20.0), Sense::hover());
                 let p = ui.painter();
                 if on {
-                    p.circle_filled(r.center(), 4.5, theme::RUN);
+                    p.rect_filled(r, 3.0, c.ink);
                 } else {
-                    p.circle_stroke(r.center(), 4.0, Stroke::new(1.5, theme::TX3));
+                    p.rect_stroke(r, 3.0, Stroke::new(1.0, c.line2), egui::StrokeKind::Inside);
                 }
-                ui.label(RichText::new(name).font(theme::mono(11.0)).color(if on { theme::TX } else { theme::TX2 }));
-                ui.add_space(6.0);
+                p.text(r.center(), Align2::CENTER_CENTER, name, font, if on { c.ink_tx } else { c.tx2 });
             }
         });
     });
@@ -704,12 +712,12 @@ fn bits(ui: &mut Ui, title: &str, value: u64, names: &[String]) {
 fn table(ui: &mut Ui, headers: &[String], rows: &[Vec<String>]) {
     egui::Grid::new(ui.next_auto_id()).striped(true).spacing(vec2(16.0, 4.0)).show(ui, |ui| {
         for h in headers {
-            ui.label(RichText::new(h).font(theme::semibold(11.0)).color(theme::TX2));
+            ui.label(RichText::new(h).font(theme::ui(12.0)).color(theme::c().tx3));
         }
         ui.end_row();
         for r in rows {
             for c in r {
-                ui.label(RichText::new(c).font(theme::mono(11.0)));
+                ui.label(RichText::new(c).font(theme::mono(12.0)));
             }
             ui.end_row();
         }
@@ -734,7 +742,6 @@ impl Axes {
 fn axes(ui: &mut Ui, points: impl Iterator<Item = (f64, f64)> + Clone, opts: &PlotOpts) -> (Rect, egui::Response, Option<Axes>) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), opts.height), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, theme::SUNKEN);
     let finite = points.filter(|(x, y)| x.is_finite() && y.is_finite());
     let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
     for (x, y) in finite {
@@ -744,7 +751,7 @@ fn axes(ui: &mut Ui, points: impl Iterator<Item = (f64, f64)> + Clone, opts: &Pl
         y1 = y1.max(y);
     }
     if x0 > x1 {
-        p.text(rect.center(), Align2::CENTER_CENTER, "no samples yet", theme::ui(11.0), theme::TX3);
+        p.text(rect.center(), Align2::CENTER_CENTER, "no samples yet", theme::ui(11.0), theme::c().tx3);
         return (rect, resp, None);
     }
     y0 = opts.min.unwrap_or(y0);
@@ -758,13 +765,13 @@ fn axes(ui: &mut Ui, points: impl Iterator<Item = (f64, f64)> + Clone, opts: &Pl
         y0 -= if opts.min.is_none() { pad } else { 0.0 };
         y1 += if opts.max.is_none() { pad } else { 0.0 };
     }
-    let plot = Rect::from_min_max(rect.min + vec2(56.0, 8.0), rect.max - vec2(10.0, 8.0));
+    let plot = Rect::from_min_max(rect.min + vec2(48.0, 8.0), rect.max - vec2(8.0, 8.0));
     let a = Axes { plot, x: (x0, x1), y: (y0, y1) };
     for k in 0..=4 {
         let y = y0 + (y1 - y0) * k as f64 / 4.0;
         let at = a.at(x0, y);
-        p.hline(plot.x_range(), at.y, Stroke::new(1.0, theme::LINE));
-        p.text(pos2(plot.left() - 6.0, at.y), Align2::RIGHT_CENTER, short(y), theme::mono(10.0), theme::TX3);
+        p.hline(plot.x_range(), at.y, Stroke::new(1.0, theme::c().line));
+        p.text(pos2(plot.left() - 6.0, at.y), Align2::RIGHT_CENTER, short(y), theme::ui(11.0), theme::c().tx3);
     }
     (rect, resp, Some(a))
 }
@@ -789,18 +796,18 @@ fn plot_widget(ui: &mut Ui, title: &str, series: &[Series], opts: &PlotOpts) {
             if line.len() == 1 {
                 p.circle_filled(line[0], 2.5, s.color);
             } else {
-                p.add(egui::Shape::line(line, Stroke::new(1.5, s.color)));
+                p.add(egui::Shape::line(line, Stroke::new(2.0, s.color)));
             }
         }
         // the values under the mouse
         if let Some(h) = resp.hover_pos().filter(|h| a.plot.x_range().contains(h.x)) {
-            p.vline(h.x, a.plot.y_range(), Stroke::new(1.0, theme::LINE2));
+            p.vline(h.x, a.plot.y_range(), Stroke::new(1.0, theme::c().line2));
             let x = a.x.0 + (h.x - a.plot.left()) as f64 / a.plot.width() as f64 * (a.x.1 - a.x.0);
             let mut y = a.plot.top() + 4.0;
             for (s, pts) in series.iter().zip(&shown) {
                 if let Some(q) = pts.iter().min_by(|m, n| (m.0 - x).abs().total_cmp(&(n.0 - x).abs())) {
                     p.circle_filled(a.at(q.0, q.1), 3.0, s.color);
-                    p.text(pos2(h.x + 6.0, y), Align2::LEFT_TOP, format!("{} {}", s.label, short(q.1)), theme::mono(10.0), s.color);
+                    p.text(pos2(h.x + 6.0, y), Align2::LEFT_TOP, format!("{} {}", s.label, short(q.1)), theme::ui(11.0), s.color);
                     y += 13.0;
                 }
             }
@@ -812,7 +819,7 @@ fn plot_widget(ui: &mut Ui, title: &str, series: &[Series], opts: &PlotOpts) {
             let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().rect_filled(r.shrink(1.0), 2.0, s.color);
             let last = s.points.last().map_or("-".to_string(), |q| short(q.1));
-            ui.label(RichText::new(format!("{}  {last}", s.label)).font(theme::mono(10.0)).color(theme::TX2));
+            ui.label(RichText::new(format!("{}  {last}", s.label)).font(theme::ui(11.0)).color(theme::c().tx2));
             ui.add_space(8.0);
         }
     });
@@ -842,9 +849,9 @@ fn map_widget(ui: &mut Ui, m: &MapView) {
     caption(ui, &m.title);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), m.height), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, theme::SUNKEN);
+    p.rect_filled(rect, 4.0, theme::c().field);
     if !m.lat.is_finite() || !m.lon.is_finite() {
-        p.text(rect.center(), Align2::CENTER_CENTER, "no position", theme::ui(12.0), theme::TX3);
+        p.text(rect.center(), Align2::CENTER_CENTER, "no position", theme::ui(12.0), theme::c().tx3);
         return;
     }
     // local flat view around the current position, north up
@@ -863,16 +870,16 @@ fn map_widget(ui: &mut Ui, m: &MapView) {
         pos2(center.x + (x * px) as f32, center.y - (y * px) as f32)
     };
     // rings at half and full radius, and the cross through the point
-    p.hline(rect.x_range(), center.y, Stroke::new(1.0, theme::LINE));
-    p.vline(center.x, rect.y_range(), Stroke::new(1.0, theme::LINE));
+    p.hline(rect.x_range(), center.y, Stroke::new(1.0, theme::c().line));
+    p.vline(center.x, rect.y_range(), Stroke::new(1.0, theme::c().line));
     for (k, r) in [(0.5, radius * 0.5), (1.0, radius)] {
         let rp = (r * px) as f32;
-        p.circle_stroke(center, rp, Stroke::new(1.0, if k < 1.0 { theme::LINE } else { theme::LINE2 }));
-        p.text(center + vec2(rp * 0.707 + 3.0, -rp * 0.707 - 3.0), Align2::LEFT_BOTTOM, distance(r), theme::mono(10.0), theme::TX3);
+        p.circle_stroke(center, rp, Stroke::new(1.0, if k < 1.0 { theme::c().line } else { theme::c().line2 }));
+        p.text(center + vec2(rp * 0.707 + 3.0, -rp * 0.707 - 3.0), Align2::LEFT_BOTTOM, distance(r), theme::ui(11.0), theme::c().tx3);
     }
-    p.text(pos2(center.x, rect.top() + 4.0), Align2::CENTER_TOP, "N", theme::semibold(11.0), theme::TX2);
+    p.text(pos2(center.x, rect.top() + 4.0), Align2::CENTER_TOP, "N", theme::semibold(11.0), theme::c().tx2);
     // the track, older parts fainter
-    let color = m.color.unwrap_or(theme::ACC_TX);
+    let color = m.color.unwrap_or(theme::c().blue);
     let n = m.track.len();
     for (i, w) in m.track.windows(2).enumerate() {
         let a = 0.25 + 0.6 * (i as f32 / n.max(1) as f32);
@@ -880,9 +887,9 @@ fn map_widget(ui: &mut Ui, m: &MapView) {
     }
     if let Some(acc) = m.accuracy.filter(|a| *a > 0.0) {
         let r = (acc * px) as f32;
-        p.circle(center, r, theme::ACC_TX.gamma_multiply(0.10), Stroke::new(1.0, theme::ACC_TX.gamma_multiply(0.45)));
+        p.circle(center, r, theme::c().blue.gamma_multiply(0.10), Stroke::new(1.0, theme::c().blue.gamma_multiply(0.45)));
     }
-    let mark = theme::HALT;
+    let mark = theme::c().stop_shape;
     match m.heading {
         Some(h) => {
             // an arrow pointing where it moves
@@ -899,13 +906,13 @@ fn map_widget(ui: &mut Ui, m: &MapView) {
             p.circle_stroke(center, 9.5, Stroke::new(1.5, mark.gamma_multiply(0.6)));
         }
     }
-    p.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, lat_lon_text(m.lat, m.lon), theme::mono(11.0), theme::TX);
+    p.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, lat_lon_text(m.lat, m.lon), theme::mono(11.0), theme::c().tx);
     // where the mouse is, and how far from the point
     if let Some(h) = resp.hover_pos() {
         let (dx, dy) = (((h.x - center.x) as f64) / px, ((center.y - h.y) as f64) / px);
         let (lat, lon) = (m.lat + dy / M_PER_DEG_LAT, m.lon + dx / kx);
         let text = format!("{}  ({})", lat_lon_text(lat, lon), distance(dx.hypot(dy)));
-        p.text(rect.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, text, theme::mono(10.0), theme::TX2);
+        p.text(rect.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, text, theme::ui(11.0), theme::c().tx2);
     }
 }
 
@@ -921,7 +928,7 @@ fn xy_widget(ui: &mut Ui, title: &str, points: &[(f64, f64)], opts: &PlotOpts, c
         for q in &pts {
             p.circle_filled(*q, 2.5, color);
         }
-        p.text(pos2(a.plot.left(), rect.bottom() - 2.0), Align2::LEFT_BOTTOM, short(a.x.0), theme::mono(10.0), theme::TX3);
-        p.text(pos2(a.plot.right(), rect.bottom() - 2.0), Align2::RIGHT_BOTTOM, short(a.x.1), theme::mono(10.0), theme::TX3);
+        p.text(pos2(a.plot.left(), rect.bottom() - 2.0), Align2::LEFT_BOTTOM, short(a.x.0), theme::ui(11.0), theme::c().tx3);
+        p.text(pos2(a.plot.right(), rect.bottom() - 2.0), Align2::RIGHT_BOTTOM, short(a.x.1), theme::ui(11.0), theme::c().tx3);
     }
 }

@@ -155,9 +155,95 @@ fn parse_bit_structs(header: &str) -> HashMap<String, Vec<Field>> {
     out
 }
 
+// What a chip offers for breakpoints with one debug tool.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Breakpoints {
+    pub complex: u32,
+    pub simple: u32,
+    // None: not known
+    pub software: Option<bool>,
+}
+
+impl Breakpoints {
+    pub fn total(self) -> u32 {
+        self.complex + self.simple
+    }
+
+    // "1", or "3 complex + 5 simple"
+    pub fn text(self) -> String {
+        if self.simple > 0 { format!("{} complex + {} simple", self.complex, self.simple) } else { self.complex.to_string() }
+    }
+}
+
+// From the table of debug features that MPLAB X brings along (docs/FeatureSupport). It is read once
+// for each chip and tool.
+pub fn breakpoints(mdb: &Path, device: &str, tool: &str) -> Option<Breakpoints> {
+    type Known = std::collections::HashMap<(std::path::PathBuf, String, String), Option<Breakpoints>>;
+    thread_local!(static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default());
+    let key = (mdb.to_path_buf(), device.to_uppercase(), tool.to_lowercase());
+    if let Some(b) = KNOWN.with_borrow(|k| k.get(&key).copied()) {
+        return b;
+    }
+    let read = || {
+        let mdb = mdb.canonicalize().ok()?;
+        let table = mdb.ancestors().map(|a| a.join("docs/FeatureSupport/HWToolDebugFeatures.csv")).find(|p| p.is_file())?;
+        parse_breakpoints(&String::from_utf8_lossy(&std::fs::read(table).ok()?), &key.1, &key.2)
+    };
+    let b = read();
+    KNOWN.with_borrow_mut(|k| k.insert(key.clone(), b));
+    b
+}
+
+fn parse_breakpoints(table: &str, device: &str, tool: &str) -> Option<Breakpoints> {
+    let mut lines = table.lines();
+    let head: Vec<&str> = lines.find(|l| l.starts_with("Device,"))?.split(',').collect();
+    let col = |name: &str| head.iter().position(|h| h.starts_with(name));
+    let (hw, sw) = (col("Prog BPs")?, col("SW BPs")?);
+    let row: Vec<&str> = lines.map(|l| l.split(',').collect::<Vec<_>>()).find(|r| r[0].eq_ignore_ascii_case(device))?;
+    let tool = match tool.split(' ').next()? {
+        "pickit5" => "PK5",
+        "pickit4" => "PK4",
+        "pickitbasic" => "PKB",
+        "icd5" => "ICD5",
+        "icd4" => "ICD4",
+        "ice4" => "ICE4",
+        "snap" => "Snap",
+        _ => "",
+    };
+    // "3 + 5SP", or by tool: "1:ICE4-1:ICD5-...-N/A:Snap"
+    let value = |cell: &str| -> Option<String> {
+        let v = if cell.contains(':') { cell.split('-').find_map(|p| p.split_once(':').filter(|(_, t)| *t == tool))?.0 } else { cell };
+        Some(v.trim().to_string()).filter(|v| v != "N/A")
+    };
+    let count = value(row.get(hw)?)?;
+    let (complex, simple) = count.split_once('+').unwrap_or((&count, "0"));
+    Some(Breakpoints {
+        complex: complex.trim().parse().ok()?,
+        simple: simple.trim().trim_end_matches("SP").parse().ok()?,
+        software: row.get(sw).and_then(|c| value(c)).map(|v| v == "Yes"),
+    })
+}
+
 // edc:hwbpcount="3"
 pub fn hw_breakpoints(edc: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(edc).ok()?;
     let rest = text.split("edc:hwbpcount=\"").nth(1)?;
     rest.split('"').next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breakpoint_counts_come_from_the_table() {
+        let t = "ICE4:PK5,ICE4:PK5\nDevice,Prog BPs (1),Data BPs (1),SW BPs\nPIC16F18877,1,1,Yes\ndsPIC33CK256MP508,3 + 5SP,5,Yes:ICD5-No:PK5-No:Snap\nPIC16F570,1:ICE4-1:PK5-N/A:Snap,0,No:ICE4-No:PK5-N/A:Snap\n";
+        let get = |d, tool| parse_breakpoints(t, d, tool).map(|b| (b.complex, b.simple, b.software));
+        assert_eq!(get("PIC16F18877", "pickit5"), Some((1, 0, Some(true))));
+        assert_eq!(get("DSPIC33CK256MP508", "pickit5 1"), Some((3, 5, Some(false))));
+        assert_eq!(get("DSPIC33CK256MP508", "icd5"), Some((3, 5, Some(true))));
+        assert_eq!(get("PIC16F570", "pickit5"), Some((1, 0, Some(false))));
+        assert_eq!(get("PIC16F570", "snap"), None);
+        assert_eq!(get("PIC16F1", "pickit5"), None);
+    }
 }

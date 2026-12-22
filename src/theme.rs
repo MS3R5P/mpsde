@@ -1,106 +1,256 @@
-// The look: colors, sizes and fonts from the MPSDE design (dark only).
-// The whole token set is kept, also the colors no pane uses yet.
-#![allow(dead_code)]
+// The look: colors, sizes and fonts from the MPSDE design, in a dark and a light theme.
+// Color reports the target; everything else is grey (see `Palette`).
 // 1 point here = 1 CSS px in the design canvas.
 
-use crate::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Theme, Vec2};
+use crate::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Theme, ThemePreference, Vec2};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
+const fn hex(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-// surfaces
-pub const WIN: Color32 = rgb(0x17, 0x18, 0x1B);
-pub const PANEL: Color32 = rgb(0x1D, 0x1E, 0x22);
-pub const SUNKEN: Color32 = rgb(0x13, 0x14, 0x17);
-pub const RAISED: Color32 = rgb(0x26, 0x28, 0x2D);
-pub const HOVER: Color32 = rgb(0x2A, 0x2C, 0x32);
-pub const PRESS: Color32 = rgb(0x33, 0x36, 0x3D);
-pub const STRIPE: Color32 = rgb(0x1A, 0x1B, 0x1F);
-// lines
-pub const LINE: Color32 = rgb(0x2B, 0x2D, 0x33);
-pub const LINE2: Color32 = rgb(0x3B, 0x3E, 0x46);
-// text
-pub const TX: Color32 = rgb(0xE4, 0xE5, 0xE8);
-pub const TX2: Color32 = rgb(0xA0, 0xA4, 0xAD);
-pub const TX3: Color32 = rgb(0x5F, 0x63, 0x6C);
-pub const DIM: Color32 = rgb(0x80, 0x84, 0x8E);
-pub const LN: Color32 = rgb(0x6F, 0x73, 0x7D);
-// accent
-pub const ACC: Color32 = rgb(0x2F, 0x6B, 0xD8);
-pub const ACC_HOVER: Color32 = rgb(0x3A, 0x78, 0xE6);
-pub const ACC_TX: Color32 = rgb(0x7F, 0xB0, 0xFF);
-pub const SEL: Color32 = rgb(0x23, 0x36, 0x54);
-pub const FOCUS: Color32 = rgb(0x7F, 0xB0, 0xFF);
-// target state and feedback
-pub const RUN: Color32 = rgb(0x3D, 0xBE, 0x85);
-pub const RUN_BG: Color32 = rgb(0x16, 0x38, 0x28);
-pub const HALT: Color32 = rgb(0xF0, 0xAE, 0x45);
-pub const HALT_BG: Color32 = rgb(0x3A, 0x2E, 0x16);
-pub const CONN: Color32 = rgb(0x7F, 0xB0, 0xFF);
-pub const CONN_BG: Color32 = rgb(0x1C, 0x2B, 0x45);
-pub const ERR: Color32 = rgb(0xF2, 0x6B, 0x66);
-pub const ERR_BG: Color32 = rgb(0x3A, 0x1D, 0x1E);
-pub const WARN: Color32 = rgb(0xF0, 0xAE, 0x45);
-pub const WARN_BG: Color32 = rgb(0x38, 0x2C, 0x16);
-pub const PWR: Color32 = rgb(0xC9, 0x30, 0x2C);
-pub const DANGER: Color32 = rgb(0xC2, 0x36, 0x2F);
-// debugger
-pub const BP: Color32 = rgb(0xF0, 0x56, 0x4F);
-pub const BP_FAIL: Color32 = rgb(0xF0, 0xAE, 0x45);
-pub const CUR_BG: Color32 = rgb(0x3A, 0x30, 0x18);
-pub const CUR: Color32 = rgb(0xF0, 0xAE, 0x45);
-pub const CURSOR_BG: Color32 = rgb(0x20, 0x22, 0x27);
-pub const CHANGED: Color32 = rgb(0xF0, 0xAE, 0x45);
+// One name per role; DARK and LIGHT give each a value.
+pub struct Palette {
+    // surfaces: the source is the brightest one in both themes
+    // toolbar, status bar
+    pub win: Color32,
+    // side and tool panels
+    pub panel: Color32,
+    // the source
+    pub code: Color32,
+    // menus, outlined buttons
+    pub raised: Color32,
+    // under the mouse
+    pub hover: Color32,
+    pub press: Color32,
+    // text fields
+    pub field: Color32,
+    // the line the cursor is on
+    pub cursor: Color32,
+    // lines: between panels, around controls
+    pub line: Color32,
+    pub line2: Color32,
+    // text
+    pub tx: Color32,
+    pub tx2: Color32,
+    // addresses, line numbers
+    pub tx3: Color32,
+    // controls that are off
+    pub off: Color32,
+    // the one filled button, and bits that are set
+    pub ink: Color32,
+    pub ink2: Color32,
+    pub ink_tx: Color32,
+    // selection, focus and links: where you are
+    pub sel: Color32,
+    pub blue: Color32,
+    // amber: this stop. The current line, the PC and the values that changed
+    pub stop: Color32,
+    pub stop_shape: Color32,
+    pub stop_bg: Color32,
+    pub stop_line: Color32,
+    // green: running and live
+    pub run: Color32,
+    pub run_bg: Color32,
+    // the switch's knob when it is on
+    pub knob: Color32,
+    // red: breakpoints and errors; pwr while the probe powers the board
+    pub bp: Color32,
+    pub err: Color32,
+    pub pwr: Color32,
+    // orange, always with a triangle: warnings
+    pub warn: Color32,
+    // C source
+    pub syn_keyword: Color32,
+    pub syn_type: Color32,
+    pub syn_preproc: Color32,
+    pub syn_comment: Color32,
+    pub syn_inactive: Color32,
+    pub syn_string: Color32,
+    pub syn_number: Color32,
+    pub syn_macro: Color32,
+    pub syn_func: Color32,
+    pub syn_ident: Color32,
+    pub syn_punct: Color32,
+    // Files tree: one icon color per kind of file
+    pub folder: Color32,
+    pub file_c: Color32,
+    pub file_h: Color32,
+    pub file_asm: Color32,
+    pub file_doc: Color32,
+    pub file_cfg: Color32,
+    pub file_other: Color32,
+    // the pill under a variable the mouse is on
+    pub pill: Color32,
+    pub pill_edge: Color32,
+}
 
-// Files tree: one color per kind of file
-pub const FOLDER: Color32 = rgb(0xD6, 0xB3, 0x6A);
-pub const FILE_C: Color32 = rgb(0x7F, 0xB0, 0xFF);
-pub const FILE_H: Color32 = rgb(0xC3, 0x9B, 0xF5);
-pub const FILE_ASM: Color32 = rgb(0xE8, 0x8F, 0x5C);
-pub const FILE_DOC: Color32 = rgb(0x8F, 0xC9, 0x8A);
-pub const FILE_CFG: Color32 = rgb(0x5F, 0xC4, 0xC0);
-pub const FILE_OTHER: Color32 = rgb(0xA0, 0xA4, 0xAD);
-pub const TREE_ROW_H: f32 = 20.0;
+pub static DARK: Palette = Palette {
+    win: hex(0x121316),
+    panel: hex(0x18191D),
+    code: hex(0x1D1F24),
+    raised: hex(0x282A31),
+    hover: hex(0x272A31),
+    press: hex(0x353841),
+    field: hex(0x111215),
+    cursor: hex(0x24272D),
+    line: hex(0x2A2C33),
+    line2: hex(0x444853),
+    tx: hex(0xE6E7EA),
+    tx2: hex(0xA6AAB4),
+    tx3: hex(0x8B909B),
+    off: hex(0x5D616B),
+    ink: hex(0xE6E7EA),
+    ink2: hex(0xFFFFFF),
+    ink_tx: hex(0x121316),
+    sel: hex(0x2C3646),
+    blue: hex(0x7FB0FF),
+    stop: hex(0xF2B34C),
+    stop_shape: hex(0xF2B34C),
+    stop_bg: hex(0x3B3018),
+    stop_line: hex(0x352D1B),
+    run: hex(0x52CC94),
+    run_bg: hex(0x17372A),
+    knob: hex(0x10261C),
+    bp: hex(0xF0564F),
+    err: hex(0xF58580),
+    pwr: hex(0xC9302C),
+    warn: hex(0xF29A63),
+    syn_keyword: hex(0x7EA6FF),
+    syn_type: hex(0x5CC3E4),
+    syn_preproc: hex(0x74C476),
+    syn_comment: hex(0x979CA7),
+    syn_inactive: hex(0x666A75),
+    syn_string: hex(0xE5A664),
+    syn_number: hex(0xE6C481),
+    syn_macro: hex(0xC7A2F6),
+    syn_func: hex(0xF2F3F5),
+    syn_ident: hex(0xD4D6DB),
+    syn_punct: hex(0xA8ACB5),
+    folder: hex(0xA6AAB4),
+    file_c: hex(0x7FB0FF),
+    file_h: hex(0xC39BF5),
+    file_asm: hex(0xE88F5C),
+    file_doc: hex(0x8FC98A),
+    file_cfg: hex(0x5FC4C0),
+    file_other: hex(0xA6AAB4),
+    pill: hex(0x30333A),
+    pill_edge: hex(0x565B67),
+};
 
-// C source colors, after MPLAB X: bold blue keywords, green preprocessor, grey comments, orange strings
-pub const SYN_KEYWORD: Color32 = rgb(0x6E, 0x9C, 0xFF);
-pub const SYN_TYPE: Color32 = rgb(0x4F, 0xC1, 0xE9);
-pub const SYN_PREPROC: Color32 = rgb(0x6C, 0xC4, 0x6C);
-pub const SYN_COMMENT: Color32 = rgb(0x7D, 0x82, 0x8C);
-// code in an #if branch the compiler leaves out
-pub const SYN_INACTIVE: Color32 = rgb(0x55, 0x59, 0x61);
-pub const SYN_STRING: Color32 = rgb(0xE3, 0xA1, 0x5A);
-pub const SYN_NUMBER: Color32 = rgb(0xE6, 0xC0, 0x7B);
-pub const SYN_MACRO: Color32 = rgb(0xC3, 0x9B, 0xF5);
-pub const SYN_FUNC: Color32 = rgb(0xF2, 0xF3, 0xF5);
-pub const SYN_IDENT: Color32 = rgb(0xD4, 0xD6, 0xDB);
-pub const SYN_PUNCT: Color32 = rgb(0xA8, 0xAC, 0xB5);
-// the pill under a variable the mouse is on
-pub const PILL: Color32 = rgb(0x30, 0x33, 0x3A);
-pub const PILL_EDGE: Color32 = rgb(0x4A, 0x4E, 0x58);
+pub static LIGHT: Palette = Palette {
+    win: hex(0xE9EAED),
+    panel: hex(0xF4F5F7),
+    code: hex(0xFFFFFF),
+    raised: hex(0xFFFFFF),
+    hover: hex(0xE3E5EA),
+    press: hex(0xD5D8DF),
+    field: hex(0xFFFFFF),
+    cursor: hex(0xF1F3F6),
+    line: hex(0xD9DBE0),
+    line2: hex(0xB9BDC6),
+    tx: hex(0x1A1C21),
+    tx2: hex(0x4C515C),
+    tx3: hex(0x5F646F),
+    off: hex(0xA0A5AF),
+    ink: hex(0x1A1C21),
+    ink2: hex(0x33363E),
+    ink_tx: hex(0xFFFFFF),
+    sel: hex(0xD9E4F6),
+    blue: hex(0x1F5FCC),
+    stop: hex(0x7D4A00),
+    stop_shape: hex(0xD98A00),
+    stop_bg: hex(0xFFE9B5),
+    stop_line: hex(0xFFF1CF),
+    run: hex(0x0C6640),
+    run_bg: hex(0xCFEEDF),
+    knob: hex(0xFFFFFF),
+    bp: hex(0xD93A33),
+    err: hex(0xB02722),
+    pwr: hex(0xC9302C),
+    warn: hex(0xA3470F),
+    syn_keyword: hex(0x1D4FC4),
+    syn_type: hex(0x0B6885),
+    syn_preproc: hex(0x26722A),
+    syn_comment: hex(0x636873),
+    syn_inactive: hex(0x959AA5),
+    syn_string: hex(0xA34A00),
+    syn_number: hex(0x855600),
+    syn_macro: hex(0x7539BD),
+    syn_func: hex(0x1A1C21),
+    syn_ident: hex(0x2C2F36),
+    syn_punct: hex(0x5B606B),
+    folder: hex(0x5F646F),
+    file_c: hex(0x1F5FCC),
+    file_h: hex(0x7539BD),
+    file_asm: hex(0xB4531A),
+    file_doc: hex(0x2E7D32),
+    file_cfg: hex(0x0B7773),
+    file_other: hex(0x5F646F),
+    pill: hex(0xE9ECF2),
+    pill_edge: hex(0xB9BDC6),
+};
+
+static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+
+// The palette of the theme on screen.
+pub fn c() -> &'static Palette {
+    if IS_LIGHT.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+}
+
+// What the user picked in Settings > General.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+pub fn apply(ctx: &egui::Context, a: Appearance) {
+    ctx.set_theme(match a {
+        Appearance::System => ThemePreference::System,
+        Appearance::Light => ThemePreference::Light,
+        Appearance::Dark => ThemePreference::Dark,
+    });
+}
+
+// Follow the theme egui shows (the system's may change at any time). Call it before drawing;
+// true when it changed.
+pub fn sync(ctx: &egui::Context) -> bool {
+    let light = ctx.theme() == Theme::Light;
+    IS_LIGHT.swap(light, Ordering::Relaxed) != light
+}
 
 pub fn file_color(path: &std::path::Path) -> Color32 {
+    let c = c();
     match path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("c") => FILE_C,
-        Some("h") => FILE_H,
-        Some("s" | "inc" | "asm") => FILE_ASM,
-        Some("md" | "txt" | "pdf") => FILE_DOC,
-        Some("mpsde" | "toml" | "json" | "yml" | "yaml" | "sh" | "gld" | "ld" | "mk") => FILE_CFG,
-        _ if path.file_name().is_some_and(|n| n == "Makefile") => FILE_CFG,
-        _ => FILE_OTHER,
+        Some("c") => c.file_c,
+        Some("h") => c.file_h,
+        Some("s" | "inc" | "asm") => c.file_asm,
+        Some("md" | "txt" | "pdf") => c.file_doc,
+        Some("mpsde" | "toml" | "json" | "yml" | "yaml" | "sh" | "gld" | "ld" | "mk") => c.file_cfg,
+        _ if path.file_name().is_some_and(|n| n == "Makefile") => c.file_cfg,
+        _ => c.file_other,
     }
 }
 
 // fixed sizes
 pub const TOOLBAR_H: f32 = 40.0;
-pub const STATUS_H: f32 = 22.0;
-pub const SIDEBAR_W: f32 = 320.0;
-pub const BOTTOM_H: f32 = 290.0;
-pub const WATCH_ROW_H: f32 = 24.0;
+pub const STATUS_H: f32 = 26.0;
+pub const LEFT_W: f32 = 248.0;
+pub const RIGHT_W: f32 = 372.0;
+pub const BOTTOM_H: f32 = 284.0;
+pub const BREAKPOINTS_H: f32 = 186.0;
+pub const HEAD_H: f32 = 34.0;
+pub const TAB_H: f32 = 36.0;
+pub const ROW_H: f32 = 24.0;
+pub const LINE_H: f32 = 20.0;
 // room for the macOS window buttons, drawn by the system inside the toolbar
-pub const TRAFFIC_LIGHTS_W: f32 = 78.0;
+pub const TRAFFIC_LIGHTS_W: f32 = if cfg!(target_os = "macos") { 78.0 } else { 6.0 };
 
 const MEDIUM: &str = "inter-medium";
 const SEMIBOLD: &str = "inter-semibold";
@@ -146,70 +296,114 @@ fn fonts() -> FontDefinitions {
     f
 }
 
+
 fn widget(fill: Color32, stroke: Color32, fg: Color32) -> egui::style::WidgetVisuals {
     egui::style::WidgetVisuals {
         bg_fill: fill,
         weak_bg_fill: fill,
         bg_stroke: Stroke::new(1.0, stroke),
-        corner_radius: CornerRadius::same(5),
+        corner_radius: CornerRadius::same(6),
         fg_stroke: Stroke::new(1.0, fg),
         expansion: 0.0,
     }
 }
 
-fn visuals() -> egui::Visuals {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = PANEL;
-    v.window_fill = RAISED;
-    v.extreme_bg_color = SUNKEN;
-    v.text_edit_bg_color = Some(SUNKEN);
-    v.faint_bg_color = STRIPE;
-    v.code_bg_color = SUNKEN;
-    v.hyperlink_color = ACC_TX;
-    v.warn_fg_color = WARN;
-    v.error_fg_color = ERR;
-    v.weak_text_color = Some(TX2);
-    v.window_stroke = Stroke::new(1.0, LINE2);
+// Menus and hover texts float above the panels: the only things with a shadow.
+fn shadow(light: bool) -> Shadow {
+    Shadow { offset: [0, 6], blur: 20, spread: 0, color: Color32::from_black_alpha(if light { 40 } else { 110 }) }
+}
+
+fn visuals(c: &Palette, light: bool) -> egui::Visuals {
+    let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
+    v.panel_fill = c.panel;
+    v.window_fill = if light { c.raised } else { c.panel };
+    v.extreme_bg_color = c.field;
+    v.text_edit_bg_color = Some(c.field);
+    v.faint_bg_color = c.hover;
+    v.code_bg_color = c.field;
+    v.hyperlink_color = c.blue;
+    v.warn_fg_color = c.warn;
+    v.error_fg_color = c.err;
+    v.weak_text_color = Some(c.tx2);
+    v.window_stroke = Stroke::new(1.0, c.line2);
     v.window_corner_radius = CornerRadius::same(10);
-    v.menu_corner_radius = CornerRadius::same(7);
-    v.window_shadow = Shadow::NONE;
-    v.popup_shadow = Shadow { offset: [0, 1], blur: 0, spread: 0, color: Color32::from_black_alpha(90) };
-    v.selection.bg_fill = SEL;
-    v.selection.stroke = Stroke::new(1.0, ACC_TX);
-    v.text_cursor.stroke = Stroke::new(1.5, ACC_TX);
+    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_shadow = shadow(light);
+    v.popup_shadow = shadow(light);
+    v.selection.bg_fill = c.sel;
+    v.selection.stroke = Stroke::new(1.0, c.blue);
+    v.text_cursor.stroke = Stroke::new(1.5, c.blue);
     v.collapsing_header_frame = false;
-    v.indent_has_left_vline = true;
     v.striped = false;
-    v.widgets.noninteractive = widget(PANEL, LINE, TX);
-    v.widgets.inactive = widget(RAISED, LINE2, TX);
-    v.widgets.hovered = widget(HOVER, LINE2, TX);
-    v.widgets.active = widget(PRESS, FOCUS, TX);
-    v.widgets.open = widget(RAISED, LINE2, TX);
+    v.widgets.noninteractive = widget(c.panel, c.line, c.tx);
+    v.widgets.inactive = widget(c.raised, c.line2, c.tx);
+    v.widgets.hovered = widget(c.hover, c.line2, c.tx);
+    v.widgets.active = widget(c.press, c.line2, c.tx);
+    v.widgets.open = widget(c.hover, c.line2, c.tx);
     v
 }
 
 pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts());
-    ctx.set_theme(Theme::Dark);
-    ctx.set_visuals_of(Theme::Dark, visuals());
-    ctx.style_mut_of(Theme::Dark, |s| {
-        s.text_styles = [
-            (TextStyle::Small, ui(11.0)),
-            (TextStyle::Body, ui(12.0)),
-            (TextStyle::Button, medium(12.0)),
-            (TextStyle::Heading, semibold(15.0)),
-            (TextStyle::Monospace, mono(12.0)),
-        ]
-        .into();
-        let sp = &mut s.spacing;
-        sp.item_spacing = Vec2::new(6.0, 4.0);
-        sp.button_padding = Vec2::new(10.0, 4.0);
-        sp.interact_size = Vec2::new(24.0, 22.0);
-        sp.menu_margin = Margin::same(4);
-        sp.window_margin = Margin::same(12);
-        sp.indent = 14.0;
-        sp.icon_width = 14.0;
-        sp.icon_width_inner = 8.0;
-        sp.icon_spacing = 6.0;
-    });
+    ctx.set_visuals_of(Theme::Dark, visuals(&DARK, false));
+    ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, true));
+    for theme in [Theme::Dark, Theme::Light] {
+        ctx.style_mut_of(theme, |s| {
+            s.text_styles = [
+                (TextStyle::Small, ui(11.0)),
+                (TextStyle::Body, ui(13.0)),
+                (TextStyle::Button, medium(13.0)),
+                (TextStyle::Heading, semibold(15.0)),
+                (TextStyle::Monospace, mono(12.0)),
+            ]
+            .into();
+            let sp = &mut s.spacing;
+            sp.item_spacing = Vec2::new(8.0, 4.0);
+            sp.button_padding = Vec2::new(10.0, 4.0);
+            sp.interact_size = Vec2::new(24.0, 26.0);
+            sp.menu_margin = Margin::same(5);
+            sp.window_margin = Margin::same(12);
+            sp.indent = 14.0;
+            sp.icon_width = 15.0;
+            sp.icon_width_inner = 9.0;
+            sp.icon_spacing = 8.0;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // WCAG relative luminance and contrast
+    fn luminance(c: Color32) -> f64 {
+        let f = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    }
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for (name, p) in [("dark", &DARK), ("light", &LIGHT)] {
+            let text = [("tx", p.tx), ("tx2", p.tx2), ("tx3", p.tx3), ("run", p.run), ("stop", p.stop), ("err", p.err), ("warn", p.warn), ("blue", p.blue)];
+            for (role, fg) in text {
+                for (surface, bg) in [("win", p.win), ("panel", p.panel), ("code", p.code)] {
+                    assert!(contrast(fg, bg) >= 4.5, "{name}: {role} on {surface} is {:.2}", contrast(fg, bg));
+                }
+            }
+            let source = [p.syn_keyword, p.syn_type, p.syn_preproc, p.syn_comment, p.syn_string, p.syn_number, p.syn_macro, p.syn_func, p.syn_ident, p.syn_punct];
+            for fg in source {
+                assert!(contrast(fg, p.code) >= 4.5 && contrast(fg, p.stop_line) >= 4.5, "{name}: source color {fg:?}");
+            }
+            for (fg, bg) in [(p.stop, p.stop_bg), (p.run, p.run_bg), (p.ink_tx, p.ink), (p.tx, p.sel), (Color32::WHITE, p.pwr)] {
+                assert!(contrast(fg, bg) >= 4.5, "{name}: {fg:?} on {bg:?} is {:.2}", contrast(fg, bg));
+            }
+        }
+    }
 }

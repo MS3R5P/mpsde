@@ -179,7 +179,7 @@ fn tools() -> Vec<Value> {
             &[],
         ),
         tool("locals", "The call stack where the target stopped; each frame with its locals as value trees.", json!({}), &[]),
-        tool("breakpoints", "Breakpoints with location, address, state (set/off/pending/error) and the hardware breakpoint count.", json!({}), &[]),
+        tool("breakpoints", "Breakpoints with location, address, state (set/waiting/off/pending/error) and the hardware breakpoint count.", json!({}), &[]),
         tool(
             "build_log",
             "The build output (the Bottom panel's Build tab), live while a build runs: each line with its level, the parsed errors and warnings (file, line, column, message), and the result. Use `since` with the returned `next` to read only new lines.",
@@ -356,6 +356,7 @@ impl App {
                             BpState::Off => "off".to_string(),
                             BpState::Pending => "pending".into(),
                             BpState::Set(n) => format!("set (MDB #{n})"),
+                            BpState::Waiting => "waiting: all hardware breakpoints are in use, set when one is free".into(),
                             BpState::Error(e) => format!("error: {e}"),
                         };
                         let at = match &b.at {
@@ -365,7 +366,7 @@ impl App {
                         json!({ "at": at, "enabled": b.enabled, "address": b.address.map(|a| format!("0x{a:X}")), "state": state, "run_to_cursor": b.temporary })
                     })
                     .collect();
-                Ok(json!({ "software_breakpoints": self.cfg.software_breakpoints, "hardware_limit": self.hw_bps, "complex": self.hw_complex, "simple": self.cfg.simple_breakpoints.unwrap_or(0), "in_use": self.hw_in_use(), "breakpoints": list }))
+                Ok(json!({ "software_breakpoints": self.cfg.software_breakpoints, "hardware_limit": self.hw_bps, "complex": self.hw.map(|b| b.complex), "simple": self.hw.map(|b| b.simple), "software_supported": self.sw_support, "in_use": self.hw_in_use(), "breakpoints": list }))
             }
             "build_log" => {
                 let lines = self.build.lines.lock().map(|l| l.clone()).unwrap_or_default();

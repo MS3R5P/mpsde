@@ -3,6 +3,7 @@
 
 use crate::family::Family;
 use serde::{Deserialize, Serialize};
+use crate::device::{self, Breakpoints};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -274,6 +275,14 @@ impl Config {
     }
 
     // The device's EDC file: <pack>/edc/<DEVICE>.PIC
+    // The chip's breakpoints with this tool, when Microchip's files tell.
+    pub fn breakpoints(&self) -> Option<Breakpoints> {
+        let table = self.mdb.as_deref().and_then(|m| device::breakpoints(m, &self.device, &self.tool));
+        // the device file lists all of them only for 8-bit chips
+        let listed = || device::hw_breakpoints(&self.edc_path()?).filter(|_| self.family == Some(Family::Pic8));
+        table.or_else(|| Some(Breakpoints { complex: listed()?, simple: 0, software: None }))
+    }
+
     pub fn edc_path(&self) -> Option<PathBuf> {
         if self.device_edc.is_some() {
             return self.device_edc.clone();

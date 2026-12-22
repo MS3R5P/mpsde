@@ -1,16 +1,106 @@
-// The open source file. Reloaded when it changes on disk (edited in Zed, a git checkout, ...).
+// The open source file and its editor state. A file without unsaved changes is read again when it
+// changes on disk (edited in Zed, a git checkout, ...); unsaved changes are never replaced on their
+// own. Files with unsaved changes stay in memory when another file is opened, and a copy is kept in
+// MPSDE's settings folder, so that quitting or a crash does not lose them.
 
 use crate::syntax::{self, Span};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+// Quiet time after the last key press before the copy is written and #if branches are worked out.
+const SETTLE: Duration = Duration::from_millis(600);
+
+// A file's text as edited, and what is needed to write it back the way it was.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Buffer {
+    pub text: String,
+    // the text on disk when it was read or saved
+    saved: String,
+    // every line ends with \r\n on disk (the text here has \n)
+    crlf: bool,
+    // not UTF-8: every byte is one character
+    latin1: bool,
+    // modified time and size when read: a change in either means the file on disk is another one
+    #[serde(skip)]
+    stamp: Option<(SystemTime, u64)>,
+    // changed on disk while there were unsaved changes here
+    #[serde(skip)]
+    pub conflict: bool,
+}
+
+impl Buffer {
+    fn read(p: &Path) -> Result<Buffer, String> {
+        let stamp = stamp(p);
+        let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+        if bytes.contains(&0) {
+            return Err("a binary file, not shown".into());
+        }
+        let (text, latin1) = match String::from_utf8(bytes) {
+            Ok(t) => (t, false),
+            Err(e) => (e.into_bytes().iter().map(|&b| b as char).collect(), true),
+        };
+        let ends = text.matches("\r\n").count();
+        // mixed line ends stay in the text as they are
+        let crlf = ends > 0 && ends == text.matches('\n').count();
+        let text = if crlf { text.replace("\r\n", "\n") } else { text };
+        Ok(Buffer { saved: text.clone(), text, crlf, latin1, stamp, conflict: false })
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.text != self.saved
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        let text = if self.crlf { self.text.replace("\r\n", "\n").replace('\n', "\r\n") } else { self.text.clone() };
+        if !self.latin1 {
+            return Ok(text.into_bytes());
+        }
+        text.chars().map(|c| u8::try_from(c as u32).map_err(|_| format!("`{c}` does not exist in this file's encoding (Latin-1)"))).collect()
+    }
+
+    // Is the file on disk another one than the text this started from?
+    fn disk_differs(&mut self, p: &Path) -> bool {
+        let now = stamp(p);
+        if now == self.stamp {
+            return self.conflict;
+        }
+        // touched, but the same text
+        if let Ok(d) = Buffer::read(p)
+            && d.saved == self.saved
+        {
+            self.stamp = d.stamp;
+            self.conflict = false;
+            return false;
+        }
+        self.conflict = true;
+        true
+    }
+
+    fn save(&mut self, p: &Path, overwrite: bool) -> Result<(), String> {
+        if !overwrite && self.disk_differs(p) {
+            return Err("changed on disk too: use Reload or Overwrite above the source".into());
+        }
+        std::fs::write(p, self.bytes()?).map_err(|e| e.to_string())?;
+        self.saved = self.text.clone();
+        self.stamp = stamp(p);
+        self.conflict = false;
+        Ok(())
+    }
+}
+
 pub struct SourceView {
     pub path: Option<PathBuf>,
+    pub buf: Buffer,
+    // the text's lines, and their syntax colors
     pub lines: Vec<String>,
-    // syntax colors per line, made when the file is read
     pub spans: Vec<Vec<Span>>,
-    // the variable a context menu was opened on: line, columns, expression
-    pub menu_var: Option<(u32, usize, usize, String)>,
+    // the laid out text, kept until the text, the greyed lines or the theme change
+    pub job: Option<(u64, crate::egui::text::LayoutJob)>,
+    // where the context menu was opened: the line, and the variable there (columns, expression)
+    pub menu_line: u32,
+    pub menu_var: Option<(usize, usize, String)>,
     pub cursor: Option<u32>,
     pub scroll_to: Option<u32>,
     pub error: Option<String>,
@@ -19,41 +109,108 @@ pub struct SourceView {
     pub inactive: Vec<bool>,
     pub cond_wanted: bool,
     pub cond_error: Option<String>,
-    // modified time and size when read: a change in either reloads the file
-    stamp: Option<(SystemTime, u64)>,
+    // other files with unsaved changes
+    others: BTreeMap<PathBuf, Buffer>,
+    // where the copy of unsaved changes goes
+    backup: Option<PathBuf>,
+    edited: Option<Instant>,
     checked: Instant,
 }
 
 impl Default for SourceView {
     fn default() -> Self {
-        SourceView { path: None, lines: Vec::new(), spans: Vec::new(), menu_var: None, cursor: None, scroll_to: None, error: None, modified: None, inactive: Vec::new(), cond_wanted: false, cond_error: None, stamp: None, checked: Instant::now() }
+        SourceView {
+            path: None,
+            buf: Buffer::default(),
+            lines: Vec::new(),
+            spans: Vec::new(),
+            job: None,
+            menu_line: 0,
+            menu_var: None,
+            cursor: None,
+            scroll_to: None,
+            error: None,
+            modified: None,
+            inactive: Vec::new(),
+            cond_wanted: false,
+            cond_error: None,
+            others: BTreeMap::new(),
+            backup: None,
+            edited: None,
+            checked: Instant::now(),
+        }
     }
 }
 
 impl SourceView {
     pub fn open(&mut self, path: &Path) {
+        if self.path.as_deref() == Some(path) {
+            self.refresh();
+            return;
+        }
+        self.set_aside();
         self.path = Some(path.to_path_buf());
         self.cursor = None;
-        self.load();
+        self.menu_var = None;
+        match self.others.remove(path) {
+            Some(b) => {
+                self.buf = b;
+                self.error = None;
+                self.modified = stamp(path).map(|s| s.0);
+                self.text_changed();
+                self.cond_wanted = true;
+            }
+            None => self.load(),
+        }
     }
 
-    pub fn load(&mut self) {
+    // Keep the open file's unsaved changes while another file is shown.
+    fn set_aside(&mut self) {
+        if let Some(p) = self.path.take()
+            && self.buf.dirty()
+        {
+            self.others.insert(p, std::mem::take(&mut self.buf));
+        }
+    }
+
+    // Read the open file from disk; unsaved changes are dropped.
+    fn load(&mut self) {
         let Some(p) = &self.path else { return };
-        match std::fs::read_to_string(p) {
-            Ok(text) => {
-                self.lines = text.lines().map(|l| l.replace('\t', "    ")).collect();
-                self.spans = syntax::highlight(&self.lines);
+        match Buffer::read(p) {
+            Ok(b) => {
+                self.buf = b;
                 self.error = None;
             }
             Err(e) => {
-                self.lines.clear();
-                self.spans.clear();
+                self.buf = Buffer { stamp: stamp(p), ..Default::default() };
                 self.error = Some(format!("{}: {e}", p.display()));
             }
         }
-        self.stamp = stamp(p);
+        self.modified = self.buf.stamp.map(|s| s.0);
+        self.text_changed();
         self.cond_wanted = true;
-        self.modified = self.stamp.map(|s| s.0);
+    }
+
+    // Read the open file again, unless that would drop unsaved changes.
+    pub fn refresh(&mut self) {
+        if self.buf.dirty() {
+            if let Some(p) = &self.path {
+                self.buf.disk_differs(p);
+            }
+        } else {
+            self.load();
+        }
+    }
+
+    fn text_changed(&mut self) {
+        self.lines = self.buf.text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
+        self.spans = syntax::highlight(&self.lines);
+    }
+
+    // The text in the editor was changed by the user.
+    pub fn on_edit(&mut self) {
+        self.text_changed();
+        self.edited = Some(Instant::now());
     }
 
     pub fn show_line(&mut self, path: &Path, line: u32) {
@@ -63,18 +220,287 @@ impl SourceView {
         self.scroll_to = Some(line);
     }
 
-    pub fn check_reload(&mut self) {
+    pub fn poll(&mut self) {
+        if self.edited.is_some_and(|t| t.elapsed() >= SETTLE) {
+            self.edited = None;
+            self.cond_wanted = true;
+            self.write_backup();
+        }
         if self.checked.elapsed() < Duration::from_millis(500) {
             return;
         }
         self.checked = Instant::now();
         let Some(p) = &self.path else { return };
-        if stamp(p) != self.stamp {
+        if stamp(p) != self.buf.stamp {
+            self.refresh();
+        }
+    }
+
+    // ---- unsaved changes
+
+    pub fn is_dirty(&self, p: &Path) -> bool {
+        self.others.contains_key(p) || self.path.as_deref() == Some(p) && self.buf.dirty()
+    }
+
+    pub fn dirty_files(&self) -> Vec<PathBuf> {
+        let open = self.path.iter().filter(|_| self.buf.dirty());
+        self.others.keys().chain(open).cloned().collect()
+    }
+
+    pub fn save(&mut self, p: &Path, overwrite: bool) -> Result<(), String> {
+        let named = |e: String| format!("{} not saved: {e}", p.file_name().unwrap_or_default().to_string_lossy());
+        if self.path.as_deref() == Some(p) {
+            self.buf.save(p, overwrite).map_err(named)?;
+            self.modified = self.buf.stamp.map(|s| s.0);
+            self.cond_wanted = true;
+        } else if let Some(b) = self.others.get_mut(p) {
+            b.save(p, overwrite).map_err(named)?;
+            self.others.remove(p);
+        }
+        self.write_backup();
+        Ok(())
+    }
+
+    // Take the file from disk again and drop its unsaved changes.
+    pub fn reload(&mut self, p: &Path) {
+        self.others.remove(p);
+        if self.path.as_deref() == Some(p) {
+            self.edited = None;
             self.load();
+        }
+        self.write_backup();
+    }
+
+    // Files were renamed or moved: `to` gives a path's new place.
+    pub fn relocate(&mut self, to: impl Fn(&Path) -> PathBuf) {
+        if let Some(p) = &mut self.path {
+            *p = to(p);
+            self.cond_wanted = true;
+        }
+        self.others = std::mem::take(&mut self.others).into_iter().map(|(p, b)| (to(&p), b)).collect();
+        self.write_backup();
+    }
+
+    // ---- the copy of unsaved changes
+
+    // Use `file` for the copy, and take back what an earlier session left in it.
+    pub fn restore(&mut self, file: PathBuf) -> usize {
+        let kept: BTreeMap<PathBuf, Buffer> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        self.backup = Some(file);
+        let mut n = 0;
+        for (p, mut b) in kept {
+            match Buffer::read(&p) {
+                // someone saved the same text
+                Ok(d) if d.saved == b.text => continue,
+                Ok(d) => {
+                    b.conflict = d.saved != b.saved;
+                    b.stamp = d.stamp;
+                }
+                Err(_) => b.conflict = true,
+            }
+            n += 1;
+            if self.path.as_ref() == Some(&p) {
+                self.buf = b;
+                self.error = None;
+                self.text_changed();
+                self.cond_wanted = true;
+            } else {
+                self.others.insert(p, b);
+            }
+        }
+        n
+    }
+
+    pub fn write_backup(&self) {
+        let Some(file) = &self.backup else { return };
+        let mut all: BTreeMap<&Path, &Buffer> = self.others.iter().map(|(p, b)| (p.as_path(), b)).collect();
+        if let Some(p) = &self.path
+            && self.buf.dirty()
+        {
+            all.insert(p, &self.buf);
+        }
+        if all.is_empty() {
+            let _ = std::fs::remove_file(file);
+            return;
+        }
+        let write = || -> std::io::Result<()> {
+            if let Some(d) = file.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            // whole or not at all: a half written copy would lose the one before it
+            let part = file.with_extension("part");
+            std::fs::write(&part, serde_json::to_vec(&all)?)?;
+            std::fs::rename(&part, file)
+        };
+        if let Err(e) = write() {
+            eprintln!("copy of unsaved changes: {e}");
         }
     }
 }
 
 pub fn stamp(p: &Path) -> Option<(SystemTime, u64)> {
     std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+// ---- typing help (positions count characters, as egui's cursors do)
+
+// One step of indentation as the file does it: a tab if its first indented line starts with one.
+pub fn indent_unit(text: &str) -> &'static str {
+    match text.lines().find(|l| l.starts_with(['\t', ' ']) && !l.trim().is_empty() && !l.starts_with(" *")) {
+        Some(l) if l.starts_with('\t') => "\t",
+        _ => "    ",
+    }
+}
+
+// What Enter types: a new line as far in as this one, one step more after an opening brace.
+pub fn new_line(text: &str, at: usize) -> String {
+    let before: String = text.chars().take(at).collect();
+    let line = before.rsplit('\n').next().unwrap_or("");
+    let lead: String = line.chars().take_while(|c| matches!(c, ' ' | '\t')).collect();
+    let more = if line.trim_end().ends_with('{') { indent_unit(text) } else { "" };
+    format!("\n{lead}{more}")
+}
+
+// Move the lines of a selection one step in or out. Returns the text and the selection's new ends.
+pub fn shift_lines(text: &str, from: usize, to: usize, out: bool) -> (String, usize, usize) {
+    let unit = indent_unit(text);
+    let (mut a, mut b) = (from, to);
+    let mut at = 0;
+    let mut lines = Vec::new();
+    for l in text.split('\n') {
+        let len = l.chars().count();
+        // a selection that ends at the start of a line does not take that line
+        let inside = at + len >= from && (at < to || at == from);
+        let mut new = l.to_string();
+        if inside && !out && !l.trim().is_empty() {
+            new = format!("{unit}{l}");
+            let n = unit.chars().count();
+            a += if at < from { n } else { 0 };
+            b += n;
+        } else if inside && out {
+            let n = if l.starts_with('\t') { 1 } else { l.chars().take(4).take_while(|c| *c == ' ').count() };
+            new = l.chars().skip(n).collect();
+            a -= if at < from { n.min(from - at) } else { 0 };
+            b -= n.min(to.saturating_sub(at));
+        }
+        lines.push(new);
+        at += len + 1;
+    }
+    (lines.join("\n"), a, b.max(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mpsde-source-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn edit(s: &mut SourceView, text: &str) {
+        s.buf.text = text.into();
+        s.on_edit();
+    }
+
+    #[test]
+    fn saving_keeps_tabs_line_ends_and_encoding() {
+        let d = dir("bytes");
+        for (i, bytes) in [&b"a\tb\r\n\tc\r\n"[..], b"a\n\tb", b"a\r\nb\nc\r\n", b"// 25 \xB0C\nx\n", "// 25 \u{b0}C\n".as_bytes(), b""].iter().enumerate() {
+            let p = d.join(format!("{i}.c"));
+            std::fs::write(&p, bytes).unwrap();
+            let mut s = SourceView::default();
+            s.open(&p);
+            assert_eq!(s.error, None);
+            s.save(&p, false).unwrap();
+            assert_eq!(&std::fs::read(&p).unwrap(), bytes, "file {i}");
+        }
+        // a new line in a \r\n file ends like the others
+        let p = d.join("0.c");
+        let mut s = SourceView::default();
+        s.open(&p);
+        edit(&mut s, "a\tb\nnew\n\tc\n");
+        s.save(&p, false).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"a\tb\r\nnew\r\n\tc\r\n");
+        // a character Latin-1 does not have: nothing is written
+        let p = d.join("3.c");
+        s.open(&p);
+        edit(&mut s, "\u{20ac}\n");
+        assert!(s.save(&p, false).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"// 25 \xB0C\nx\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn unsaved_changes_survive_other_files_disk_changes_and_a_restart() {
+        let d = dir("unsaved");
+        let (a, b, copy) = (d.join("a.c"), d.join("b.c"), d.join("copy/x.json"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let mut s = SourceView::default();
+        assert_eq!(s.restore(copy.clone()), 0);
+        s.open(&a);
+        edit(&mut s, "a edited\n");
+        s.open(&b);
+        assert_eq!(s.buf.text, "b\n");
+        assert_eq!(s.dirty_files(), [a.clone()]);
+        s.open(&a);
+        assert_eq!(s.buf.text, "a edited\n");
+        s.open(&a);
+        s.refresh();
+        assert_eq!(s.buf.text, "a edited\n");
+        s.write_backup();
+
+        // the next session has them again; meanwhile the file changed on disk
+        std::fs::write(&a, "a from git\n").unwrap();
+        let mut s = SourceView::default();
+        assert_eq!(s.restore(copy.clone()), 1);
+        s.open(&a);
+        assert_eq!(s.buf.text, "a edited\n");
+        assert!(s.buf.conflict && s.save(&a, false).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a from git\n");
+        s.save(&a, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a edited\n");
+        assert!(!copy.exists() && s.dirty_files().is_empty());
+
+        // reload drops the changes, of a file in the background too
+        edit(&mut s, "a again\n");
+        s.open(&b);
+        s.reload(&a);
+        assert!(s.dirty_files().is_empty());
+        s.open(&a);
+        assert_eq!(s.buf.text, "a edited\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_file_changed_on_disk_is_not_overwritten() {
+        let d = dir("conflict");
+        let a = d.join("a.c");
+        std::fs::write(&a, "one\n").unwrap();
+        let mut s = SourceView::default();
+        s.open(&a);
+        edit(&mut s, "mine\n");
+        std::fs::write(&a, "theirs, longer\n").unwrap();
+        assert!(s.save(&a, false).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "theirs, longer\n");
+        s.reload(&a);
+        assert_eq!(s.buf.text, "theirs, longer\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn enter_and_tab_follow_the_indentation() {
+        assert_eq!(new_line("    a;", 6), "\n    ");
+        assert_eq!(new_line("if (x) {", 8), "\n    ");
+        assert_eq!(new_line("\tif (x) {", 9), "\n\t\t");
+        assert_eq!(new_line("a;", 2), "\n");
+        let t = "a\nb\n\nc\n";
+        assert_eq!(shift_lines(t, 0, 4, false), ("    a\n    b\n\nc\n".into(), 0, 12));
+        assert_eq!(shift_lines("    a\n    b\n\nc\n", 0, 12, true), (t.into(), 0, 4));
+        assert_eq!(shift_lines("\ta\n  b", 1, 6, true), ("a\nb".into(), 0, 3));
+        assert_eq!(shift_lines("ab\ncd", 1, 4, false), ("    ab\n    cd".into(), 5, 12));
+    }
 }

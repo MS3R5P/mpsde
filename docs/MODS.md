@@ -74,7 +74,7 @@ Check for missing values before doing math: `if has("x") { ... }`.
 | `gauge(title, value, min, max, unit)`, `gauge(..., color)` | a horizontal bar |
 | `plot(title, series)`, `plot(title, series, opts)` | a line chart over time |
 | `xy(title, xs, ys)`, `xy(title, xs, ys, opts)` | a scatter plot of two arrays |
-| `bits(title, value, names)` | one lamp per bit; `names[i]` is bit i, `""` skips a bit |
+| `bits(title, value, names)` | one box per bit, filled when it is set; `names[i]` is bit i, `""` skips a bit |
 | `table(headers, rows)` | a table; `rows` is an array of arrays |
 | `row()` ... `end_row()` | the widgets in between side by side, equal widths |
 | `button(label, action)` | `action`: `"run"`, `"halt"`, `"step"`, `"step_over"`, `"reset"`, `"build"` |

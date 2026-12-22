@@ -1,49 +1,81 @@
 // Drawing. Each pane is one method; actions go back through App methods.
+// Left: files and breakpoints (where). Right: call stack, locals and watches (what).
+// Middle: the source, with the tools below it.
 
-use crate::app::{App, BottomTab, BpState, Chain, LeftTab, Request, Target, Watch, Where};
+use crate::app::{App, BottomTab, BpState, Chain, Notice, Request, Target, Watch, Where};
 use crate::files::{self, Dir};
 use crate::mods;
+use crate::source;
 use crate::dwarf::{Edit, Fmt, Node, Val};
 use crate::icons::{self, Icon};
 use crate::syntax::{self, Span};
 use crate::theme;
-use crate::widgets::{self, Pill, ToolBtn};
+use crate::widgets::{self, Btn, State, Tab};
 use crate::settings::Action;
 use std::collections::{HashMap, HashSet};
 use crate::mdb::LineKind;
-use crate::egui::{self, Align2, Color32, FontId, Frame, Id, Key, Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, pos2, vec2};
+use crate::egui::{self, Align2, Color32, FontId, Frame, Id, Key, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
 use std::path::{Path, PathBuf};
-
-const RED: Color32 = theme::ERR;
-const ORANGE: Color32 = theme::WARN;
 
 impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
+        let c = theme::c();
+        self.notice(ui);
         egui::Panel::top("toolbar")
             .exact_size(theme::TOOLBAR_H)
             .resizable(false)
-            .frame(Frame::new().fill(theme::WIN).inner_margin(Margin { left: theme::TRAFFIC_LIGHTS_W as i8, right: 10, top: 0, bottom: 0 }))
+            .frame(Frame::new().fill(c.win).inner_margin(Margin { left: theme::TRAFFIC_LIGHTS_W as i8, right: 10, top: 0, bottom: 0 }))
             .show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status")
             .exact_size(theme::STATUS_H)
             .resizable(false)
-            .frame(Frame::new().fill(theme::WIN).inner_margin(Margin::symmetric(12, 0)))
+            .frame(Frame::new().fill(c.win))
             .show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("left")
-            .default_size(theme::SIDEBAR_W)
-            .min_size(220.0)
+        egui::Panel::left("where")
+            .default_size(theme::LEFT_W)
+            .min_size(200.0)
+            .max_size(600.0)
+            .resizable(true)
+            .frame(Frame::new().fill(c.panel))
+            .show(ui, |ui| {
+                fill(ui);
+                self.where_panel(ui)
+            });
+        egui::Panel::right("what")
+            .default_size(theme::RIGHT_W)
+            .min_size(280.0)
             .max_size(700.0)
             .resizable(true)
-            .frame(Frame::new().fill(theme::PANEL))
-            .show(ui, |ui| self.left_panel(ui));
-        egui::Panel::bottom("bottom")
+            .frame(Frame::new().fill(c.panel))
+            .show(ui, |ui| {
+                fill(ui);
+                self.what_panel(ui)
+            });
+        egui::Panel::bottom("tools")
             .default_size(theme::BOTTOM_H)
             .min_size(120.0)
             .resizable(true)
-            .frame(Frame::new().fill(theme::PANEL))
-            .show(ui, |ui| self.bottom_panel(ui));
-        egui::CentralPanel::no_frame().frame(Frame::new().fill(theme::SUNKEN).inner_margin(Margin::symmetric(8, 4))).show(ui, |ui| self.source_pane(ui));
+            .frame(Frame::new().fill(c.panel))
+            .show(ui, |ui| {
+                fill(ui);
+                self.tools_panel(ui)
+            });
+        egui::CentralPanel::no_frame().frame(Frame::new().fill(c.code)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.source_pane(ui)
+        });
         self.mod_windows(ui);
+    }
+
+    // The target's state as the user sees it: the short stops of live sampling still count as running.
+    fn shown_target(&self) -> Target {
+        if self.mdb.is_none() {
+            Target::Off
+        } else if self.target == Target::Halted && self.sample.active.is_some() {
+            Target::Running
+        } else {
+            self.target
+        }
     }
 
     // " (⌘B)" for hover text and buttons, or nothing when the action has no shortcut.
@@ -62,12 +94,13 @@ impl App {
             let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
-        let on = self.mdb.is_some();
-        let halted = on && self.target == Target::Halted;
-        let running = on && self.target == Target::Running;
+        let c = theme::c();
+        let target = self.shown_target();
+        let halted = target == Target::Halted;
+        let running = target == Target::Running;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let r = ToolBtn::new(&self.cfg.name).strong().chevron().show(ui);
+            let r = Btn::new(&self.cfg.name).bold().chevron().max_width(180.0).show(ui).on_hover_text(self.cfg.path.to_string_lossy());
             egui::Popup::menu(&r).show(|ui| {
                 if ui.button("New project…").clicked() {
                     self.request = Some(Request::New);
@@ -76,68 +109,117 @@ impl App {
                     self.request = Some(Request::Open);
                 }
                 ui.separator();
-                if ui.button(if cfg!(target_os = "macos") { "Reveal project file in Finder" } else { "Show project folder" }).on_hover_text(self.cfg.path.to_string_lossy()).clicked() {
+                if ui.button(if cfg!(target_os = "macos") { "Reveal project file in Finder" } else { "Show project folder" }).clicked() {
                     crate::files::open_external(self.cfg.path.as_os_str(), true);
                 }
             });
-            if ToolBtn::icon_only(Icon::Settings, "Settings").show(ui).on_hover_text(format!("Settings{}", self.hint(Action::Settings))).clicked() {
-                self.request = Some(Request::Settings);
-            }
-            self.mods_menu(ui);
-            widgets::vsep(ui);
-            if on {
-                if ToolBtn::new("Disconnect").icon(Icon::Disconnect).show(ui).clicked() {
-                    self.disconnect();
-                }
-                if ToolBtn::new("Kill MDB").quiet().show(ui).on_hover_text("Stop the MDB process at once (if it hangs)").clicked() {
-                    self.kill_mdb();
-                }
-            } else if ToolBtn::new("Connect").icon(Icon::Connect).show(ui).on_hover_text(format!("Connect to {}", self.cfg.tool)).clicked() {
-                self.connect();
-            }
-            widgets::vsep(ui);
-            let can_build = !self.build.running && !self.cfg.build_command.is_empty();
-            let label = if self.build.running && self.chain.is_none() { "Building" } else { "Build" };
-            if ToolBtn::new(label).icon(Icon::Build).busy(self.build.running && self.chain.is_none()).enabled(can_build).show(ui).on_hover_text(format!("Build{}", self.hint(Action::Build))).clicked() {
+            widgets::vsep(ui, 20.0);
+            let flashing = self.chain.is_some_and(Chain::flashing);
+            let can_build = !self.build.running && !flashing && !self.cfg.build_command.is_empty();
+            let tip = if self.cfg.build_command.is_empty() { "Set a build command in Settings > Project".to_string() } else { format!("Build{}", self.hint(Action::Build)) };
+            if Btn::new("Build").icon(Icon::Build).busy(self.build.running && self.chain.is_none()).enabled(can_build).show(ui).on_hover_text(tip).clicked() {
                 self.start_build();
             }
-            let debug = match self.chain {
-                Some(Chain::Build) => "Building",
-                Some(Chain::Connect) => "Connecting",
-                Some(Chain::Program) => "Programming",
-                None => "Debug",
+            let tip = if self.cfg.tool == "sim" {
+                "The simulator has no chip to program: use Debug".to_string()
+            } else {
+                format!("Write the firmware to the chip to stay: it runs without the probe. No halting or stepping; for that use Debug{}", self.hint(Action::Program))
             };
-            let can_debug = self.chain.is_none() && !self.build.running && self.target != Target::Connecting;
-            if ToolBtn::new(debug)
-                .icon(Icon::Debug)
-                .busy(self.chain.is_some())
-                .active(self.chain.is_some())
-                .enabled(can_debug)
-                .show(ui)
-                .on_hover_text(format!("Build, connect, program and run{}", self.hint(Action::Debug)))
-                .clicked()
-            {
-                self.debug();
-            }
-            if ToolBtn::new("Program").icon(Icon::Program).enabled(halted).show(ui).on_hover_text(format!("Program{}", self.hint(Action::Program))).clicked() {
+            if Btn::new("Program").icon(Icon::Program).busy(flashing).enabled(self.can_program()).show(ui).on_hover_text(tip).clicked() {
                 self.program();
             }
-            widgets::vsep(ui);
-            let cursor = self.source.path.clone().zip(self.source.cursor);
+            ui.add_space(4.0);
+            let can_debug = self.chain.is_none() && !self.build.running && target != Target::Connecting;
+            let tip = format!("Build, connect, program for debugging and run, with Halt, stepping and breakpoints. The chip needs the probe: use Program for firmware that stays{}", self.hint(Action::Debug));
+            if Btn::new("Debug").icon(Icon::Debug).ink().busy(self.chain.is_some() && !flashing).enabled(can_debug).show(ui).on_hover_text(tip).clicked() {
+                self.debug();
+            }
+            ui.add_space(14.0);
+            Frame::new().fill(c.panel).stroke(Stroke::new(1.0, c.line2)).corner_radius(8.0).inner_margin(Margin::symmetric(2, 1)).show(ui, |ui| self.run_controls(ui, halted, running));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if Btn::icon_only(Icon::Settings, "Settings").quiet().show(ui).on_hover_text(format!("Settings{}", self.hint(Action::Settings))).clicked() {
+                    self.request = Some(Request::Settings);
+                }
+                self.target_button(ui, target);
+                if self.cfg.power_target {
+                    widgets::power_label(ui, &format!("{} powers the target at {} V", self.cfg.tool, self.cfg.voltage));
+                }
+            });
+        });
+    }
+
+    // The message in the corner, until it is closed or no longer true.
+    fn notice(&mut self, ui: &Ui) {
+        let Some(n) = self.notice else { return };
+        if !self.too_many() {
+            self.notice = None;
+            return;
+        }
+        let c = theme::c();
+        let count = self.hw_bps.unwrap_or(0);
+        let chip = format!("This chip has {count} hardware breakpoint{}", if count == 1 { "" } else { "s" });
+        let (title, text, action) = match n {
+            Notice::TooMany if self.sw_support == Some(false) => ("Breakpoint limit exceeded", format!("{chip}, and {} cannot use software breakpoints on it. The extra ones wait until you turn another one off.", self.cfg.tool), None),
+            Notice::TooMany => ("Breakpoint limit exceeded", format!("{chip}. Enable software breakpoints to use more; until then the extra ones wait."), Some("Enable software breakpoints")),
+            Notice::NewSession => ("Software breakpoints are on", "They start with a new debug session: press Debug. That programs the chip again and restarts the firmware.".to_string(), Some("Debug")),
+        };
+        let can_debug = self.chain.is_none() && !self.build.running && self.target != Target::Connecting;
+        let (mut act, mut close) = (false, false);
+        egui::Area::new(Id::unique("mpsde-notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, [-12.0, -(theme::STATUS_H + 12.0)]).show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).fill(c.win).stroke(Stroke::new(1.0, c.line2)).corner_radius(10.0).inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.set_width(330.0);
+                ui.label(RichText::new(title).color(c.tx).strong());
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if let Some(a) = action {
+                        act = Btn::new(a).ink().enabled(n == Notice::TooMany || can_debug).show(ui).clicked();
+                    }
+                    close = Btn::new("Close").line().show(ui).clicked();
+                });
+            });
+        });
+        if close {
+            self.notice = None;
+        } else if act {
+            match n {
+                Notice::TooMany => self.enable_software_breakpoints(),
+                Notice::NewSession => self.debug(),
+            }
+        }
+    }
+
+    // Run and Halt share one place: only one of them can be used at a time.
+    fn run_controls(&mut self, ui: &mut Ui, halted: bool, running: bool) {
+        let c = theme::c();
+        let cursor = self.source.path.clone().zip(self.source.cursor);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if running {
+                if Btn::new("Halt").icon(Icon::Halt).bold().color(c.stop).width(78.0).height(26.0).show(ui).on_hover_text(format!("Halt{}", self.hint(Action::Halt))).clicked() {
+                    self.halt();
+                }
+            } else if Btn::new("Run").icon(Icon::Run).bold().color(c.run).width(78.0).height(26.0).enabled(halted).show(ui).on_hover_text(format!("Run{}", self.hint(Action::Run))).clicked() {
+                self.run();
+            }
+            widgets::vsep(ui, 16.0);
             let controls = [
-                (Icon::Run, "Run", Action::Run, halted),
-                (Icon::Halt, "Halt", Action::Halt, running),
-                (Icon::StepInto, "Step into", Action::Step, halted),
                 (Icon::StepOver, "Step over", Action::StepOver, halted),
-                (Icon::Reset, "Reset", Action::Reset, on && self.target != Target::Connecting),
+                (Icon::StepInto, "Step into", Action::Step, halted),
                 (Icon::RunToCursor, "Run to cursor", Action::RunToCursor, halted && cursor.is_some()),
+                (Icon::Reset, "Reset", Action::Reset, halted || running),
             ];
             for (icon, name, action, enabled) in controls {
-                let r = ToolBtn::icon_only(icon, name).enabled(enabled).show(ui).on_hover_text(format!("{name}{}", self.hint(action)));
+                if action == Action::Reset {
+                    widgets::vsep(ui, 16.0);
+                }
+                let r = Btn::icon_only(icon, name).width(28.0).height(26.0).enabled(enabled).show(ui).on_hover_text(format!("{name}{}", self.hint(action)));
                 if r.clicked() {
                     match action {
-                        Action::Run => self.run(),
-                        Action::Halt => self.halt(),
                         Action::Step => self.step(),
                         Action::StepOver => self.step_over(),
                         Action::Reset => self.reset(),
@@ -149,211 +231,332 @@ impl App {
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let pc = self.stop.as_ref().map(|s| format!("PC 0x{:X}", s.address));
-                match self.target {
-                    Target::Off => widgets::pill(ui, Pill::Off, "Not connected", None),
-                    Target::Connecting => widgets::pill(ui, Pill::Busy, if self.chain == Some(Chain::Program) { "Programming" } else { "Connecting" }, None),
-                    Target::Halted => widgets::pill(ui, Pill::Halted, "Halted", pc.as_deref()),
-                    Target::Running => widgets::pill(ui, Pill::Running, "Running", None),
-                };
-                widgets::vsep(ui);
-                if self.cfg.power_target {
-                    widgets::power_label(ui, &format!("{} powers the target at {} V", self.cfg.tool, self.cfg.voltage));
-                } else {
-                    ui.label(RichText::new("External power").font(theme::ui(11.0)).color(theme::TX2)).on_hover_text("The probe does not power the board");
+        });
+    }
+
+    // The target at the right of the toolbar: Connect, or its state with Disconnect and Kill MDB in a menu.
+    fn target_button(&mut self, ui: &mut Ui, target: Target) {
+        let pc = self.stop.as_ref().map(|s| format!("PC 0x{:X}", s.address));
+        let r = match target {
+            Target::Off => {
+                if Btn::new("Connect").icon(Icon::Connect).line().show(ui).on_hover_text(format!("Connect to {}", self.cfg.tool)).clicked() {
+                    self.connect();
                 }
-            });
+                return;
+            }
+            Target::Connecting if self.chain == Some(Chain::Flash) => widgets::state(ui, State::Busy, "Programming", None),
+            Target::Connecting => widgets::state(ui, State::Busy, "Connecting", None),
+            Target::Halted if self.chain == Some(Chain::Program) => widgets::state(ui, State::Busy, "Programming", None),
+            Target::Halted => widgets::state(ui, State::Halted, "Halted", pc.as_deref()),
+            Target::Running => widgets::state(ui, State::Running, "Running", None),
+        };
+        egui::Popup::menu(&r).show(|ui| {
+            if ui.button("Disconnect").clicked() {
+                self.disconnect();
+            }
+            if ui.button("Kill MDB").on_hover_text("Stop the MDB process at once (if it hangs)").clicked() {
+                self.kill_mdb();
+            }
         });
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
-        let small = |t: &str| RichText::new(t).font(theme::ui(11.0)).color(theme::TX2);
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
-            if let Some(chain) = self.chain {
-                let now = match chain {
-                    Chain::Build => 0,
-                    Chain::Connect => 1,
-                    Chain::Program => 2,
-                };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (i, step) in ["Build", "Connect", "Program", "Run"].iter().enumerate() {
+        let c = theme::c();
+        let target = self.shown_target();
+        widgets::bar(
+            ui,
+            theme::STATUS_H,
+            (16.0, 16.0),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let main = |t: String| RichText::new(t).font(theme::ui(12.0)).color(c.tx);
+                if let Some(chain) = self.chain {
+                    let now = match chain {
+                        Chain::Build => 0,
+                        Chain::Connect => 1,
+                        Chain::Program => 2,
+                        Chain::FlashConnect => 0,
+                        Chain::Flash => 1,
+                    };
+                    let steps: &[&str] = if chain.flashing() { &["Connect", "Program"] } else { &["Build", "Connect", "Program", "Run"] };
+                    for (i, step) in steps.iter().enumerate() {
                         let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                        let color = if i < now { theme::RUN } else if i == now { theme::ACC_TX } else { theme::TX3 };
-                        if i < now {
-                            icons::paint(ui.painter(), rect, Icon::Check, color);
-                        } else if i == now {
-                            widgets::spinner(ui, ui.painter(), rect.center(), 4.5, color);
+                        if i == now {
+                            widgets::spinner(ui, ui.painter(), rect.center(), 4.5, c.tx);
                         } else {
-                            icons::paint(ui.painter(), rect, Icon::Ring, color);
+                            icons::paint(ui.painter(), rect, if i < now { Icon::Check } else { Icon::Ring }, if i < now { c.run } else { c.off });
                         }
-                        let t = RichText::new(*step).font(if i == now { theme::semibold(11.0) } else { theme::ui(11.0) });
-                        ui.label(if i > now { t.color(theme::TX3) } else { t.color(theme::TX) });
-                        ui.add_space(4.0);
+                        let font = if i == now { theme::semibold(12.0) } else { theme::ui(12.0) };
+                        ui.label(RichText::new(*step).font(font).color(if i > now { c.tx3 } else { c.tx }));
+                        ui.add_space(6.0);
                     }
-                });
-            } else if let Some(b) = &self.busy {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    widgets::spinner(ui, ui.painter(), rect.center(), 4.0, theme::ACC_TX);
-                    ui.label(RichText::new(b.chars().take(70).collect::<String>()).font(theme::mono(11.0)).color(theme::TX));
-                });
-            } else {
-                ui.label(small(match self.target {
-                    Target::Off => "Not connected",
-                    Target::Connecting => "Connecting",
-                    Target::Halted => "Ready",
-                    Target::Running => "Target running",
-                }));
-            }
-            if !self.status.is_empty() {
-                ui.label(small(&self.status));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(s) = &self.stop
-                    && let (Some(f), Some(l)) = (&s.file, s.line)
-                {
-                    let name = Path::new(f).file_name().map_or(f.clone(), |n| n.to_string_lossy().into_owned());
-                    ui.label(RichText::new(format!("{name}:{l}")).font(theme::mono(11.0)).color(theme::TX2));
-                }
-                let bps = if self.cfg.software_breakpoints {
-                    format!("SW breakpoints {}", self.hw_in_use())
+                } else if let Some(b) = self.busy.as_ref().filter(|_| target != Target::Running) {
+                    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    widgets::spinner(ui, ui.painter(), rect.center(), 4.5, c.tx);
+                    ui.label(RichText::new(b.chars().take(70).collect::<String>()).font(theme::mono(12.0)).color(c.tx));
                 } else {
-                    format!("HW breakpoints {} / {}", self.hw_in_use(), self.hw_bps.map_or("?".into(), |n| n.to_string()))
-                };
-                ui.label(small(&bps));
+                    ui.label(main(match target {
+                        Target::Off => "Not connected".into(),
+                        Target::Connecting => "Connecting".into(),
+                        Target::Running => "Target running".into(),
+                        Target::Halted => match self.stop.as_ref().and_then(|s| s.file.as_deref().zip(s.line)) {
+                            Some((f, l)) => format!("Stopped at {}:{l}", file_name(Path::new(f))),
+                            None => "Stopped".into(),
+                        },
+                    }));
+                }
+                if !self.status.is_empty() {
+                    ui.add_space(10.0);
+                    ui.add(egui::Label::new(widgets::small(&self.status)).truncate()).on_hover_text(&self.status);
+                }
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
                 if self.cfg.power_target {
-                    ui.label(RichText::new(format!("Probe powers target, {} V", self.cfg.voltage)).font(theme::semibold(11.0)).color(theme::ERR));
+                    ui.label(RichText::new(format!("Probe power, {} V", self.cfg.voltage)).font(theme::semibold(12.0)).color(c.err));
                 } else {
-                    ui.label(small("External power"));
+                    ui.label(widgets::small("External power")).on_hover_text("The probe does not power the board");
                 }
-                ui.label(small(&self.cfg.tool));
-                ui.label(RichText::new(&self.cfg.device).font(theme::mono(11.0)).color(theme::TX2));
-            });
-        });
+                ui.label(widgets::small(&self.cfg.tool));
+                ui.label(RichText::new(&self.cfg.device).font(theme::mono(12.0)).color(c.tx2));
+            },
+        );
     }
 
-    fn left_panel(&mut self, ui: &mut Ui) {
-        Frame::new().inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-            let items = [
-                (LeftTab::Files, "Files", None),
-                (LeftTab::Breakpoints, "Breakpoints", Some((self.breakpoints.len().to_string(), false))),
-                (LeftTab::Variables, "Variables", None),
-                (LeftTab::Watches, "Watches", Some((self.user_watches().count().to_string(), false))),
-            ];
-            widgets::segmented(ui, "left-tabs", &mut self.left_tab, &items, true);
+    // ---- left: files and breakpoints
+
+    fn where_panel(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::Panel::bottom("breakpoints").default_size(theme::BREAKPOINTS_H).min_size(110.0).resizable(true).frame(Frame::new()).show(ui, |ui| {
+            fill(ui);
+            self.breakpoints_pane(ui)
         });
-        widgets::hline(ui);
-        match self.left_tab {
-            LeftTab::Watches => self.watches_pane(ui),
-            tab => {
-                Frame::new().inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| match tab {
-                    LeftTab::Files => self.files_pane(ui),
-                    LeftTab::Breakpoints => self.breakpoints_pane(ui),
-                    _ => self.variables_pane(ui),
-                });
-            }
-        }
+        egui::CentralPanel::no_frame().show(ui, |ui| self.files_pane(ui));
     }
 
     fn files_pane(&mut self, ui: &mut Ui) {
-        // right to left: the button first, then the filter takes exactly what is left
-        // (sizing the filter from the full width made the panel grow a little every frame)
-        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Rescan").on_hover_text("Read the folder, the open file and the ELF again (also done on its own every second)").clicked() {
-                self.rescan();
-            }
-            ui.add(TextEdit::singleline(&mut self.file_filter).hint_text("filter").desired_width(ui.available_width()));
-        });
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut rescan = false;
+        ui.add_space(2.0);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+        let mut top = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min + vec2(12.0, 0.0), row.max - vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        top.spacing_mut().item_spacing.x = 4.0;
+        if Btn::icon_only(Icon::Rescan, "Rescan").quiet().show(&mut top).on_hover_text("Read the folder, the open file and the ELF again (also done on its own every second)").clicked() {
+            rescan = true;
+        }
+        let w = top.available_width();
+        top.add(widgets::field(&mut self.file_filter, "Filter files", w));
+        if rescan {
+            self.rescan();
+        }
         // open the folders down to a file that was just shown (a stop, a breakpoint, ...)
         let reveal = self.source.path != self.tree_file;
         self.tree_file = self.source.path.clone();
         let current = self.source.path.clone();
         let f = self.file_filter.to_lowercase();
         let root = self.cfg.source_root.clone();
-        let mut open = None;
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        let dirty = self.source.dirty_files();
+        let mut acts = Vec::new();
+        let mut renaming = self.renaming.take();
+        ScrollArea::vertical().id_salt("files").auto_shrink(false).show(ui, |ui| {
+            let mut cx = TreeCx { current: current.as_deref(), reveal, dirty: &dirty, renaming: &mut renaming, acts: &mut acts };
             if f.is_empty() {
-                ui.label(RichText::new(&self.tree.name).strong());
-                tree(ui, &self.tree, 0, current.as_deref(), reveal, &mut open);
+                let name = TreeName { text: &self.tree.name, icon: Icon::FolderOpen, color: theme::c().folder };
+                let r = tree_row(ui, 0, Some(true), name, false, false);
+                folder_actions(ui, &r, &self.tree, true, &mut cx);
+                tree(ui, &self.tree, 1, &mut cx);
             } else {
                 for p in self.tree.all_files() {
                     let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy();
-                    let icon = if files::is_code(p) { Icon::FileCode } else { Icon::File };
-                    let color = theme::file_color(p);
-                    if rel.to_lowercase().contains(&f) && tree_row(ui, 0, None, icon, color, &rel, color, current.as_ref() == Some(p)).clicked() {
-                        open = Some(p.clone());
+                    if rel.to_lowercase().contains(&f) {
+                        file_row(ui, 0, p, &rel, &mut cx);
                     }
                 }
             }
         });
-        if let Some(p) = open {
-            self.source.open(&p);
-            self.tree_file = Some(p);
+        // the name of what is being dragged, at the mouse
+        if let (Some(d), Some(at)) = (egui::DragAndDrop::payload::<Dragged>(ui.ctx()), ui.ctx().pointer_latest_pos()) {
+            let c = theme::c();
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::unique("files-dragged")));
+            let g = p.layout_no_wrap(file_name(&d.0), theme::ui(12.0), c.tx);
+            let r = Rect::from_min_size(at + vec2(12.0, 4.0), g.size() + vec2(16.0, 8.0));
+            p.rect(r, 5.0, c.panel, Stroke::new(1.0, c.line2), egui::StrokeKind::Inside);
+            p.galley(r.min + vec2(8.0, 4.0), g, c.tx);
+        }
+        self.renaming = renaming;
+        for a in acts {
+            match a {
+                TreeAct::Open(p) => {
+                    self.source.open(&p);
+                    self.tree_file = Some(p);
+                }
+                TreeAct::Rename(p) => self.renaming = Some((p.clone(), file_name(&p))),
+                TreeAct::Renamed(p, name) => self.rename_path(&p, &name),
+                TreeAct::Move(p, dir) => {
+                    self.move_into(&p, &dir);
+                    // show where it went
+                    ui.data_mut(|m| m.insert_temp(Id::unique(("files-tree", &dir)), true));
+                }
+                TreeAct::Save(p) => {
+                    self.save_file(&p, false);
+                }
+                TreeAct::Reload(p) => self.reload_file(&p),
+                TreeAct::ReloadFolder(p) => self.reload_folder(&p),
+                TreeAct::Reveal(p) => files::open_external(p.as_os_str(), true),
+            }
         }
     }
 
     fn breakpoints_pane(&mut self, ui: &mut Ui) {
-        if self.cfg.software_breakpoints {
-            ui.label(format!("Software breakpoints in use: {} (no limit)", self.hw_in_use()));
-            ui.weak("Each set or clear rewrites a flash page: slower, and it wears the flash. The chip halts after the breakpoint's instruction has run: on a function call you stop at the first line of that function.");
-        } else {
-            let total = self.hw_bps.map_or("?".to_string(), |n| n.to_string());
-            ui.label(format!("Hardware breakpoints in use: {} / {total}", self.hw_in_use()));
-            let split = match (self.hw_complex, self.cfg.simple_breakpoints) {
-                (Some(c), Some(s)) => format!("{c} complex + {s} simple (from the project). "),
-                (Some(c), None) => format!("{c} (Microchip's device file; the datasheet may list more: set complex_breakpoints and simple_breakpoints in the project). "),
-                _ => String::new(),
-            };
-            ui.weak(format!("{split}Software breakpoints (Settings > Project) have no limit. The chip halts after the breakpoint's instruction has run: on a function call you stop at the first line of that function."));
+        let c = theme::c();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut add = None;
+        let mut delete_all = false;
+        widgets::head(ui, "Breakpoints", |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let n = self.breakpoints.len();
+            let r = Btn::icon_only(Icon::Trash, "Delete all breakpoints").small().quiet().enabled(n > 0).show(ui).on_hover_text("Delete all");
+            egui::Popup::menu(&r).show(|ui| {
+                if ui.button(if n == 1 { "Delete the breakpoint".to_string() } else { format!("Delete all {n} breakpoints") }).clicked() {
+                    delete_all = true;
+                }
+            });
+            let r = Btn::icon_only(Icon::Plus, "Add a function breakpoint").small().quiet().show(ui).on_hover_text("Break at a function");
+            egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.add(widgets::mono_field(&mut self.new_bp, "Function name", 170.0));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if !enter && ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    if (Btn::new("Add").line().show(ui).clicked() || enter) && !self.new_bp.trim().is_empty() {
+                        add = Some(std::mem::take(&mut self.new_bp).trim().to_string());
+                        ui.close();
+                    }
+                });
+            });
+        });
+        if let Some(name) = add {
+            self.add_breakpoint(Where::Function(name));
         }
-        ui.horizontal(|ui| {
-            let r = ui.add(TextEdit::singleline(&mut self.new_bp).hint_text("function name").desired_width(150.0));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (ui.button("Add").clicked() || enter) && !self.new_bp.trim().is_empty() {
-                let name = std::mem::take(&mut self.new_bp).trim().to_string();
-                self.add_breakpoint(Where::Function(name));
-            }
-            if ui.add_enabled(!self.breakpoints.is_empty(), egui::Button::new(RichText::new("DELETE ALL").color(RED))).clicked() {
-                self.delete_all_breakpoints();
+        if delete_all {
+            self.delete_all_breakpoints();
+        }
+        Frame::new().inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
+            // Turned off, but the session still has them: show the chip's own breakpoints already.
+            let leaving_sw = self.software_bps() && !self.cfg.software_breakpoints;
+            let wanted = self.breakpoints.iter().filter(|b| b.enabled).count();
+            let used = if leaving_sw { self.hw_bps.map_or(wanted, |n| wanted.min(n as usize)) } else { self.hw_in_use() };
+            const SKID: &str = "The chip halts after the breakpoint's instruction has run: on a function call you stop at the first line of that function.";
+            let (text, tip) = if self.software_bps() && !leaving_sw {
+                (format!("{used} software breakpoints, no limit"), format!("Each set or clear rewrites a flash page: slower, and it wears the flash. {SKID}"))
+            } else {
+                if let Some(n) = self.hw_bps.filter(|n| (1..=32).contains(n)) {
+                    widgets::meter(ui, used, n as usize);
+                    ui.add_space(6.0);
+                }
+                let split = self.hw.filter(|b| b.simple > 0).map_or(String::new(), |b| format!("{}. ", b.text()));
+                let more = if self.sw_support == Some(false) { "" } else { "Software breakpoints (Settings > Project) have no limit. " };
+                let text = match self.hw_bps {
+                    Some(n) => format!("{used} of {n} hardware breakpoints used"),
+                    None if self.cfg.tool == "sim" => format!("{used} breakpoints, no limit in the simulator"),
+                    None => format!("{used} of ? hardware breakpoints used"),
+                };
+                (text, format!("{split}{more}{SKID}"))
+            };
+            ui.label(widgets::small(text)).on_hover_text(tip);
+            let note = if leaving_sw {
+                let waiting = wanted - used;
+                let wait = if waiting > 0 { format!(" ({waiting} will wait)") } else { String::new() };
+                format!("Press Debug to switch{wait}. Until then this session keeps software breakpoints.")
+            } else if self.software_bps() != self.cfg.software_breakpoints {
+                "Press Debug to switch to software breakpoints.".into()
+            } else {
+                String::new()
+            };
+            if !note.is_empty() {
+                ui.add(egui::Label::new(widgets::small(note)).wrap());
             }
         });
-        ui.separator();
         let mut toggle = None;
         let mut delete = None;
         let mut goto = None;
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        ScrollArea::vertical().id_salt("breakpoints").auto_shrink(false).show(ui, |ui| {
+            if self.breakpoints.is_empty() {
+                Frame::new().inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| ui.add(egui::Label::new(widgets::faint("Click beside a line number to add one.")).wrap()));
+            }
             for b in &self.breakpoints {
-                ui.horizontal(|ui| {
-                    let mut on = b.enabled;
-                    if ui.checkbox(&mut on, "").changed() {
-                        toggle = Some((b.id, on));
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
+                let id = Id::unique(("breakpoint", b.id));
+                let over = ui.rect_contains_pointer(row);
+                let p = ui.painter();
+                if over {
+                    p.rect_filled(row, 0.0, c.hover);
+                }
+                let y = row.center().y;
+                // the dot turns it on and off
+                let dot = Rect::from_center_size(pos2(row.left() + 18.0, y), vec2(20.0, 20.0));
+                let r = ui.interact(dot, id.with("on"), Sense::click());
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, b.enabled, "Breakpoint enabled"));
+                match &b.state {
+                    BpState::Pending => widgets::spinner(ui, p, dot.center(), 5.0, c.bp),
+                    BpState::Error(_) | BpState::Waiting => diamond(p, dot.center(), c.warn),
+                    _ if b.enabled => {
+                        p.circle_filled(dot.center(), 5.0, c.bp);
                     }
-                    let text = self.label_of(b);
-                    if ui.link(RichText::new(text).monospace()).clicked() {
-                        goto = Some(b.at.clone());
+                    _ => {
+                        p.circle_stroke(dot.center(), 4.25, Stroke::new(1.5, c.bp));
                     }
-                    if let Some(a) = b.address {
-                        ui.weak(format!("0x{a:x}"));
+                }
+                let tip = match &b.state {
+                    BpState::Error(e) => e.clone(),
+                    BpState::Waiting => {
+                        let n = self.hw_bps.unwrap_or(0);
+                        format!("Not active: this chip has {n} hardware breakpoint{}, in use now. Turn another one off and this one is set{}.", if n == 1 { "" } else { "s" }, if self.cfg.software_breakpoints { ", or press Debug to start using software breakpoints" } else if self.sw_support == Some(false) { "" } else { ", or turn on software breakpoints in Settings > Project" })
                     }
-                    match &b.state {
-                        BpState::Set(n) => ui.weak(format!("#{n}")),
-                        BpState::Pending => ui.spinner(),
-                        BpState::Off => ui.weak(if b.enabled { "not set" } else { "disabled" }),
-                        BpState::Error(e) => ui.colored_label(ORANGE, "error").on_hover_text(e),
-                    };
-                    if b.temporary {
-                        ui.weak("(run to cursor)");
+                    _ if b.enabled => "Turn off".into(),
+                    _ => "Turn on".into(),
+                };
+                if r.on_hover_text(tip).clicked() {
+                    toggle = Some((b.id, !b.enabled));
+                }
+                let right = Rect::from_min_max(pos2(row.right() - 76.0, row.top()), pos2(row.right() - 12.0, row.bottom()));
+                let label = Rect::from_min_max(pos2(row.left() + 32.0, row.top()), pos2(right.left() - 4.0, row.bottom()));
+                p.with_clip_rect(label.intersect(p.clip_rect())).text(label.left_center(), Align2::LEFT_CENTER, self.label_of(b), theme::mono(12.0), if b.enabled { c.tx } else { c.tx2 });
+                let r = ui.interact(label, id.with("label"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    goto = Some(b.at.clone());
+                }
+                r.context_menu(|ui| {
+                    if ui.button(if b.enabled { "Turn off" } else { "Turn on" }).clicked() {
+                        toggle = Some((b.id, !b.enabled));
                     }
-                    if ui.small_button("Remove").clicked() {
+                    if ui.button("Delete").clicked() {
                         delete = Some(b.id);
                     }
                 });
+                if over {
+                    let x = Rect::from_center_size(pos2(row.right() - 20.0, y), vec2(20.0, 20.0));
+                    let r = ui.interact(x, id.with("delete"), Sense::click());
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Delete breakpoint"));
+                    if r.hovered() {
+                        p.rect_filled(x, 4.0, c.press);
+                    }
+                    icons::paint(p, Rect::from_center_size(x.center(), vec2(12.0, 12.0)), Icon::Close, c.tx2);
+                    if r.on_hover_text("Delete").clicked() {
+                        delete = Some(b.id);
+                    }
+                } else {
+                    let (text, color) = match (&b.state, b.address) {
+                        (BpState::Error(_), _) => ("not set".to_string(), c.warn),
+                        (BpState::Waiting, _) => ("waiting".to_string(), c.warn),
+                        _ if b.temporary => ("cursor".to_string(), c.tx3),
+                        _ if !b.enabled => ("off".to_string(), c.tx3),
+                        (_, Some(a)) => (format!("0x{a:X}"), c.tx3),
+                        _ => (String::new(), c.tx3),
+                    };
+                    p.text(right.right_center(), Align2::RIGHT_CENTER, text, theme::mono(12.0), color);
+                }
             }
         });
         if let Some((id, on)) = toggle {
@@ -373,106 +576,163 @@ impl App {
         }
     }
 
-    fn variables_pane(&mut self, ui: &mut Ui) {
+    // ---- right: call stack, locals and watches
+
+    fn what_panel(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let room = ui.available_height();
+        self.stack_pane(ui);
+        ui.add_space(8.0);
+        widgets::hline(ui);
+        self.locals_pane(ui, (room * 0.34).max(96.0));
+        ui.add_space(8.0);
+        widgets::hline(ui);
+        self.watches_pane(ui);
+    }
+
+    fn stack_pane(&mut self, ui: &mut Ui) {
+        let c = theme::c();
+        let old = self.shown_target() != Target::Halted;
+        widgets::head(ui, "Call stack", |ui| {
+            if old && !self.frames.is_empty() {
+                ui.add_space(4.0);
+                ui.label(widgets::faint("at the last stop"));
+            }
+        });
         if self.frames.is_empty() {
-            ui.weak("Locals appear here when the target stops.");
+            note(ui, "Shown when the target stops.");
             return;
         }
-        let mut cx = TreeCx::new(ui, self.target == Target::Halted && self.mdb.is_some(), self.locals_changed.clone(), self.editing.take());
-        cx.formats = self.formats.clone();
-        let mut goto = None;
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        self.frame = self.frame.min(self.frames.len() - 1);
+        let mut pick = None;
+        ScrollArea::vertical().id_salt("stack").max_height(theme::ROW_H * 6.0).auto_shrink([false, true]).show(ui, |ui| {
             for (i, f) in self.frames.iter().enumerate() {
-                let head = egui::CollapsingHeader::new(RichText::new(&f.text).monospace()).id_salt(("frame", i)).default_open(i == 0);
-                let r = head.show(ui, |ui| {
-                    let locals = self.locals.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                    if locals.is_empty() {
-                        ui.weak("no locals");
-                    }
-                    for n in locals {
-                        node(ui, n, &format!("#{i}"), &n.name, 1, &mut cx);
-                    }
-                });
-                if r.header_response.double_clicked() {
-                    goto = f.file.clone().zip(f.line);
+                let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::click());
+                let on = i == self.frame;
+                // amber is only for the frame where the target stopped
+                let (bg, name, at) = match (old, on, i) {
+                    (true, _, _) => (None, c.tx3, c.tx3),
+                    (false, true, 0) => (Some(c.stop_bg), c.stop, c.stop),
+                    (false, true, _) => (Some(c.sel), c.tx, c.tx2),
+                    _ => (None, c.tx, c.tx3),
+                };
+                let p = ui.painter();
+                if let Some(bg) = bg.or(r.hovered().then_some(c.hover)) {
+                    p.rect_filled(row, 0.0, bg);
+                }
+                let func = f.text.split(" (").next().unwrap_or(&f.text);
+                let place = match (&f.file, f.line) {
+                    (Some(file), Some(l)) => format!("{}:{l}", file_name(Path::new(file))),
+                    _ => String::new(),
+                };
+                let font = if on && !old { theme::mono_semibold(12.0) } else { theme::mono(12.0) };
+                let right = row.right() - 12.0;
+                let w = widgets::text_w(ui, &place, &theme::mono(12.0));
+                p.text(pos2(right, row.center().y), Align2::RIGHT_CENTER, place, theme::mono(12.0), at);
+                let left = Rect::from_min_max(pos2(row.left() + 12.0, row.top()), pos2(right - w - 8.0, row.bottom()));
+                p.with_clip_rect(left.intersect(p.clip_rect())).text(left.left_center(), Align2::LEFT_CENTER, func, font, name);
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, func));
+                if r.on_hover_text(&f.text).clicked() {
+                    pick = Some(i);
                 }
             }
         });
-        self.finish_tree(cx);
-        if let Some((f, l)) = goto {
-            self.source.show_line(Path::new(&f), l);
+        if let Some(i) = pick {
+            self.frame = i;
+            if let Some((f, l)) = self.frames[i].file.clone().zip(self.frames[i].line) {
+                self.source.show_line(Path::new(&f), l);
+            }
         }
     }
 
-    fn watches_pane(&mut self, ui: &mut Ui) {
-        Frame::new().inner_margin(Margin { left: 8, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
-            let row = vec2(ui.available_width(), 24.0);
-            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let add = ui.button("Add");
-                let r = ui.add(TextEdit::singleline(&mut self.new_watch).hint_text("Variable, struct or expression").font(theme::mono(11.0)).desired_width(ui.available_width()));
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if add.clicked() || enter {
-                    let e = std::mem::take(&mut self.new_watch);
-                    self.add_watch(e);
-                }
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                widgets::toggle(ui, &mut self.sample.on, "Live").on_hover_text("Live sampling: read the watches marked LIVE while the target runs. Marking a watch LIVE turns this on; turn it off to pause all of them.");
-                ui.label(RichText::new("Live").font(theme::medium(12.0)));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    widgets::tag(ui, "INTRUSIVE", theme::WARN, theme::WARN_BG).on_hover_text("Each read halts the CPU for a moment; timers and peripherals keep running");
-                });
-            });
-            let live = self.user_watches().filter(|w| w.live).count();
-            let note = format!("{live} of {} watches are live. Each live read briefly halts the CPU.", self.user_watches().count());
-            ui.label(RichText::new(note).font(theme::ui(11.0)).color(theme::TX2));
+    // The locals of the frame picked in the call stack.
+    fn locals_pane(&mut self, ui: &mut Ui, max: f32) {
+        let old = self.shown_target() != Target::Halted;
+        widgets::head(ui, "Locals", |ui| {
+            if old && !self.frames.is_empty() {
+                ui.add_space(4.0);
+                ui.label(widgets::faint("at the last stop"));
+            }
         });
-        widgets::hline(ui);
-        // column heads, at the same x as the rows below
-        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-        let cols = WatchCols::new(head);
-        let p = ui.painter();
-        let hf = theme::semibold(11.0);
-        p.text(pos2(cols.live.left(), head.center().y), Align2::LEFT_CENTER, "Live", hf.clone(), theme::TX2);
-        p.text(pos2(cols.name_x(0) + 16.0, head.center().y), Align2::LEFT_CENTER, "Name", hf.clone(), theme::TX2);
-        p.text(pos2(cols.value.right(), head.center().y), Align2::RIGHT_CENTER, "Value", hf.clone(), theme::TX2);
-        p.text(pos2(cols.fmt.left() + 6.0, head.center().y), Align2::LEFT_CENTER, "Format", hf, theme::TX2);
-        widgets::hline(ui);
+        let i = self.frame;
+        let empty = self.locals.get(i).is_none_or(Vec::is_empty);
+        if self.frames.is_empty() || empty {
+            note(ui, if self.frames.is_empty() { "Shown when the target stops." } else { "This function has none." });
+            return;
+        }
+        let mut cx = WatchCx {
+            formats: &self.formats,
+            editing: &mut self.editing,
+            changed: &self.locals_changed,
+            can_edit: !old,
+            old,
+            live: false,
+            dots: false,
+            acts: Vec::new(),
+        };
+        ScrollArea::vertical().id_salt(("locals", i)).max_height(max).auto_shrink([false, true]).show(ui, |ui| {
+            for n in self.locals.get(i).into_iter().flatten() {
+                watch_rows(ui, n, &format!("#{i}/{}", n.name), &n.name, 0, None, &mut cx);
+            }
+        });
+        let acts = std::mem::take(&mut cx.acts);
+        self.watch_acts(acts);
+    }
 
+    fn watches_pane(&mut self, ui: &mut Ui) {
+        let target = self.shown_target();
+        let old = target != Target::Halted;
+        widgets::head(ui, "Watches", |ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Live").font(theme::medium(12.0)));
+            widgets::toggle(ui, &mut self.sample.on, "Live").on_hover_text("Live sampling: read the watches marked with a green dot while the target runs. Marking a watch turns this on; turn it off to pause all of them.");
+        });
+        Frame::new().inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
+            let r = ui.add(widgets::mono_field(&mut self.new_watch, "Add a variable, struct or expression", ui.available_width()));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.new_watch.trim().is_empty() {
+                let e = std::mem::take(&mut self.new_watch);
+                self.add_watch(e);
+                r.request_focus();
+            }
+        });
+        let (live, all) = (self.user_watches().filter(|w| w.live).count(), self.user_watches().count());
+        let foot = if live > 0 { 38.0 } else { 0.0 };
         let changed: HashSet<String> = self.user_watches().flat_map(|w| w.changed.iter().cloned()).collect();
         let mut cx = WatchCx {
             formats: &self.formats,
             editing: &mut self.editing,
             changed: &changed,
-            can_edit: self.target == Target::Halted && self.mdb.is_some(),
-            running: self.target == Target::Running,
+            can_edit: !old,
+            old,
+            live: false,
+            dots: true,
             acts: Vec::new(),
         };
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
+        let height = (ui.available_height() - foot).max(theme::ROW_H);
+        ScrollArea::vertical().id_salt("watches").max_height(height).min_scrolled_height(0.0).auto_shrink(false).show(ui, |ui| {
             for w in self.watches.iter().filter(|w| w.owner.is_none()) {
+                cx.live = w.live && target == Target::Running;
                 match &w.value {
                     Some(Ok(n)) => watch_rows(ui, n, &format!("/{}", n.name), &w.expr, 0, Some(w), &mut cx),
-                    other => {
-                        let (text, color) = match other {
-                            Some(Err(e)) => (e.clone(), theme::ERR),
-                            _ => ("not read yet".to_string(), theme::TX2),
-                        };
-                        message_row(ui, w, &text, color, &mut cx);
-                    }
+                    Some(Err(e)) => message_row(ui, w, e, theme::c().err, &mut cx),
+                    None => message_row(ui, w, "not read yet", theme::c().tx3, &mut cx),
                 }
             }
-            if self.watches.iter().all(|w| w.owner.is_some()) {
-                ui.add_space(24.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new("No watches").font(theme::semibold(12.0)));
-                    ui.label(RichText::new("Add an expression above, or right-click a variable in Variables.").font(theme::ui(11.0)).color(theme::TX2));
-                });
+            if all == 0 {
+                note(ui, "None yet. Type one above, or right-click a variable in the source or in Locals.");
             }
         });
         let acts = std::mem::take(&mut cx.acts);
+        self.watch_acts(acts);
+        if live > 0 {
+            widgets::hline(ui);
+            Frame::new().inner_margin(Margin::symmetric(12, 5)).show(ui, |ui| {
+                widgets::warning(ui, &format!("{live} of {all} live. Each read halts the CPU briefly.")).on_hover_text("Timers and peripherals keep running during a read.");
+            });
+        }
+    }
+
+    fn watch_acts(&mut self, acts: Vec<WatchAct>) {
         for a in acts {
             match a {
                 WatchAct::ToggleLive(id) => {
@@ -495,30 +755,43 @@ impl App {
         }
     }
 
-    fn finish_tree(&mut self, cx: TreeCx) {
-        self.editing = cx.editing;
-        if let Some((e, text)) = cx.commit {
-            self.write_value(&e, &text);
-        }
-        if let Some(expr) = cx.watch {
-            self.add_watch(expr);
-            self.left_tab = LeftTab::Watches;
-        }
-    }
+    // ---- the tools below the source
 
-    fn bottom_panel(&mut self, ui: &mut Ui) {
+    fn tools_panel(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let c = theme::c();
         let before = self.bottom_tab;
-        Frame::new().inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
-            let mut items = vec![(BottomTab::Console, "MDB console", None), (BottomTab::Memory, "Memory", None), (BottomTab::Sfr, "SFRs", None)];
-            if self.cfg.syslog.is_some() {
-                items.push((BottomTab::Log, "Log", None));
-            }
-            items.push((BottomTab::Build, "Build", None));
-            for (i, m) in self.mods.list.iter().enumerate().filter(|(_, m)| m.as_tab()) {
-                items.push((BottomTab::Mod(i), m.title(), m.error.as_ref().map(|_| ("!".to_string(), true))));
-            }
-            widgets::segmented(ui, "bottom-tabs", &mut self.bottom_tab, &items, false);
-        });
+        let mut items = vec![Tab::new(BottomTab::Console, "Console"), Tab::new(BottomTab::Memory, "Memory"), Tab::new(BottomTab::Sfr, "SFRs")];
+        if self.cfg.syslog.is_some() {
+            items.push(Tab::new(BottomTab::Log, "Log"));
+        }
+        let mut build = Tab::new(BottomTab::Build, "Build");
+        if self.build_result() == Some(false) {
+            build.badge = Some((Icon::Error, c.err, "The build failed".into()));
+        } else if self.build_result() == Some(true) && self.build.lines.lock().unwrap().iter().any(|l| line_level(l) == Level::Warning) {
+            build.badge = Some((Icon::Warning, c.warn, "The build has warnings".into()));
+        }
+        items.push(build);
+        let mut first = true;
+        for (i, m) in self.mods.list.iter().enumerate().filter(|(_, m)| m.as_tab()) {
+            let badge = m.error.as_ref().map(|e| (Icon::Error, c.err, e.clone()));
+            items.push(Tab { value: BottomTab::Mod(i), label: m.title(), badge, split: std::mem::take(&mut first) });
+        }
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), theme::TAB_H), Sense::hover());
+        let mut tab = self.bottom_tab;
+        {
+            // many mods: the tabs scroll, Mods stays at the right
+            let left = Rect::from_min_max(bar.min + vec2(6.0, 0.0), bar.max - vec2(84.0, 0.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            ScrollArea::horizontal().id_salt("tool-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut ui, |ui| widgets::tabs(ui, "bottom-tabs", &mut tab, &items, theme::TAB_H));
+        }
+        drop(items);
+        self.bottom_tab = tab;
+        {
+            let right = Rect::from_min_max(pos2(bar.right() - 84.0, bar.top()), bar.max - vec2(8.0, 0.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            self.mods_menu(&mut ui);
+        }
         if self.bottom_tab != before && self.target == Target::Halted {
             match self.bottom_tab {
                 BottomTab::Log => self.read_log(),
@@ -527,7 +800,7 @@ impl App {
             }
         }
         widgets::hline(ui);
-        Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| match self.bottom_tab {
+        match self.bottom_tab {
             BottomTab::Console => self.console_pane(ui),
             BottomTab::Memory => self.memory_pane(ui),
             BottomTab::Sfr => self.sfr_pane(ui),
@@ -537,7 +810,10 @@ impl App {
                 let mut actions = Vec::new();
                 let mut place = None;
                 if let Some(m) = self.mods.list.get(i) {
-                    place = mod_body(ui, m, &mut self.sample.on, &mut actions);
+                    Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        place = mod_body(ui, m, &mut self.sample.on, &mut actions);
+                    });
                 }
                 for a in actions {
                     self.mod_action(a);
@@ -546,17 +822,17 @@ impl App {
                     self.place_mod(i, p);
                 }
             }
-        });
+        }
     }
 
     fn mods_menu(&mut self, ui: &mut Ui) {
-        let r = ToolBtn::new("Mods").chevron().show(ui).on_hover_text("This project's custom screens");
+        let r = Btn::new("Mods").small().quiet().chevron().show(ui).on_hover_text("This project's custom screens");
         let mut reload = false;
         let mut new_mod = false;
         let mut placed = None;
         egui::Popup::menu(&r).show(|ui| {
             if self.mods.list.is_empty() {
-                ui.label(RichText::new("No mods yet").color(theme::TX2));
+                ui.label(widgets::small("No mods yet"));
             }
             for (i, m) in self.mods.list.iter().enumerate() {
                 let label = if m.error.is_some() { format!("{}  (error)", m.title()) } else { m.title().to_string() };
@@ -621,6 +897,7 @@ impl App {
                 .id(Id::unique(("mod-window", &m.id)))
                 .open(&mut open)
                 .default_size([560.0, 440.0])
+                .default_pos([theme::LEFT_W + 40.0 + 24.0 * i as f32, theme::TOOLBAR_H + 60.0 + 24.0 * i as f32])
                 .show(&ctx, |ui| mod_body(ui, m, &mut self.sample.on, &mut actions));
             if let Some(p) = r.and_then(|r| r.inner).flatten() {
                 placed.push((i, p));
@@ -637,55 +914,65 @@ impl App {
     }
 
     fn console_pane(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let r = ui.add(TextEdit::singleline(&mut self.console_input).hint_text("MDB command").desired_width(400.0).font(egui::TextStyle::Monospace));
+        let c = theme::c();
+        egui::Panel::bottom("console-input").exact_size(42.0).resizable(false).frame(Frame::new()).show(ui, |ui| {
+            let mut clear = false;
+            let (row, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            if Btn::new("Clear").small().quiet().show(&mut ui).clicked() {
+                clear = true;
+            }
+            ui.checkbox(&mut self.show_noise, widgets::small("JVM log lines"));
+            let w = ui.available_width();
+            let r = ui.add(widgets::mono_field(&mut self.console_input, "MDB command", w));
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 self.console_command();
                 r.request_focus();
             }
-            ui.checkbox(&mut self.show_noise, "show JVM log lines");
-            if ui.button("Clear").clicked() {
+            if clear {
                 self.console.clear();
             }
         });
         let show_noise = self.show_noise;
-        let weak = ui.visuals().weak_text_color();
-        let cmd = ui.visuals().hyperlink_color;
         let rows: Vec<&(String, LineKind)> = self.console.iter().filter(|(_, k)| show_noise || *k != LineKind::Noise).collect();
-        let h = ui.text_style_height(&egui::TextStyle::Monospace);
-        ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show_rows(ui, h, rows.len(), |ui, range| {
-            for (text, kind) in &rows[range] {
-                let t = match kind {
-                    LineKind::Command => RichText::new(format!("> {text}")).color(cmd),
-                    LineKind::Reply => RichText::new(text),
-                    LineKind::Noise => RichText::new(text).color(weak),
-                };
-                ui.add(egui::Label::new(t.monospace()).extend());
-            }
+        Frame::new().inner_margin(Margin { left: 14, right: 4, top: 6, bottom: 2 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::both().id_salt("console").auto_shrink(false).stick_to_bottom(true).show_rows(ui, theme::LINE_H, rows.len(), |ui, range| {
+                for (text, kind) in &rows[range] {
+                    match kind {
+                        LineKind::Command => mono_line(ui, RichText::new(format!("> {text}")).font(theme::mono_semibold(12.0)).color(c.blue)),
+                        LineKind::Reply => mono_line(ui, RichText::new(text).font(theme::mono(12.0)).color(c.tx)),
+                        LineKind::Noise => mono_line(ui, RichText::new(text).font(theme::mono(12.0)).color(c.tx3)),
+                    }
+                }
+            });
         });
     }
 
     fn memory_pane(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let r = ui.add(TextEdit::singleline(&mut self.memory.input).hint_text("0x1050, symbol or SFR").desired_width(180.0));
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            ui.label("count");
-            ui.add(egui::DragValue::new(&mut self.memory.count).range(1..=4096));
-            let program_space = self.cfg.family.is_none_or(|f| f.program_memory());
-            ui.label(if self.memory.program && program_space { "words (24-bit)".to_string() } else { format!("words ({}-bit)", 8 * self.unit()) });
-            if program_space {
-                ui.checkbox(&mut self.memory.program, "program memory");
-            }
-            let can = self.mdb.is_some() && self.target == Target::Halted;
-            if (ui.add_enabled(can, egui::Button::new("Read")).clicked() || (enter && can)) && !self.memory.input.is_empty() {
-                self.read_memory();
+        let c = theme::c();
+        let can = self.shown_target() == Target::Halted;
+        Frame::new().inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 6 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let r = ui.add(widgets::mono_field(&mut self.memory.input, "0x1050, symbol or SFR", 190.0));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.label(widgets::small("Words"));
+                ui.add(egui::DragValue::new(&mut self.memory.count).range(1..=4096));
+                let program_space = self.cfg.family.is_none_or(|f| f.program_memory());
+                ui.label(widgets::small(if self.memory.program && program_space { "24-bit".to_string() } else { format!("{}-bit", 8 * self.unit()) }));
+                if program_space {
+                    ui.checkbox(&mut self.memory.program, widgets::small("Program memory"));
+                }
+                if (Btn::new("Read").small().line().enabled(can).show(ui).clicked() || (enter && can)) && !self.memory.input.is_empty() {
+                    self.read_memory();
+                }
+            });
+            if let Some(e) = &self.memory.error {
+                widgets::warning(ui, e);
             }
         });
-        if let Some(e) = &self.memory.error {
-            ui.colored_label(ORANGE, e);
-        }
         let Some(base) = self.memory.base else {
-            ui.weak("Re-read on every halt once read. Reading needs a halted target.");
+            note(ui, "Reading needs a stopped target. What you read is read again at every stop.");
             return;
         };
         let program = self.memory.program && self.cfg.family.is_none_or(|f| f.program_memory());
@@ -693,71 +980,118 @@ impl App {
         let per_row = 16 / unit;
         let step = if program { 2 } else { unit }; // program memory advances by 2 per 24-bit word
         let rows = self.memory.words.len().div_ceil(per_row);
-        let h = ui.text_style_height(&egui::TextStyle::Monospace);
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, h, rows, |ui, range| {
-            for row in range {
-                let words = &self.memory.words[row * per_row..((row + 1) * per_row).min(self.memory.words.len())];
-                let addr = base + (row * per_row * step) as u32;
-                let hex: Vec<String> = words.iter().map(|w| if program { format!("{w:06x}") } else { format!("{w:0n$x}", n = 2 * unit) }).collect();
-                let ascii: String = if program {
-                    String::new()
-                } else {
-                    words.iter().flat_map(|w| (0..unit).map(move |i| (*w >> (8 * i)) as u8)).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
-                };
-                ui.monospace(format!("{addr:08x}  {}  {ascii}", hex.join(" ")));
-            }
+        Frame::new().inner_margin(Margin { left: 12, right: 4, top: 0, bottom: 4 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::both().id_salt("memory").auto_shrink(false).show_rows(ui, theme::LINE_H, rows, |ui, range| {
+                for row in range {
+                    let words = &self.memory.words[row * per_row..((row + 1) * per_row).min(self.memory.words.len())];
+                    let addr = base + (row * per_row * step) as u32;
+                    let width = if program { 6 } else { 2 * unit };
+                    let mut hex: Vec<String> = words.iter().map(|w| format!("{w:0width$x}")).collect();
+                    // a short last row keeps the text column in place
+                    hex.resize(per_row, " ".repeat(width));
+                    let ascii: String = if program {
+                        String::new()
+                    } else {
+                        words.iter().flat_map(|w| (0..unit).map(move |i| (*w >> (8 * i)) as u8)).map(|b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
+                    };
+                    let mut job = egui::text::LayoutJob::default();
+                    let font = theme::mono(12.0);
+                    for (t, color) in [(format!("{addr:08x}   "), c.tx3), (format!("{}   ", hex.join(" ")), c.tx), (ascii, c.tx2)] {
+                        job.append(&t, 0.0, egui::TextFormat::simple(font.clone(), color));
+                    }
+                    mono_line(ui, job);
+                }
+            });
         });
     }
 
     fn sfr_pane(&mut self, ui: &mut Ui) {
         if self.sfrs.is_empty() {
-            ui.weak("No SFR list: the device header was not found (set the PIC, or paths.sfr_header, in Settings > Project).");
+            ui.add_space(8.0);
+            note(ui, "No SFR list: the device header was not found (set the chip, or paths.sfr_header, in Settings > Project).");
             return;
         }
+        let c = theme::c();
+        let can = self.shown_target() == Target::Halted;
         let shown = self.shown_sfrs().len();
-        ui.horizontal(|ui| {
-            ui.add(TextEdit::singleline(&mut self.sfr_view.filter).hint_text("filter, e.g. RCON or U1").desired_width(160.0));
-            ui.weak(format!("{shown} of {}", self.sfrs.len()));
-            let can = self.mdb.is_some() && self.target == Target::Halted;
-            if ui.add_enabled(can, egui::Button::new("Read shown")).clicked() {
-                self.read_sfrs();
-            }
-            ui.checkbox(&mut self.sfr_view.auto, "re-read on halt")
-                .on_hover_text("Reads only the registers shown (max 256). Reading some SFRs has side effects, e.g. UxRXREG pops the receive FIFO.");
+        Frame::new().inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 6 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(widgets::mono_field(&mut self.sfr_view.filter, "Filter: RCON, U1", 150.0));
+                if Btn::new("Read shown").small().line().enabled(can).show(ui).on_hover_text("Reads only the registers in the list (max 256). Reading some SFRs has side effects, e.g. UxRXREG pops the receive FIFO.").clicked() {
+                    self.read_sfrs();
+                }
+                ui.checkbox(&mut self.sfr_view.auto, widgets::small("At every stop"))
+                    .on_hover_text("Read the registers in the list again at every stop (max 256). Reading some SFRs has side effects, e.g. UxRXREG pops the receive FIFO.");
+                ui.label(widgets::faint(format!("{shown} of {}", self.sfrs.len())));
+            });
         });
-        ui.separator();
         let mut select = None;
         let selected = self.sfr_view.selected.clone();
-        ui.columns(2, |cols| {
+        let area = ui.available_rect_before_wrap();
+        let split = area.left() + (area.width() * 0.36).clamp(210.0, 300.0);
+        let mut left = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(area.min, pos2(split, area.bottom()))).id_salt("sfr-list"));
+        ui.painter().vline(split, area.y_range(), Stroke::new(1.0, c.line));
+        {
+            let ui = &mut left;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let x = |row: Rect| (row.left() + 12.0, row.left() + row.width() * 0.52, row.right() - 14.0);
+            let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            let (x0, x1, x2) = x(head);
+            for (x, t, align) in [(x0, "Register", Align2::LEFT_CENTER), (x1, "Address", Align2::LEFT_CENTER), (x2, "Value", Align2::RIGHT_CENTER)] {
+                ui.painter().text(pos2(x, head.center().y), align, t, theme::medium(11.0), c.tx3);
+            }
             let rows: Vec<_> = self.shown_sfrs().into_iter().cloned().collect();
-            let h = cols[0].text_style_height(&egui::TextStyle::Monospace);
-            ScrollArea::vertical().id_salt("sfrs").auto_shrink(false).show_rows(&mut cols[0], h, rows.len(), |ui, range| {
+            ScrollArea::vertical().id_salt("sfrs").auto_shrink(false).show_rows(ui, theme::ROW_H, rows.len(), |ui, range| {
                 for r in &rows[range] {
-                    let v = self.sfr_value(r).map_or("----".to_string(), |v| format!("{v:04x}"));
-                    let text = format!("{:<12} {:04x}  {v}", r.name, r.address);
-                    if ui.selectable_label(selected.as_deref() == Some(&r.name), RichText::new(text).monospace()).clicked() {
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::click());
+                    let on = selected.as_deref() == Some(&r.name);
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &r.name));
+                    let p = ui.painter();
+                    if on || resp.hovered() {
+                        p.rect_filled(row, 0.0, if on { c.sel } else { c.hover });
+                    }
+                    let font = if on { theme::mono_semibold(12.0) } else { theme::mono(12.0) };
+                    let (x0, x1, x2) = x(row);
+                    let y = row.center().y;
+                    let name = Rect::from_min_max(pos2(x0, row.top()), pos2(x1 - 4.0, row.bottom()));
+                    p.with_clip_rect(name.intersect(p.clip_rect())).text(pos2(x0, y), Align2::LEFT_CENTER, &r.name, font.clone(), c.tx);
+                    p.text(pos2(x1, y), Align2::LEFT_CENTER, format!("{:04X}", r.address), theme::mono(12.0), if on { c.tx2 } else { c.tx3 });
+                    let v = self.sfr_value(r);
+                    let text = v.map_or("–".to_string(), |v| format!("{v:0w$X}", w = 2 * r.bytes as usize));
+                    p.text(pos2(x2, y), Align2::RIGHT_CENTER, text, font, if v.is_some() { c.tx } else { c.tx3 });
+                    if resp.clicked() {
                         select = Some(r.name.clone());
                     }
                 }
             });
-            let ui = &mut cols[1];
-            if let Some(r) = selected.and_then(|n| self.sfrs.iter().find(|r| r.name == n)) {
-                let v = self.sfr_value(r);
-                ui.monospace(format!("{} @ 0x{:x} = {}", r.name, r.address, v.map_or("not read".into(), |v| format!("0x{v:04x}"))));
-                egui::Grid::new("bits").striped(true).show(ui, |ui| {
-                    for f in r.fields.iter().rev() {
-                        let bits = if f.width == 1 { format!("{}", f.bit) } else { format!("{}..{}", f.bit + f.width - 1, f.bit) };
-                        ui.monospace(bits);
-                        ui.monospace(&f.name);
-                        if let Some(v) = v {
-                            ui.monospace(format!("{}", (v >> f.bit) & ((1 << f.width) - 1)));
-                        }
-                        ui.end_row();
-                    }
-                });
-            } else {
-                ui.weak("Select a register to see its bits.");
-            }
+        }
+        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(split + 14.0, area.top()), area.max - vec2(6.0, 0.0))).id_salt("sfr-bits"));
+        ScrollArea::vertical().id_salt("sfr-register").auto_shrink(false).show(&mut right, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_max_width(ui.available_width() - 8.0);
+            let Some(r) = selected.and_then(|n| self.sfrs.iter().find(|r| r.name == n)) else {
+                ui.label(widgets::faint("Select a register to see its bits."));
+                return;
+            };
+            let v = self.sfr_value(r);
+            widgets::bar(
+                ui,
+                22.0,
+                (0.0, 0.0),
+                |ui| {
+                    ui.label(RichText::new(&r.name).font(theme::mono_semibold(14.0)).color(c.tx));
+                    ui.label(RichText::new(format!("0x{:04X}", r.address)).font(theme::mono(12.0)).color(c.tx3));
+                },
+                |ui| {
+                    ui.label(match v {
+                        Some(v) => RichText::new(format!("0x{v:0w$X}", w = 2 * r.bytes as usize)).font(theme::mono(12.0)).color(c.tx),
+                        None => widgets::faint("not read"),
+                    });
+                },
+            );
+            ui.add_space(4.0);
+            widgets::register(ui, r, v);
         });
         if select.is_some() {
             self.sfr_view.selected = select;
@@ -765,196 +1099,310 @@ impl App {
     }
 
     fn log_pane(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let can = self.mdb.is_some() && self.target == Target::Halted;
-            if ui.add_enabled(can, egui::Button::new("Read log")).clicked() {
-                self.read_log();
+        let c = theme::c();
+        let can = self.shown_target() == Target::Halted;
+        Frame::new().inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 4 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if Btn::new("Read log").small().line().enabled(can).show(ui).clicked() {
+                    self.read_log();
+                }
+                ui.label(widgets::faint("Oldest first")).on_hover_text("RAM log ring. word = module << 10 | code");
+            });
+            if let Some(e) = &self.log.error {
+                widgets::warning(ui, e);
             }
-            ui.weak("RAM log ring, oldest first. word = module << 10 | code");
         });
-        if let Some(e) = &self.log.error {
-            ui.colored_label(ORANGE, e);
+        if self.log.entries.is_empty() {
+            return;
         }
-        egui::Grid::new("log").striped(true).show(ui, |ui| {
-            for (i, e) in self.log.entries.iter().enumerate() {
-                ui.monospace(format!("{i:2}"));
-                ui.monospace(format!("0x{:04X}", e.word));
-                ui.monospace(&e.module);
-                ui.monospace(format!("code {}", e.code));
-                ui.end_row();
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let row = |ui: &mut Ui, cells: [(String, Color32); 4], font: FontId| {
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 0.0, c.hover);
+            }
+            for (x, (text, color)) in [20.0, 64.0, 150.0, 330.0].into_iter().zip(cells) {
+                ui.painter().text(pos2(r.left() + x, r.center().y), Align2::LEFT_CENTER, text, font.clone(), color);
+            }
+        };
+        row(ui, ["#", "Word", "Module", "Code"].map(|t| (t.to_string(), c.tx3)), theme::medium(11.0));
+        ScrollArea::vertical().id_salt("log").auto_shrink(false).show_rows(ui, theme::ROW_H, self.log.entries.len(), |ui, range| {
+            for i in range {
+                let e = &self.log.entries[i];
+                row(ui, [(i.to_string(), c.tx3), (format!("0x{:04X}", e.word), c.tx), (e.module.to_string(), c.tx), (e.code.to_string(), c.tx)], theme::mono(12.0));
             }
         });
     }
 
     fn build_pane(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.monospace(&self.cfg.build_command);
-        });
+        let c = theme::c();
         let lines = self.build.lines.lock().unwrap().clone();
-        ScrollArea::both().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-            for l in &lines {
-                let t = RichText::new(l).monospace();
-                let t = if l.contains("error") { t.color(RED) } else if l.contains("warning") { t.color(ORANGE) } else { t };
-                ui.add(egui::Label::new(t).extend());
-            }
+        if lines.is_empty() {
+            ui.add_space(8.0);
+            let text = if self.cfg.build_command.is_empty() { "Set a build command in Settings > Project.".to_string() } else { format!("Not built yet. Build runs: {}", self.cfg.build_command) };
+            note(ui, &text);
+            return;
+        }
+        Frame::new().inner_margin(Margin { left: 14, right: 4, top: 6, bottom: 4 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::both().id_salt("build").auto_shrink(false).stick_to_bottom(true).show_rows(ui, theme::LINE_H, lines.len(), |ui, range| {
+                for i in range {
+                    let l = &lines[i];
+                    let (color, icon) = match line_level(l) {
+                        _ if i == 0 => (c.blue, None),
+                        Level::Error => (c.err, Some(Icon::Error)),
+                        Level::Warning => (c.warn, Some(Icon::Warning)),
+                        Level::Plain => (c.tx2, None),
+                    };
+                    let text = RichText::new(l).font(theme::mono(12.0)).color(color);
+                    match icon {
+                        Some(icon) => {
+                            ui.allocate_ui_with_layout(vec2(ui.available_width(), theme::LINE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                icons::paint(ui.painter(), r, icon, color);
+                                ui.add(egui::Label::new(text).extend());
+                            });
+                        }
+                        None => mono_line(ui, text),
+                    }
+                }
+            });
         });
     }
 
     fn source_pane(&mut self, ui: &mut Ui) {
         let Some(path) = self.source.path.clone() else {
-            ui.weak("Open a file from Files, or run until a breakpoint.");
+            empty(ui, "No file open", "Open one from the list on the left, or run until a breakpoint.");
             return;
         };
-        ui.horizontal(|ui| {
-            ui.monospace(path.strip_prefix(&self.cfg.source_root).unwrap_or(&path).to_string_lossy());
-            if let (Some(src), Some(elf)) = (self.source.modified, self.elf_time())
-                && src > elf {
-                    ui.colored_label(ORANGE, "changed since the last build: lines may not match");
+        let c = theme::c();
+        let dirty = self.source.buf.dirty();
+        let conflict = dirty && self.source.buf.conflict;
+        let (mut save, mut reload) = (None, false);
+        let save_tip = format!("Save{}", self.hint(Action::Save));
+        let newer = dirty || matches!((self.source.modified, self.elf_time()), (Some(src), Some(elf)) if src > elf);
+        let rel = path.strip_prefix(&self.cfg.source_root).unwrap_or(&path).to_path_buf();
+        widgets::bar(
+            ui,
+            theme::TAB_H,
+            (16.0, 12.0),
+            |ui| {
+                let mut job = egui::text::LayoutJob::default();
+                let parts: Vec<_> = rel.components().map(|p| p.as_os_str().to_string_lossy()).filter(|p| p != "/").collect();
+                for (i, p) in parts.iter().enumerate() {
+                    if i + 1 < parts.len() {
+                        job.append(&format!("{p} / "), 0.0, egui::TextFormat::simple(theme::mono(12.0), c.tx3));
+                    } else {
+                        job.append(p, 0.0, egui::TextFormat::simple(theme::mono_semibold(12.0), c.tx));
+                    }
                 }
-            if let Some(e) = &self.source.cond_error {
-                ui.label(RichText::new("#if branches not greyed").font(theme::ui(11.0)).color(theme::TX3)).on_hover_text(e);
-            }
-        });
+                ui.add(egui::Label::new(job).truncate()).on_hover_text(path.to_string_lossy());
+            },
+            |ui| {
+                if conflict {
+                    if Btn::new("Overwrite").line().small().show(ui).on_hover_text("Write your version over the one on disk").clicked() {
+                        save = Some(true);
+                    }
+                    if Btn::new("Reload").line().small().show(ui).on_hover_text("Take the version on disk and discard your changes").clicked() {
+                        reload = true;
+                    }
+                    ui.label(widgets::small("Changed on disk too"));
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Warning, c.warn);
+                    return;
+                }
+                if dirty && Btn::new("Save").line().small().show(ui).on_hover_text(&save_tip).clicked() {
+                    save = Some(false);
+                }
+                if newer {
+                    ui.label(widgets::small("Changed since the last build, lines may not match"));
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Warning, c.warn);
+                }
+                if let Some(e) = &self.source.cond_error {
+                    ui.label(widgets::faint("#if branches not greyed")).on_hover_text(e);
+                }
+            },
+        );
+        widgets::hline(ui);
+        if let Some(overwrite) = save {
+            self.save_open(overwrite);
+        }
+        if reload {
+            self.reload_file(&path);
+        }
         if let Some(e) = &self.source.error {
-            ui.colored_label(ORANGE, e);
+            Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| widgets::warning(ui, e));
             return;
         }
-        let font = FontId::monospace(12.0);
-        let row_h = 18.0;
-        let gutter = 26.0;
-        let num_w = 52.0;
-        let char_w = ui.painter().layout_no_wrap("0000000000".into(), font.clone(), Color32::WHITE).size().x / 10.0;
-        let current = self.stop.as_ref().filter(|s| s.file.as_deref().map(Path::new) == Some(path.as_path())).and_then(|s| s.line);
+        let font = FontId::monospace(13.0);
+        let row_h = theme::LINE_H;
+        // left to right: breakpoint, line number, then the code dot or the execution arrow
+        let digits = self.source.lines.len().max(100).ilog10() + 1;
+        let num_right = 26.0 + (digits as f32 * 7.3).max(32.0);
+        let text_left = num_right + 26.0;
+        let halted = self.shown_target() == Target::Halted;
+        let current = self.stop.as_ref().filter(|s| halted && s.file.as_deref().map(Path::new) == Some(path.as_path())).and_then(|s| s.line);
         let code = self.lines.code_lines(&path).cloned().unwrap_or_default();
         let bps: Vec<(u32, bool, bool)> = self
             .breakpoints
             .iter()
             .filter_map(|b| match &b.at {
-                Where::Line(f, l) if f == &path => Some((*l, b.enabled, matches!(b.state, BpState::Error(_)))),
+                Where::Line(f, l) if f == &path => Some((*l, b.enabled, matches!(b.state, BpState::Error(_) | BpState::Waiting))),
                 _ => None,
             })
             .collect();
-        let longest = self.source.lines.iter().map(|l| l.len()).max().unwrap_or(0) as f32;
         let mut scroll = ScrollArea::both().auto_shrink(false).id_salt(path.to_string_lossy().into_owned());
         if let Some(l) = self.source.scroll_to.take() {
             let y = (l.saturating_sub(1)) as f32 * row_h - ui.available_height() / 3.0;
             scroll = scroll.vertical_scroll_offset(y.max(0.0));
         }
         let mut clicked_gutter = None;
-        let mut clicked_line = None;
         let mut run_to = None;
         let mut add_watch = None;
-        let mut menu_var = self.source.menu_var.take();
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            scroll.show_rows(ui, row_h, self.source.lines.len(), |ui, range| {
-                let width = ui.available_width().max(gutter + num_w + longest * char_w + 20.0);
-                for i in range {
-                    let n = i as u32 + 1;
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::click());
-                    let p = ui.painter();
-                    if current == Some(n) {
-                        p.rect_filled(rect, 0.0, theme::CUR_BG);
-                    } else if self.source.cursor == Some(n) {
-                        p.rect_filled(rect, 0.0, theme::CURSOR_BG);
+        let id = source_id(&path);
+        if ui.memory(|m| m.has_focus(id)) {
+            type_help(ui, id, &mut self.source);
+        }
+        ui.add_space(6.0);
+        scroll.show(ui, |ui| {
+            let room = ui.available_size();
+            // under the text: the current line, the cursor's line and the pill
+            let under = ui.painter().add(egui::Shape::Noop);
+            let source::SourceView { buf, job, inactive, .. } = &mut self.source;
+            let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| source_galley(ui, text.as_str(), job, inactive, &font);
+            let out = egui::TextEdit::multiline(&mut buf.text)
+                .id(id)
+                .frame(Frame::NONE.inner_margin(Margin { left: text_left as i8, right: 20, top: 0, bottom: 0 }))
+                .font(font.clone())
+                .lock_focus(true)
+                .desired_width(f32::INFINITY)
+                .clip_text(false)
+                .min_size(room)
+                .layouter(&mut layouter)
+                .show(ui);
+            let resp = out.response.response;
+            if resp.changed() {
+                self.source.on_edit();
+            }
+            let (galley, at) = (out.galley, out.galley_pos);
+            let left = resp.rect.left();
+            if let Some(r) = out.cursor_range.filter(|_| resp.has_focus()) {
+                self.source.cursor = Some(line_at(&galley, r.primary) + 1);
+            }
+            let line_rect = |i: usize| galley.rows.get(i).map(|r| r.rect().translate(at.to_vec2()));
+            let line_under = |p: egui::Pos2| line_at(&galley, galley.cursor_from_pos(vec2(0.0, p.y - at.y))) + 1;
+            // the margin is on top of the text field's left edge: a click there sets a breakpoint
+            let margin = Rect::from_min_max(resp.rect.min, pos2(left + text_left - 4.0, resp.rect.bottom()));
+            let gutter = ui.interact(margin, id.with("margin"), Sense::click()).on_hover_cursor(egui::CursorIcon::Default);
+            if gutter.clicked() {
+                clicked_gutter = gutter.interact_pointer_pos().map(line_under);
+            }
+            let view = ui.clip_rect();
+            let p = ui.painter();
+            let mut below = Vec::new();
+            let band = |r: Rect, color: Color32| egui::Shape::rect_filled(Rect::from_x_y_ranges(view.x_range(), r.y_range()), 0.0, color);
+            if let Some(r) = self.source.cursor.filter(|l| current != Some(*l)).and_then(|l| line_rect(l as usize - 1)) {
+                below.push(band(r, c.cursor));
+            }
+            if let Some(r) = current.and_then(|l| line_rect(l as usize - 1)) {
+                below.push(band(r, c.stop_line));
+            }
+            for i in 0..galley.rows.len() {
+                let Some(r) = line_rect(i) else { break };
+                if r.bottom() < view.top() {
+                    continue;
+                }
+                if r.top() > view.bottom() {
+                    break;
+                }
+                let n = i as u32 + 1;
+                let mid = pos2(left, r.center().y);
+                let dot = mid + vec2(13.0, 0.0);
+                if let Some((_, enabled, error)) = bps.iter().find(|b| b.0 == n) {
+                    if *error {
+                        diamond(p, dot, c.warn);
+                    } else if *enabled {
+                        p.circle_filled(dot, 5.0, c.bp);
+                    } else {
+                        p.circle_stroke(dot, 4.25, (1.5, c.bp));
                     }
-                    // gutter: breakpoint (9), code dot (22), line number, execution arrow
-                    let dot = rect.left_center() + egui::vec2(9.0, 0.0);
-                    if let Some((_, enabled, error)) = bps.iter().find(|b| b.0 == n) {
-                        if *error {
-                            // failed: a diamond in the warning color
-                            let d = 4.5;
-                            let pts = vec![dot + vec2(0.0, -d), dot + vec2(d, 0.0), dot + vec2(0.0, d), dot + vec2(-d, 0.0)];
-                            p.add(egui::Shape::convex_polygon(pts, theme::BP_FAIL, Stroke::NONE));
-                        } else if *enabled {
-                            p.circle_filled(dot, 5.0, theme::BP);
-                        } else {
-                            p.circle_stroke(dot, 4.25, (1.5, theme::BP));
-                        }
+                }
+                let mark = mid + vec2(num_right + 13.0, 0.0);
+                if current == Some(n) {
+                    icons::paint(p, Rect::from_center_size(mark, vec2(16.0, 16.0)), Icon::ExecArrow, c.stop_shape);
+                } else if code.contains_key(&n) {
+                    p.circle_filled(mark, 1.5, c.off);
+                }
+                let (num_font, num_color) = if current == Some(n) { (theme::mono_semibold(12.0), c.stop) } else { (theme::mono(12.0), c.tx3) };
+                p.text(mid + vec2(num_right, 0.0), Align2::RIGHT_CENTER, n, num_font, num_color);
+            }
+            // a variable under the mouse gets a pill; right-click it to watch it
+            let var_at = |h: egui::Pos2| -> Option<(u32, (usize, usize, String))> {
+                let (line, col) = char_under(&galley, h - at)?;
+                let (text, spans) = (self.source.lines.get(line)?, self.source.spans.get(line)?);
+                let v = syntax::expr_at(text, spans, col).filter(|(_, _, e)| self.dwarf.is_variable(syntax::base_name(e)))?;
+                Some((line as u32 + 1, v))
+            };
+            let all = resp.union(gutter.clone());
+            let hover = resp.hover_pos().filter(|h| !margin.contains(*h) && !resp.dragged()).and_then(var_at);
+            if all.secondary_clicked()
+                && let Some(h) = all.interact_pointer_pos()
+            {
+                let var = if margin.contains(h) { None } else { var_at(h).map(|v| v.1) };
+                self.source.menu_line = line_under(h);
+                self.source.menu_var = var;
+            }
+            let menu = self.source.menu_var.clone().filter(|_| all.context_menu_opened()).map(|v| (self.source.menu_line, v));
+            if let Some((n, (a, b, _))) = menu.or(hover) {
+                let row = n as usize - 1;
+                let x = |col: usize| galley.rows.get(row).map_or(0.0, |r| r.pos.x + r.x_offset(col.into())) + at.x;
+                if let Some(r) = line_rect(row) {
+                    let r = Rect::from_min_max(pos2(x(a) - 3.0, r.top() + 1.0), pos2(x(b) + 3.0, r.bottom() - 1.0));
+                    below.push(egui::Shape::rect_filled(r, 4.0, c.pill));
+                    below.push(egui::Shape::rect_stroke(r, 4.0, Stroke::new(1.0, c.pill_edge), egui::StrokeKind::Inside));
+                }
+            }
+            p.set(under, egui::Shape::Vec(below));
+            let (line, var) = (self.source.menu_line, self.source.menu_var.as_ref().map(|v| v.2.clone()));
+            all.context_menu(|ui| {
+                if let Some(e) = &var {
+                    ui.label(RichText::new(e).font(theme::mono(12.0)).color(theme::c().tx2));
+                    if ui.button("Add watch").clicked() {
+                        add_watch = Some((e.clone(), false));
                     }
-                    if code.contains_key(&n) {
-                        p.circle_filled(rect.left_center() + vec2(22.0, 0.0), 2.0, theme::TX3);
+                    if ui.button("Add live watch").on_hover_text("Read while the target runs, when Live is on in Watches").clicked() {
+                        add_watch = Some((e.clone(), true));
                     }
-                    if current == Some(n) {
-                        let ar = Rect::from_center_size(rect.left_center() + vec2(gutter + num_w - 9.0, 0.0), vec2(16.0, 16.0));
-                        icons::paint(p, ar, Icon::ExecArrow, theme::CUR);
-                    }
-                    let (num_font, num_color) = if current == Some(n) { (theme::mono_semibold(12.0), theme::CUR) } else { (font.clone(), theme::LN) };
-                    p.text(rect.left_center() + egui::vec2(gutter + num_w - 20.0, 0.0), Align2::RIGHT_CENTER, n, num_font, num_color);
-                    let text = &self.source.lines[i];
-                    let spans = self.source.spans.get(i).map_or(&[][..], Vec::as_slice);
-                    let text_x = rect.left() + gutter + num_w;
-                    let off = self.source.inactive.get(i).copied().unwrap_or(false);
-                    let galley = p.layout_job(line_job(text, spans, &font, off));
-                    let pill_slot = p.add(egui::Shape::Noop);
-                    p.galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, theme::SYN_IDENT);
-                    // a variable under the mouse gets a pill; right-click it to watch it
-                    let hover_var = resp
-                        .hover_pos()
-                        .filter(|h| h.x >= text_x)
-                        .and_then(|h| syntax::expr_at(text, spans, ((h.x - text_x) / char_w) as usize))
-                        .filter(|(_, _, e)| self.dwarf.is_variable(syntax::base_name(e)));
-                    if resp.secondary_clicked() {
-                        menu_var = hover_var.clone().map(|(a, b, e)| (n, a, b, e));
-                    }
-                    let menu_here = menu_var.as_ref().filter(|m| m.0 == n && resp.context_menu_opened());
-                    let pill = hover_var.as_ref().map(|v| (v.0, v.1)).or(menu_here.map(|m| (m.1, m.2)));
-                    if let Some((a, b)) = pill {
-                        let r = Rect::from_min_max(pos2(text_x + a as f32 * char_w - 3.0, rect.top() + 1.0), pos2(text_x + b as f32 * char_w + 3.0, rect.bottom() - 1.0));
-                        p.set(
-                            pill_slot,
-                            egui::Shape::Vec(vec![
-                                egui::Shape::rect_filled(r.translate(vec2(0.0, 1.0)), 4.0, Color32::from_black_alpha(120)),
-                                egui::Shape::rect_filled(r, 4.0, theme::PILL),
-                                egui::Shape::rect_stroke(r, 4.0, Stroke::new(1.0, theme::PILL_EDGE), egui::StrokeKind::Inside),
-                            ]),
-                        );
-                    }
-                    let var_here = menu_var.as_ref().filter(|m| m.0 == n).map(|m| m.3.clone());
-                    if resp.clicked() {
-                        let x = resp.interact_pointer_pos().map_or(0.0, |p| p.x - rect.left());
-                        if x < gutter + num_w { clicked_gutter = Some(n) } else { clicked_line = Some(n) }
-                    }
-                    resp.context_menu(|ui| {
-                        if let Some(e) = &var_here {
-                            ui.label(RichText::new(e).font(theme::mono(11.0)).color(theme::TX2));
-                            if ui.button("Add watch").clicked() {
-                                add_watch = Some((e.clone(), false));
-                                ui.close();
-                            }
-                            if ui.button("Add live watch").on_hover_text("Read while the target runs, when Live is on in Watches").clicked() {
-                                add_watch = Some((e.clone(), true));
-                                ui.close();
-                            }
-                            ui.separator();
-                        }
-                        if ui.button("Toggle breakpoint").clicked() {
-                            clicked_gutter = Some(n);
-                            ui.close();
-                        }
-                        if ui.add_enabled(self.target == Target::Halted, egui::Button::new("Run to here")).clicked() {
-                            run_to = Some(n);
-                            ui.close();
-                        }
-                        if ui.button("Set cursor").clicked() {
-                            clicked_line = Some(n);
-                            ui.close();
-                        }
-                    });
+                    ui.separator();
+                }
+                if ui.button("Toggle breakpoint").clicked() {
+                    clicked_gutter = Some(line);
+                }
+                if ui.add_enabled(halted, egui::Button::new("Run to here")).clicked() {
+                    run_to = Some(line);
+                }
+                ui.separator();
+                if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
+                    save = Some(false);
+                }
+                if ui.button(if dirty { "Reload file (discards unsaved changes)" } else { "Reload file" }).clicked() {
+                    reload = true;
                 }
             });
         });
-        self.source.menu_var = menu_var;
+        // the menu is drawn after the header's buttons were handled
+        if let Some(overwrite) = save.filter(|_| dirty && self.source.buf.dirty() && !conflict) {
+            self.save_open(overwrite);
+        } else if reload && self.source.path.as_ref() == Some(&path) {
+            self.reload_file(&path);
+        }
         if let Some((e, live)) = add_watch {
             self.add_watch_live(e, live);
             self.sample.on |= live;
-            self.left_tab = LeftTab::Watches;
         }
         if let Some(n) = clicked_gutter {
             self.toggle_line_breakpoint(&path, n);
-        }
-        if let Some(n) = clicked_line {
-            self.source.cursor = Some(n);
         }
         if let Some(n) = run_to {
             self.run_to(PathBuf::from(&path), n);
@@ -962,270 +1410,414 @@ impl App {
     }
 }
 
-fn tree(ui: &mut Ui, dir: &Dir, depth: usize, current: Option<&Path>, reveal: bool, open: &mut Option<PathBuf>) {
+pub fn source_id(path: &Path) -> Id {
+    Id::unique(("source-text", path))
+}
+
+// Enter keeps the indentation, Tab and Shift+Tab move the selected lines.
+fn type_help(ui: &Ui, id: Id, source: &mut source::SourceView) {
+    let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else { return };
+    let Some(range) = state.cursor.char_range() else { return };
+    let [a, b] = range.sorted_cursors().map(|c| c.index.0);
+    let text = &source.buf.text;
+    let lines = text.chars().skip(a).take(b - a).any(|c| c == '\n');
+    let mut shift = None;
+    ui.input_mut(|i| {
+        i.events.retain_mut(|e| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+            if modifiers.command || modifiers.ctrl || modifiers.alt {
+                return true;
+            }
+            match key {
+                Key::Enter if !modifiers.shift => *e = egui::Event::Text(source::new_line(text, a)),
+                Key::Tab if modifiers.shift || lines => {
+                    shift = Some(modifiers.shift);
+                    return false;
+                }
+                Key::Tab => *e = egui::Event::Text(source::indent_unit(text).into()),
+                _ => {}
+            }
+            // egui leaves a lone newline to its Enter key
+            if matches!(e, egui::Event::Text(t) if t == "\n") {
+                *e = egui::Event::Paste("\n".into());
+            }
+            true
+        });
+    });
+    if let Some(out) = shift {
+        let (text, a, b) = source::shift_lines(text, a, b, out);
+        source.buf.text = text;
+        source.on_edit();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+        state.store(ui.ctx(), id);
+    }
+}
+
+// The whole file as one laid out text. The colors are only worked out again when something changed.
+fn source_galley(ui: &Ui, text: &str, cache: &mut Option<(u64, egui::text::LayoutJob)>, inactive: &[bool], font: &FontId) -> std::sync::Arc<egui::Galley> {
+    use std::hash::{Hash, Hasher};
+    let c = theme::c();
+    let mut h = std::hash::DefaultHasher::new();
+    (inactive, c.syn_ident, c.syn_comment, c.code).hash(&mut h);
+    let key = h.finish();
+    if !cache.as_ref().is_some_and(|(k, j)| *k == key && j.text == text) {
+        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let spans = syntax::highlight(&lines);
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        for (i, l) in lines.iter().enumerate() {
+            if i > 0 {
+                job.append("\n", 0.0, code_format(font, c.syn_punct));
+            }
+            append_line(&mut job, l, &spans[i], font, inactive.get(i).copied().unwrap_or(false));
+        }
+        *cache = Some((key, job));
+    }
+    let job = cache.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+fn line_at(g: &egui::Galley, at: egui::text::CCursor) -> u32 {
+    g.layout_from_cursor(at).row as u32
+}
+
+// The line and column of the character at a point (from the text's corner), if there is one.
+fn char_under(g: &egui::Galley, p: egui::Vec2) -> Option<(usize, usize)> {
+    let row = g.rows.iter().position(|r| (r.rect().top()..r.rect().bottom()).contains(&p.y))?;
+    let r = &g.rows[row];
+    let col = r.glyphs.iter().position(|ch| (ch.pos.x..ch.pos.x + ch.advance_width).contains(&(p.x - r.pos.x)))?;
+    Some((row, col))
+}
+
+#[derive(PartialEq)]
+enum Level {
+    Plain,
+    Warning,
+    Error,
+}
+
+fn line_level(l: &str) -> Level {
+    if l.contains("error") {
+        Level::Error
+    } else if l.contains("warning") {
+        Level::Warning
+    } else {
+        Level::Plain
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+// A panel takes the size of what is in it: make that all of the room, so it keeps the size the
+// user gave it.
+fn fill(ui: &mut Ui) {
+    ui.set_min_size(ui.available_size());
+}
+
+// One line of console, memory or build text in a list of fixed-height rows.
+fn mono_line(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), theme::LINE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(text).extend());
+    });
+}
+
+// What an empty part of a panel is for.
+fn note(ui: &mut Ui, text: &str) {
+    Frame::new().inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| ui.add(egui::Label::new(widgets::faint(text)).wrap()));
+}
+
+fn empty(ui: &mut Ui, title: &str, text: &str) {
+    ui.add_space(ui.available_height() * 0.35);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(title).font(theme::semibold(13.0)));
+        ui.add_space(4.0);
+        ui.label(widgets::small(text));
+    });
+}
+
+// A breakpoint that could not be set.
+fn diamond(p: &egui::Painter, at: egui::Pos2, color: Color32) {
+    let d = 5.0;
+    let pts = vec![at + vec2(0.0, -d), at + vec2(d, 0.0), at + vec2(0.0, d), at + vec2(-d, 0.0)];
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn file_icon(p: &Path) -> Icon {
+    if files::is_code(p) { Icon::FileCode } else { Icon::File }
+}
+
+// A file or folder being dragged in the Files tree.
+struct Dragged(PathBuf);
+
+enum TreeAct {
+    Open(PathBuf),
+    Rename(PathBuf),
+    Renamed(PathBuf, String),
+    Move(PathBuf, PathBuf),
+    Save(PathBuf),
+    Reload(PathBuf),
+    ReloadFolder(PathBuf),
+    Reveal(PathBuf),
+}
+
+struct TreeCx<'a> {
+    current: Option<&'a Path>,
+    reveal: bool,
+    dirty: &'a [PathBuf],
+    renaming: &'a mut Option<(PathBuf, String)>,
+    acts: &'a mut Vec<TreeAct>,
+}
+
+const REVEAL: &str = if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in file manager" };
+
+fn tree(ui: &mut Ui, dir: &Dir, depth: usize, cx: &mut TreeCx) {
     for d in &dir.dirs {
-        let inside = current.is_some_and(|c| c.starts_with(&d.path));
+        let inside = cx.current.is_some_and(|c| c.starts_with(&d.path));
         let id = Id::unique(("files-tree", &d.path));
         let mut is_open = ui.data(|m| m.get_temp::<bool>(id)).unwrap_or(inside);
-        if reveal && inside {
+        if cx.reveal && inside {
             is_open = true;
         }
-        let icon = if is_open { Icon::FolderOpen } else { Icon::Folder };
-        let r = tree_row(ui, depth, Some(is_open), icon, theme::FOLDER, &d.name, theme::TX, false);
-        if r.clicked() {
-            is_open = !is_open;
+        if !rename_row(ui, depth, &d.path, cx) {
+            let name = TreeName { text: &d.name, icon: if is_open { Icon::FolderOpen } else { Icon::Folder }, color: theme::c().folder };
+            // closed: a dot when something in it is not saved
+            let r = tree_row(ui, depth, Some(is_open), name, false, !is_open && cx.dirty.iter().any(|p| p.starts_with(&d.path)));
+            if r.clicked() {
+                is_open = !is_open;
+            }
+            folder_actions(ui, &r, d, false, cx);
         }
         ui.data_mut(|m| m.insert_temp(id, is_open));
         if is_open {
-            tree(ui, d, depth + 1, current, reveal, open);
+            tree(ui, d, depth + 1, cx);
         }
     }
     for f in &dir.files {
-        let name = f.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let color = theme::file_color(f);
-        let icon = if files::is_code(f) { Icon::FileCode } else { Icon::File };
-        let selected = current == Some(f.as_path());
-        let r = tree_row(ui, depth, None, icon, color, &name, color, selected);
-        if reveal && selected {
-            r.scroll_to_me(Some(egui::Align::Center));
+        file_row(ui, depth, f, &file_name(f), cx);
+    }
+}
+
+fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
+    if rename_row(ui, depth, f, cx) {
+        return;
+    }
+    let selected = cx.current == Some(f);
+    let dirty = cx.dirty.iter().any(|p| p == f);
+    let r = tree_row(ui, depth, None, TreeName { text, icon: file_icon(f), color: theme::file_color(f) }, selected, dirty);
+    if cx.reveal && selected {
+        r.scroll_to_me(Some(egui::Align::Center));
+    }
+    if r.clicked() {
+        cx.acts.push(TreeAct::Open(f.to_path_buf()));
+    }
+    r.dnd_set_drag_payload(Dragged(f.to_path_buf()));
+    r.context_menu(|ui| {
+        if ui.button("Rename…").clicked() {
+            cx.acts.push(TreeAct::Rename(f.to_path_buf()));
         }
-        if r.clicked() {
-            *open = Some(f.clone());
+        if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
+            cx.acts.push(TreeAct::Save(f.to_path_buf()));
+        }
+        let label = if dirty { "Reload file (discards unsaved changes)" } else { "Reload file" };
+        if ui.button(label).on_hover_text("Read the file from disk again").clicked() {
+            cx.acts.push(TreeAct::Reload(f.to_path_buf()));
+        }
+        ui.separator();
+        if ui.button(REVEAL).clicked() {
+            cx.acts.push(TreeAct::Reveal(f.to_path_buf()));
+        }
+    });
+}
+
+// A folder's menu, and dropping files and folders on it.
+fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut TreeCx) {
+    if !root {
+        r.dnd_set_drag_payload(Dragged(d.path.clone()));
+    }
+    let fits = |x: &Dragged| !d.path.starts_with(&x.0) && x.0.parent() != Some(d.path.as_path());
+    if r.dnd_hover_payload::<Dragged>().is_some_and(|x| fits(&x)) {
+        let c = theme::c();
+        ui.painter().rect_stroke(r.rect.shrink(1.0), 4.0, Stroke::new(1.5, c.blue), egui::StrokeKind::Inside);
+    }
+    if let Some(x) = r.dnd_release_payload::<Dragged>().filter(|x| fits(x)) {
+        cx.acts.push(TreeAct::Move(x.0.clone(), d.path.clone()));
+    }
+    r.context_menu(|ui| {
+        if !root && ui.button("Rename…").clicked() {
+            cx.acts.push(TreeAct::Rename(d.path.clone()));
+        }
+        let label = match cx.dirty.iter().filter(|p| p.starts_with(&d.path)).count() {
+            0 => "Reload all children".to_string(),
+            1 => "Reload all children (discards unsaved changes in 1 file)".into(),
+            n => format!("Reload all children (discards unsaved changes in {n} files)"),
+        };
+        if ui.button(label).on_hover_text("Read everything in this folder from disk again").clicked() {
+            cx.acts.push(TreeAct::ReloadFolder(d.path.clone()));
+        }
+        ui.separator();
+        if ui.button(REVEAL).clicked() {
+            cx.acts.push(TreeAct::Reveal(d.path.clone()));
+        }
+    });
+}
+
+// The row of what is being renamed is a text field: Enter renames, Esc or a click elsewhere does not.
+fn rename_row(ui: &mut Ui, depth: usize, path: &Path, cx: &mut TreeCx) -> bool {
+    let Some((_, text)) = cx.renaming.as_mut().filter(|(p, _)| p == path) else { return false };
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
+    let left = row.left() + 8.0 + depth as f32 * 14.0 + 34.0;
+    let rect = Rect::from_min_max(pos2(left, row.top() + 1.0), pos2(row.right() - 6.0, row.bottom() - 1.0));
+    let r = ui.put(rect, widgets::field(text, "Name", rect.width()).id(Id::unique(("rename", path))));
+    if let Some(ok) = edit_outcome(ui, &r) {
+        if let Some((p, name)) = cx.renaming.take().filter(|_| ok) {
+            cx.acts.push(TreeAct::Renamed(p, name));
         }
     }
+    true
+}
+
+struct TreeName<'a> {
+    text: &'a str,
+    icon: Icon,
+    color: Color32,
+}
+
+// One row of the Files tree: a chevron for folders, the icon (its color says the kind) and the name.
+fn tree_row(ui: &mut Ui, depth: usize, folder_open: Option<bool>, name: TreeName, selected: bool, dirty: bool) -> egui::Response {
+    let c = theme::c();
+    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::click_and_drag());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name.text));
+    let p = ui.painter();
+    if selected || r.hovered() {
+        p.rect_filled(row, 0.0, if selected { c.sel } else { c.hover });
+    }
+    let y = row.center().y;
+    let x = row.left() + 8.0 + depth as f32 * 14.0;
+    if let Some(o) = folder_open {
+        icons::paint(p, Rect::from_center_size(pos2(x + 6.0, y), vec2(12.0, 12.0)), if o { Icon::ChevronDown } else { Icon::ChevronRight }, c.tx3);
+    }
+    let ic = Rect::from_center_size(pos2(x + 26.0, y), vec2(15.0, 15.0));
+    icons::paint(p, ic, name.icon, name.color);
+    let font = if selected { theme::semibold(12.0) } else { theme::ui(12.0) };
+    // not saved: a dot at the right
+    if dirty {
+        p.circle_filled(pos2(row.right() - 12.0, y), 3.5, c.tx2);
+    }
+    let tr = Rect::from_min_max(pos2(x + 40.0, row.top()), pos2(row.right() - if dirty { 20.0 } else { 0.0 }, row.bottom()));
+    p.with_clip_rect(tr.intersect(p.clip_rect())).text(tr.left_center(), Align2::LEFT_CENTER, name.text, font, c.tx);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 // A mod's header (title, Live switch, Reveal, Pop out or Dock, Hide), its error if any, and its
 // widgets. Returns where the mod should go when a header button moved it.
 fn mod_body(ui: &mut Ui, m: &mods::Mod, live_on: &mut bool, actions: &mut Vec<mods::Action>) -> Option<mods::Place> {
     let mut place = None;
-    // fixed-height rows: a right-to-left layout inside `horizontal` would take the whole height
-    let row = vec2(ui.available_width(), 22.0);
-    ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(RichText::new(m.title()).font(theme::semibold(12.0)));
-        if !m.manifest.description.is_empty() {
-            ui.label(RichText::new(&m.manifest.description).font(theme::ui(11.0)).color(theme::TX2));
-        }
-        let rest = vec2(ui.available_width(), 22.0);
-        ui.allocate_ui_with_layout(rest, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !m.place.window && ui.small_button("Hide").on_hover_text("Hide this mod (Mods menu shows it again)").clicked() {
+    widgets::bar(
+        ui,
+        26.0,
+        (0.0, 0.0),
+        |ui| {
+            // its own window already has the title
+            if !m.place.window {
+                ui.label(RichText::new(m.title()).font(theme::semibold(13.0)));
+            }
+            if !m.manifest.description.is_empty() {
+                ui.add(egui::Label::new(widgets::small(&m.manifest.description)).truncate());
+            }
+        },
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if !m.place.window && Btn::new("Hide").small().quiet().show(ui).on_hover_text("Hide this mod (the Mods menu shows it again)").clicked() {
                 place = Some(mods::Place { shown: false, window: false });
             }
             let (text, tip) = if m.place.window { ("Dock", "Move into the bottom panel as a tab") } else { ("Pop out", "Move into its own window") };
-            if ui.small_button(text).on_hover_text(tip).clicked() {
+            if Btn::new(text).small().quiet().show(ui).on_hover_text(tip).clicked() {
                 place = Some(mods::Place { shown: true, window: !m.place.window });
             }
-            if ui.small_button("Reveal").on_hover_text(m.dir.to_string_lossy()).clicked() {
+            if Btn::new("Reveal").small().quiet().show(ui).on_hover_text(m.dir.to_string_lossy()).clicked() {
                 crate::files::open_external(m.dir.as_os_str(), false);
             }
             if m.manifest.live {
-                widgets::tag(ui, "INTRUSIVE", theme::WARN, theme::WARN_BG).on_hover_text("Each live read halts the CPU for a moment");
+                ui.add_space(4.0);
                 ui.label(RichText::new("Live").font(theme::medium(12.0)));
-                widgets::toggle(ui, live_on, "Live").on_hover_text("Read this mod's values every 500 ms while the target runs");
+                ui.add_space(2.0);
+                widgets::toggle(ui, live_on, "Live").on_hover_text("Read this mod's values every 500 ms while the target runs. Each read halts the CPU briefly.");
             }
-        });
-    });
+        },
+    );
     if let Some(e) = &m.error {
-        ui.label(RichText::new(e).font(theme::mono(11.0)).color(theme::ERR));
+        ui.label(RichText::new(e).font(theme::mono(12.0)).color(theme::c().err));
     }
     ScrollArea::vertical().auto_shrink(false).id_salt(("mod", &m.id)).show(ui, |ui| mods::draw(ui, &m.widgets, actions));
     place
 }
 
+fn code_format(font: &FontId, color: Color32) -> egui::TextFormat {
+    egui::TextFormat { line_height: Some(theme::LINE_H), ..egui::TextFormat::simple(font.clone(), color) }
+}
+
 // One source line as colored text; a line the compiler leaves out (inactive #if branch) is all grey.
-fn line_job(text: &str, spans: &[Span], font: &FontId, inactive: bool) -> egui::text::LayoutJob {
+fn append_line(job: &mut egui::text::LayoutJob, text: &str, spans: &[Span], font: &FontId, inactive: bool) {
     use syntax::Kind;
-    let mut job = egui::text::LayoutJob::default();
+    let c = theme::c();
     if inactive {
-        job.append(text, 0.0, egui::TextFormat::simple(font.clone(), theme::SYN_INACTIVE));
-        return job;
+        job.append(text, 0.0, code_format(font, c.syn_inactive));
+        return;
     }
     let bold = theme::mono_semibold(font.size);
-    let fmt = |f: &FontId, c: Color32| egui::TextFormat::simple(f.clone(), c);
+    let fmt = code_format;
     let byte: Vec<usize> = text.char_indices().map(|(b, _)| b).chain([text.len()]).collect();
     let chars = byte.len() - 1;
     let mut last = 0;
     for s in spans.iter().filter(|s| s.end <= chars) {
         if s.start > last {
-            job.append(&text[byte[last]..byte[s.start]], 0.0, fmt(font, theme::SYN_PUNCT));
+            job.append(&text[byte[last]..byte[s.start]], 0.0, fmt(font, c.syn_punct));
         }
         let f = match s.kind {
-            Kind::Keyword => fmt(&bold, theme::SYN_KEYWORD),
-            Kind::Type => fmt(&bold, theme::SYN_TYPE),
-            Kind::Func => fmt(&bold, theme::SYN_FUNC),
-            Kind::Preproc => fmt(font, theme::SYN_PREPROC),
-            Kind::Comment => fmt(font, theme::SYN_COMMENT),
-            Kind::Str => fmt(font, theme::SYN_STRING),
-            Kind::Number => fmt(font, theme::SYN_NUMBER),
-            Kind::Macro => fmt(font, theme::SYN_MACRO),
-            Kind::Ident => fmt(font, theme::SYN_IDENT),
-            Kind::Plain => fmt(font, theme::SYN_PUNCT),
+            Kind::Keyword => fmt(&bold, c.syn_keyword),
+            Kind::Type => fmt(font, c.syn_type),
+            Kind::Func => fmt(font, c.syn_func),
+            Kind::Preproc => fmt(font, c.syn_preproc),
+            Kind::Comment => fmt(font, c.syn_comment),
+            Kind::Str => fmt(font, c.syn_string),
+            Kind::Number => fmt(font, c.syn_number),
+            Kind::Macro => fmt(font, c.syn_macro),
+            Kind::Ident => fmt(font, c.syn_ident),
+            Kind::Plain => fmt(font, c.syn_punct),
         };
         job.append(&text[byte[s.start]..byte[s.end]], 0.0, f);
         last = s.end;
     }
     if last < chars {
-        job.append(&text[byte[last]..], 0.0, fmt(font, theme::SYN_PUNCT));
+        job.append(&text[byte[last]..], 0.0, fmt(font, c.syn_punct));
     }
-    job
-}
-
-// One row of the Files tree: guide lines, a chevron for folders, the icon and the name.
-#[allow(clippy::too_many_arguments)]
-fn tree_row(ui: &mut Ui, depth: usize, folder_open: Option<bool>, icon: Icon, icon_color: Color32, name: &str, color: Color32, selected: bool) -> egui::Response {
-    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), theme::TREE_ROW_H), Sense::click());
-    let p = ui.painter();
-    if selected {
-        p.rect_filled(row, 4.0, theme::SEL);
-    } else if r.hovered() {
-        p.rect_filled(row, 4.0, theme::HOVER);
-    }
-    let step = 14.0;
-    for d in 0..depth {
-        let x = row.left() + 10.0 + d as f32 * step;
-        p.vline(x, row.y_range(), Stroke::new(1.0, theme::LINE));
-    }
-    let x = row.left() + 4.0 + depth as f32 * step;
-    if let Some(o) = folder_open {
-        let chev = Rect::from_center_size(pos2(x + 6.0, row.center().y), vec2(12.0, 12.0));
-        icons::paint(p, chev, if o { Icon::ChevronDown } else { Icon::ChevronRight }, theme::TX2);
-    }
-    let ic = Rect::from_center_size(pos2(x + 22.0, row.center().y), vec2(14.0, 14.0));
-    icons::paint(p, ic, icon, icon_color);
-    let font = if folder_open.is_some() { theme::medium(12.0) } else { theme::ui(12.0) };
-    let tr = Rect::from_min_max(pos2(ic.right() + 6.0, row.top()), row.right_bottom());
-    p.with_clip_rect(tr).text(tr.left_center(), Align2::LEFT_CENTER, name, font, color);
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-// State shared by the rows of a value tree for one frame of drawing.
-struct TreeCx {
-    formats: HashMap<String, Fmt>,
-    can_edit: bool,
-    changed: HashSet<String>,
-    value_x: f32,
-    editing: Option<(String, String)>,
-    commit: Option<(Edit, String)>,
-    watch: Option<String>,
-}
-
-impl TreeCx {
-    fn new(ui: &Ui, can_edit: bool, changed: HashSet<String>, editing: Option<(String, String)>) -> TreeCx {
-        let r = ui.max_rect();
-        TreeCx { formats: HashMap::new(), can_edit, changed, value_x: r.left() + (r.width() * 0.45).clamp(140.0, 300.0), editing, commit: None, watch: None }
-    }
-}
-
-fn pad_to(ui: &mut Ui, x: f32) {
-    let gap = x - ui.cursor().min.x;
-    ui.add_space(gap.max(8.0));
 }
 
 fn child_expr(parent: &str, name: &str) -> String {
     if name.starts_with('[') { format!("{parent}{name}") } else { format!("{parent}.{name}") }
 }
 
-fn summary(n: &Node) -> String {
-    match &n.val {
-        Val::Text(t) => format!("{t}   {}", n.ty),
-        _ => n.ty.clone(),
-    }
-}
+// ---- values: one row each, laid out in columns
 
-// One value: a folding row for a struct or array, a plain row for anything else.
-fn node(ui: &mut Ui, n: &Node, prefix: &str, expr: &str, depth: usize, cx: &mut TreeCx) {
-    let path = format!("{prefix}/{}", n.name);
-    if n.children.is_empty() {
-        ui.horizontal(|ui| {
-            ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
-            name_label(ui, n, expr, cx);
-            pad_to(ui, cx.value_x);
-            value_cell(ui, n, &path, expr, cx);
-        });
-        return;
-    }
-    let id = ui.make_persistent_id(&path);
-    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, depth == 0)
-        .show_header(ui, |ui| {
-            name_label(ui, n, expr, cx);
-            pad_to(ui, cx.value_x);
-            ui.weak(summary(n));
-        })
-        .body(|ui| {
-            for c in &n.children {
-                node(ui, c, &path, &child_expr(expr, &c.name), depth + 1, cx);
-            }
-        });
-}
-
-fn name_label(ui: &mut Ui, n: &Node, expr: &str, cx: &mut TreeCx) {
-    let r = ui.add(egui::Label::new(RichText::new(&n.name).monospace()).sense(Sense::click()));
-    let r = if n.ty.is_empty() { r } else { r.on_hover_text(&n.ty) };
-    r.context_menu(|ui| {
-        if ui.button(format!("Watch {expr}")).clicked() {
-            cx.watch = Some(expr.to_string());
-            ui.close();
-        }
-        if n.children.is_empty() && ui.button("Copy value").clicked() {
-            ui.ctx().copy_text(n.val.show_as(cx.formats.get(expr).copied()));
-            ui.close();
-        }
-    });
-}
-
-fn value_cell(ui: &mut Ui, n: &Node, path: &str, expr: &str, cx: &mut TreeCx) {
-    if let Some((p, text)) = &mut cx.editing
-        && p == path
-    {
-        let r = ui.add(TextEdit::singleline(text).id(Id::unique(("edit", path))).desired_width(140.0).font(egui::TextStyle::Monospace));
-        match edit_outcome(ui, &r) {
-            Some(true) => {
-                if let Some(e) = &n.edit {
-                    cx.commit = Some((e.clone(), text.clone()));
-                }
-                cx.editing = None;
-            }
-            Some(false) => cx.editing = None,
-            None => {}
-        }
-        return;
-    }
-    let shown = n.val.show_as(cx.formats.get(expr).copied());
-    let mut t = RichText::new(&shown).monospace();
-    if cx.changed.contains(path) {
-        t = t.color(RED);
-    }
-    let editable = cx.can_edit && n.edit.is_some();
-    let r = ui.add(egui::Label::new(t).sense(Sense::click()));
-    if editable {
-        let r = r.on_hover_text(format!("{expr}: double-click to change"));
-        if r.double_clicked() {
-            let start = match &n.val {
-                Val::Enum(_, Some(name)) => name.clone(),
-                v => v.show(false),
-            };
-            cx.editing = Some((path.to_string(), start));
-        }
-    }
-}
-
-// ---- watches: one row per value, laid out in fixed columns
-
-// x positions of a watch row's parts.
+// x positions of a value row's parts.
 struct WatchCols {
-    live: Rect,
+    dot: Rect,
     left: f32,
     value: Rect,
     fmt: Rect,
 }
 
 impl WatchCols {
-    fn new(row: Rect) -> WatchCols {
-        let fmt = Rect::from_center_size(pos2(row.right() - 8.0 - 23.0, row.center().y), vec2(46.0, 20.0));
-        let value_w = ((row.width() - 200.0) * 0.4).clamp(62.0, 220.0);
-        let value = Rect::from_min_max(pos2(fmt.left() - 4.0 - value_w, row.top()), pos2(fmt.left() - 4.0, row.bottom()));
-        let live = Rect::from_min_size(pos2(row.left() + 8.0, row.center().y - 8.0), vec2(32.0, 16.0));
-        WatchCols { live, left: row.left() + 8.0 + 34.0 + 4.0, value, fmt }
+    // `dots`: room for the live dot of watches; locals have none
+    fn new(row: Rect, dots: bool) -> WatchCols {
+        let y = row.center().y;
+        let fmt = Rect::from_min_max(pos2(row.right() - 8.0 - 42.0, y - 9.0), pos2(row.right() - 8.0, y + 9.0));
+        let value_w = (row.width() * 0.36).clamp(80.0, 260.0);
+        let value = Rect::from_min_max(pos2(fmt.left() - value_w, row.top()), pos2(fmt.left(), row.bottom()));
+        let dot = Rect::from_center_size(pos2(row.left() + 18.0, y), vec2(20.0, 20.0));
+        WatchCols { dot, left: row.left() + if dots { 32.0 } else { 12.0 }, value, fmt }
     }
     // where the chevron of a row at `depth` starts; the name follows 16 later
     fn name_x(&self, depth: usize) -> f32 {
@@ -1247,23 +1839,27 @@ struct WatchCx<'a> {
     editing: &'a mut Option<(String, String)>,
     changed: &'a HashSet<String>,
     can_edit: bool,
-    running: bool,
+    // the target is not stopped: values are from the last stop, unless they are read live
+    old: bool,
+    // the watch being drawn is read while the target runs
+    live: bool,
+    dots: bool,
     acts: Vec<WatchAct>,
 }
 
-// Allocate one row; paint its background and, for a top-level watch, the LIVE button.
+// Allocate one row; paint its background and, for a top-level watch, the live dot.
 fn row_start(ui: &mut Ui, path: &str, top: Option<&Watch>, highlight: Option<Color32>, cx: &mut WatchCx) -> (Rect, WatchCols, Id) {
-    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), theme::WATCH_ROW_H), Sense::hover());
-    let id = Id::unique(("watch-row", path));
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
+    let id = Id::unique(("value-row", path));
     if let Some(c) = highlight {
         ui.painter().rect_filled(row, 0.0, c);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(row, 0.0, theme::STRIPE);
+    } else if resp.contains_pointer() {
+        ui.painter().rect_filled(row, 0.0, theme::c().hover);
     }
-    let cols = WatchCols::new(row);
+    let cols = WatchCols::new(row, cx.dots);
     if let Some(w) = top {
-        let r = widgets::live_chip(ui, cols.live, id.with("live"), w.live);
-        let tip = if w.live { "Live: read while the target runs. Click to read only when it stops." } else { "Read only when the target stops. Click to read it live while running." };
+        let r = widgets::live_dot(ui, cols.dot, id.with("live"), w.live);
+        let tip = if w.live { "Live: read while the target runs. Click to read it only when the target stops." } else { "Read only when the target stops. Click to read it live while running." };
         if r.on_hover_text(tip).clicked() {
             cx.acts.push(WatchAct::ToggleLive(w.id));
         }
@@ -1276,12 +1872,15 @@ fn message_row(ui: &mut Ui, w: &Watch, text: &str, color: Color32, cx: &mut Watc
     let path = format!("/{}", w.expr);
     let (row, cols, id) = row_start(ui, &path, Some(w), None, cx);
     let p = ui.painter();
-    let msg_left = cols.value.left() - 50.0;
-    let name = Rect::from_min_max(pos2(cols.name_x(0) + 16.0, row.top()), pos2(msg_left - 6.0, row.bottom()));
-    p.with_clip_rect(name).text(name.left_center(), Align2::LEFT_CENTER, &w.expr, theme::mono(11.0), theme::TX);
-    let msg = Rect::from_min_max(pos2(msg_left, row.top()), pos2(cols.fmt.right(), row.bottom()));
-    p.with_clip_rect(msg).text(msg.right_center(), Align2::RIGHT_CENTER, text, theme::mono(11.0), color);
-    let r = ui.interact(name, id.with("name"), Sense::click()).on_hover_text(text);
+    // the name gets what it needs, the message the rest
+    let name_left = cols.name_x(0) + 16.0;
+    let need = widgets::text_w(ui, &w.expr, &theme::mono(12.0)) + 14.0;
+    let msg_left = (name_left + need).min(row.right() - 100.0);
+    let name = Rect::from_min_max(pos2(name_left, row.top()), pos2(msg_left - 6.0, row.bottom()));
+    p.with_clip_rect(name.intersect(p.clip_rect())).text(name.left_center(), Align2::LEFT_CENTER, &w.expr, theme::mono(12.0), theme::c().tx);
+    let msg = Rect::from_min_max(pos2(msg_left, row.top()), pos2(row.right() - 12.0, row.bottom()));
+    cut_text(ui, msg, text, theme::ui(12.0), color);
+    let r = ui.interact(Rect::from_min_max(name.min, msg.max), id.with("name"), Sense::click()).on_hover_text(text);
     r.context_menu(|ui| {
         if ui.button("Remove watch").clicked() {
             cx.acts.push(WatchAct::Remove(w.id));
@@ -1289,39 +1888,62 @@ fn message_row(ui: &mut Ui, w: &Watch, text: &str, color: Color32, cx: &mut Watc
     });
 }
 
+// Text at the right of `rect`; too long, it starts at the left and is cut at its end, so the
+// first digits always show. True when it was cut.
+fn cut_text(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> bool {
+    let p = ui.painter();
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let cut = widgets::text_w(ui, text, &font) > rect.width();
+    if cut {
+        p.text(rect.left_center(), Align2::LEFT_CENTER, text, font, color);
+    } else {
+        p.text(rect.right_center(), Align2::RIGHT_CENTER, text, font, color);
+    }
+    cut
+}
+
 // One value and, when it is an open struct or array, its fields below it.
 fn watch_rows(ui: &mut Ui, n: &Node, path: &str, expr: &str, depth: usize, top: Option<&Watch>, cx: &mut WatchCx) {
+    let c = theme::c();
     let kids = !n.children.is_empty();
     let editing = cx.editing.as_ref().is_some_and(|(p, _)| p == path);
     let fmt_popup = Id::unique(("watch-fmt", path));
     let menu_open = egui::Popup::is_id_open(ui.ctx(), fmt_popup);
-    let highlight = if editing { Some(theme::SEL) } else if menu_open { Some(theme::HOVER) } else { None };
+    let highlight = if editing { Some(c.sel) } else if menu_open { Some(c.hover) } else { None };
     let (row, cols, id) = row_start(ui, path, top, highlight, cx);
     let p = ui.painter().clone();
-    // a guide line for every level above this one
-    for d in 0..depth {
-        let x = cols.name_x(d) + 6.0;
-        p.vline(x, row.y_range(), Stroke::new(1.0, theme::LINE2));
-    }
     let chev = Rect::from_min_size(pos2(cols.name_x(depth), row.center().y - 6.0), vec2(12.0, 12.0));
     let open_id = id.with("open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(depth == 0);
+    // a watched struct starts open, a struct among the locals closed
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(top.is_some());
     if kids {
         let r = ui.interact(chev.expand(4.0), id.with("chev"), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, "Show fields"));
         if r.clicked() {
             open = !open;
             ui.data_mut(|d| d.insert_temp(open_id, open));
         }
-        icons::paint(&p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, theme::TX2);
+        icons::paint(&p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.tx3);
     }
     let changed = cx.changed.contains(path);
-    let name_right = if kids { cols.value.left() - 50.0 } else { cols.value.left() - if changed { 14.0 } else { 6.0 } };
-    let name = Rect::from_min_max(pos2(chev.right() + 4.0, row.top()), pos2(name_right, row.bottom()));
-    let name_font = if kids && depth == 0 { theme::mono_semibold(11.0) } else { theme::mono(11.0) };
-    p.with_clip_rect(name).text(name.left_center(), Align2::LEFT_CENTER, &n.name, name_font, theme::TX);
+    let name_left = chev.right() + 4.0;
+    let name_font = if kids && depth == 0 { theme::mono_semibold(12.0) } else { theme::mono(12.0) };
+    let name_w = widgets::text_w(ui, &n.name, &name_font);
+    let fmt = cx.formats.get(expr).copied();
+    // the value: a struct's type, or a pointer's address before it
+    let shown = match (&n.val, kids) {
+        (Val::Text(t), true) => format!("{t}  {}", n.ty),
+        (_, true) => n.ty.clone(),
+        _ => n.val.show_as(fmt),
+    };
+    let value_w = widgets::text_w(ui, &shown, &theme::mono_semibold(12.0)) + if changed { 12.0 } else { 0.0 };
+    // both texts fit: each gets what it needs; else the value keeps its column
+    let room = cols.value.right() - name_left;
+    let split = if name_w + value_w + 14.0 <= room { cols.value.right() - value_w - 2.0 } else { cols.value.left().max(cols.value.right() - value_w - 2.0) };
+    let name = Rect::from_min_max(pos2(name_left, row.top()), pos2(split - 10.0, row.bottom()));
+    p.with_clip_rect(name.intersect(p.clip_rect())).text(name.left_center(), Align2::LEFT_CENTER, &n.name, name_font, c.tx);
     let nr = ui.interact(name, id.with("name"), Sense::click());
     let nr = if n.ty.is_empty() { nr } else { nr.on_hover_text(format!("{expr}: {}", n.ty)) };
-    let fmt = cx.formats.get(expr).copied();
     nr.context_menu(|ui| {
         if top.is_none() && ui.button(format!("Watch {expr}")).clicked() {
             cx.acts.push(WatchAct::Watch(expr.to_string()));
@@ -1336,26 +1958,25 @@ fn watch_rows(ui: &mut Ui, n: &Node, path: &str, expr: &str, depth: usize, top: 
         }
     });
 
+    let value = Rect::from_min_max(pos2(split, row.top()), cols.value.max);
     if kids {
-        // a struct or array: its type where the value would be
-        let tr = Rect::from_min_max(pos2(cols.value.left() - 46.0, row.top()), pos2(cols.fmt.right(), row.bottom()));
-        p.with_clip_rect(tr).text(tr.right_center(), Align2::RIGHT_CENTER, &n.ty, theme::mono(11.0), theme::TX2);
+        cut_text(ui, value, &shown, theme::mono(12.0), c.tx3);
     } else {
-        value_part(ui, n, path, expr, &row, &cols, id, top, changed, fmt, cx);
+        value_part(ui, n, path, expr, ValueText { shown: &shown, rect: value, field: cols.value, changed, fmt }, id, cx);
         if n.val.formattable() {
             let current = fmt.or(n.val.natural());
             let label = current.map_or("enum", Fmt::label);
-            let r = widgets::fmt_chip(ui, cols.fmt, id.with("fmt-chip"), label, menu_open).on_hover_text("Format");
-            egui::Popup::menu(&r).id(fmt_popup).width(170.0).show(|ui| {
+            let r = widgets::format_chip(ui, cols.fmt, id.with("fmt-chip"), label, menu_open).on_hover_text("Format");
+            egui::Popup::menu(&r).id(fmt_popup).width(180.0).show(|ui| {
+                let preview = |t: String| RichText::new(t).font(theme::mono(12.0)).color(c.tx2);
                 if n.val.natural().is_none() {
-                    let pick = ui.add(egui::Button::new(RichText::new("enum").font(theme::mono(11.0))).right_text(RichText::new(n.val.show(false)).font(theme::mono(11.0)).color(theme::TX2)).selected(fmt.is_none()));
+                    let pick = ui.add(egui::Button::new(RichText::new("enum").font(theme::mono(12.0))).right_text(preview(n.val.show(false))).selected(fmt.is_none()));
                     if pick.clicked() {
                         cx.acts.push(WatchAct::NaturalFormat(expr.to_string()));
                     }
                 }
                 for f in Fmt::ALL {
-                    let preview = RichText::new(n.val.show_as(Some(f))).font(theme::mono(11.0)).color(theme::TX2);
-                    let pick = ui.add(egui::Button::new(RichText::new(f.label()).font(theme::mono(11.0))).right_text(preview).selected(current == Some(f)));
+                    let pick = ui.add(egui::Button::new(RichText::new(f.label()).font(theme::mono(12.0))).right_text(preview(n.val.show_as(Some(f)))).selected(current == Some(f)));
                     if pick.clicked() {
                         cx.acts.push(WatchAct::Format(expr.to_string(), f));
                     }
@@ -1368,25 +1989,38 @@ fn watch_rows(ui: &mut Ui, n: &Node, path: &str, expr: &str, depth: usize, top: 
         let text = cx.editing.as_ref().map_or(String::new(), |(_, t)| t.clone());
         let (hint, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(hint, 0.0, theme::SEL);
+        p.rect_filled(hint, 0.0, c.sel);
         let msg = format!("Enter writes {text} to the target, Esc cancels");
-        p.text(pos2(cols.name_x(depth) + 16.0, hint.center().y), Align2::LEFT_CENTER, msg, theme::ui(11.0), theme::TX2);
+        p.text(pos2(name_left, hint.center().y), Align2::LEFT_CENTER, msg, theme::ui(12.0), c.tx2);
     }
     if kids && open {
-        for c in &n.children {
-            watch_rows(ui, c, &format!("{path}/{}", c.name), &child_expr(expr, &c.name), depth + 1, None, cx);
+        for k in &n.children {
+            watch_rows(ui, k, &format!("{path}/{}", k.name), &child_expr(expr, &k.name), depth + 1, None, cx);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn value_part(ui: &mut Ui, n: &Node, path: &str, expr: &str, row: &Rect, cols: &WatchCols, id: Id, top: Option<&Watch>, changed: bool, fmt: Option<Fmt>, cx: &mut WatchCx) {
+struct ValueText<'a> {
+    shown: &'a str,
+    rect: Rect,
+    // where the edit field goes
+    field: Rect,
+    changed: bool,
+    fmt: Option<Fmt>,
+}
+
+fn value_part(ui: &mut Ui, n: &Node, path: &str, expr: &str, v: ValueText, id: Id, cx: &mut WatchCx) {
     // editing this value: a field in place of the text
     if let Some((p, text)) = cx.editing.as_mut()
         && p == path
     {
-        let field = TextEdit::singleline(text).id(id.with("edit")).font(theme::mono(11.0)).align(Align2::RIGHT_CENTER).margin(Margin::symmetric(5, 2));
-        let r = ui.put(cols.value.shrink2(vec2(0.0, 2.0)), field);
+        let rect = v.field.shrink2(vec2(0.0, 2.0));
+        let field = widgets::mono_field(text, "", rect.width()).id(id.with("edit")).min_size(vec2(0.0, 0.0)).align(Align2::RIGHT_CENTER).margin(Margin::symmetric(6, 0));
+        let r = ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = rect.height();
+            ui.put(rect, field)
+        });
+        let r = r.inner;
         match edit_outcome(ui, &r) {
             Some(true) => {
                 if let Some(e) = &n.edit {
@@ -1399,34 +2033,33 @@ fn value_part(ui: &mut Ui, n: &Node, path: &str, expr: &str, row: &Rect, cols: &
         }
         return;
     }
-    let p = ui.painter();
-    // a value that is not live keeps its last-stop reading while the target runs: grey
-    let live = top.is_some_and(|w| w.live) || (top.is_none() && cx.running && cx.changed.contains(path));
-    let stale = cx.running && !live && top.is_some();
-    let shown = n.val.show_as(fmt);
+    let c = theme::c();
+    let stale = cx.old && !cx.live;
+    let changed = v.changed && !stale;
     let (font, color) = if stale {
-        (theme::mono(11.0), theme::TX2)
+        (theme::mono(12.0), c.tx3)
     } else if changed {
-        (theme::mono_semibold(11.0), theme::CHANGED)
+        (theme::mono_semibold(12.0), c.stop)
     } else {
-        (theme::mono(11.0), theme::TX)
+        (theme::mono(12.0), c.tx)
     };
-    let g = p.layout_no_wrap(shown.clone(), font.clone(), color);
-    p.with_clip_rect(cols.value).text(cols.value.right_center(), Align2::RIGHT_CENTER, &shown, font, color);
-    if changed && !stale {
-        let x = (cols.value.right() - g.size().x).max(cols.value.left()) - 7.0;
-        p.circle_filled(pos2(x, row.center().y), 3.0, theme::CHANGED);
+    let text = if changed { Rect::from_min_max(v.rect.min + vec2(10.0, 0.0), v.rect.max) } else { v.rect };
+    let w = widgets::text_w(ui, v.shown, &font);
+    let cut = cut_text(ui, text, v.shown, font, color);
+    if changed {
+        ui.painter().circle_filled(pos2((v.rect.right() - w).max(text.left()) - 8.0, v.rect.center().y), 3.0, c.stop_shape);
     }
-    let r = ui.interact(cols.value, id.with("value"), Sense::click());
+    let r = ui.interact(v.rect, id.with("value"), Sense::click());
+    let r = if cut { r.on_hover_text(v.shown) } else { r };
     if cx.can_edit && n.edit.is_some() {
         if r.on_hover_text(format!("{expr}: double-click to change")).double_clicked() {
-            let start = match (&n.val, fmt) {
+            let start = match (&n.val, v.fmt) {
                 (Val::Enum(_, Some(name)), None) => name.clone(),
                 (v, f) => v.show_as(f),
             };
             *cx.editing = Some((path.to_string(), start));
         }
-    } else if cx.running && n.edit.is_some() {
+    } else if cx.old && n.edit.is_some() {
         r.on_hover_text("Halt the target to change a value");
     }
 }
@@ -1455,4 +2088,282 @@ fn edit_outcome(ui: &Ui, r: &egui::Response) -> Option<bool> {
         r.surrender_focus();
     }
     outcome
+}
+
+// The window's own drawing code, driven with mouse and key events.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egui::{Event, Modifiers, PointerButton, Pos2};
+    use crate::project::Config;
+
+    struct Bench {
+        ctx: egui::Context,
+        app: App,
+        dir: PathBuf,
+        time: f64,
+        // every text on screen and where it is
+        texts: Vec<(String, Rect)>,
+    }
+
+    impl Bench {
+        fn new(name: &str, files: &[(&str, &str)]) -> Bench {
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-window-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for (f, text) in files {
+                std::fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(f), text).unwrap();
+            }
+            std::fs::write(dir.join("t.mpsde"), "name = \"t\"\npic = \"\"\n[build]\nsource_root = \".\"\n").unwrap();
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            theme::sync(&ctx);
+            let app = App::new(Config::load(&dir.join("t.mpsde")).unwrap(), ctx.clone());
+            let mut b = Bench { ctx, app, dir, time: 0.0, texts: Vec::new() };
+            b.frame(vec![]);
+            b.frame(vec![]);
+            b
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 950.0))), time: Some(self.time), events, focused: true, ..Default::default() };
+            let app = &mut self.app;
+            let out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            self.texts.clear();
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    _ => {}
+                }
+            }
+            for s in &out.shapes {
+                walk(&s.shape, &mut self.texts);
+            }
+            out.drop_without_applying_deltas();
+        }
+
+        fn at(&self, text: &str) -> Pos2 {
+            self.texts.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("no `{text}` on screen: {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>())).1.center()
+        }
+
+        fn press(&mut self, pos: Pos2, button: PointerButton) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![Event::PointerButton { pos, button, pressed: true, modifiers: Modifiers::NONE }]);
+            self.frame(vec![Event::PointerButton { pos, button, pressed: false, modifiers: Modifiers::NONE }]);
+            self.frame(vec![]);
+            self.time += 1.0;
+        }
+
+        fn click(&mut self, text: &str) {
+            self.press(self.at(text), PointerButton::Primary);
+        }
+
+        fn menu(&mut self, on: &str, item: &str) {
+            self.press(self.at(on), PointerButton::Secondary);
+            self.click(item);
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+        }
+
+        fn typed(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.into())]);
+        }
+
+        fn drag(&mut self, from: &str, to: &str) {
+            let (a, b) = (self.at(from), self.at(to));
+            self.frame(vec![Event::PointerMoved(a)]);
+            self.frame(vec![Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+            for i in 1..=5 {
+                self.frame(vec![Event::PointerMoved(a + (b - a) * i as f32 / 5.0)]);
+            }
+            self.frame(vec![Event::PointerButton { pos: b, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+            self.frame(vec![]);
+        }
+
+        // the text field's corner plus a line and column
+        fn in_text(&self, line: usize, col: usize) -> Pos2 {
+            let id = source_id(self.app.source.path.as_ref().unwrap());
+            let r = self.ctx.read_response(id).unwrap().rect;
+            r.min + vec2(84.0 + col as f32 * 7.8 + 1.0, line as f32 * theme::LINE_H + 10.0)
+        }
+
+        fn disk(&self, f: &str) -> String {
+            std::fs::read_to_string(self.dir.join(f)).unwrap()
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn typing_edits_the_file_and_the_margin_sets_breakpoints() {
+        let mut b = Bench::new("type", &[("a.c", "int a;\nvoid f(void) {\n}\n"), ("b.c", "b\n")]);
+        b.click("a.c");
+        assert_eq!(b.app.source.path, Some(b.dir.join("a.c")));
+        b.press(b.in_text(1, 30), PointerButton::Primary);
+        assert_eq!(b.app.source.cursor, Some(2));
+        b.key(Key::Enter, Modifiers::NONE);
+        b.typed("a++;");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.key(Key::Tab, Modifiers::NONE);
+        b.typed("x");
+        assert_eq!(b.app.source.buf.text, "int a;\nvoid f(void) {\n    a++;\n        x\n}\n");
+        assert_eq!(b.disk("a.c"), "int a;\nvoid f(void) {\n}\n");
+        // another file and back: still there
+        b.click("b.c");
+        assert_eq!(b.app.source.buf.text, "b\n");
+        b.click("a.c");
+        assert!(b.app.source.buf.text.contains("a++;"));
+        b.click("Save");
+        assert_eq!(b.disk("a.c"), "int a;\nvoid f(void) {\n    a++;\n        x\n}\n");
+        assert!(b.app.source.dirty_files().is_empty());
+        // the first line: Enter there adds a plain new line, undo takes it back
+        b.press(b.in_text(0, 30), PointerButton::Primary);
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.app.source.buf.text.starts_with("int a;\n\nvoid"));
+        b.time += 2.0;
+        b.frame(vec![]);
+        b.key(Key::Z, Modifiers::COMMAND);
+        assert!(b.app.source.buf.text.starts_with("int a;\nvoid"), "{:?}", b.app.source.buf.text);
+        // the code starts right of the line numbers, on the same lines
+        let code = b.texts.iter().find(|(t, _)| t.starts_with("int a;\nvoid")).unwrap().1;
+        let number = b.texts.iter().filter(|(t, r)| t == "1" && r.left() > 200.0).map(|t| t.1).next().unwrap();
+        assert!(code.left() > number.right() + 10.0, "{code:?} {number:?}");
+        assert!((number.center().y - code.top()).abs() < theme::LINE_H, "{code:?} {number:?}");
+        // a click on a character puts the cursor there
+        b.press(b.in_text(1, 4), PointerButton::Primary);
+        b.typed("_");
+        assert!(b.app.source.buf.text.contains("\nvoid_ f("), "{:?}", b.app.source.buf.text);
+        // the margin
+        let y = b.in_text(1, 0).y;
+        let x = b.in_text(0, 0).x - 70.0;
+        b.press(pos2(x, y), PointerButton::Primary);
+        assert_eq!(b.app.breakpoints.iter().map(|b| b.at.clone()).collect::<Vec<_>>(), [Where::Line(b.dir.join("a.c"), 2)]);
+    }
+
+    #[test]
+    fn renaming_in_the_tree_takes_the_open_file_along() {
+        let mut b = Bench::new("rename", &[("a.c", "one\n"), ("b.c", "two\n"), ("src/c.c", "three\n")]);
+        b.click("a.c");
+        b.press(b.in_text(0, 20), PointerButton::Primary);
+        b.typed("!");
+        b.app.add_breakpoint(Where::Line(b.dir.join("a.c"), 1));
+        b.menu("a.c", "Rename…");
+        b.key(Key::A, Modifiers::COMMAND);
+        b.typed("b.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.frame(vec![]);
+        assert!(b.app.status.contains("already exists"), "{}", b.app.status);
+        assert_eq!((b.disk("a.c"), b.disk("b.c")), ("one\n".into(), "two\n".into()));
+        b.menu("b.c", "Rename…");
+        b.typed("x");
+        b.key(Key::Escape, Modifiers::NONE);
+        assert!(b.dir.join("b.c").exists() && b.app.renaming.is_none());
+        b.menu("a.c", "Rename…");
+        b.key(Key::A, Modifiers::COMMAND);
+        b.typed("main.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.frame(vec![]);
+        let new = b.dir.join("main.c");
+        assert_eq!(b.app.source.path, Some(new.clone()), "{}", b.app.status);
+        assert_eq!(b.app.source.buf.text, "one!\n");
+        assert_eq!(b.app.breakpoints[0].at, Where::Line(new.clone(), 1));
+        assert_eq!(b.disk("main.c"), "one\n");
+        b.app.save_open(false);
+        assert_eq!(b.disk("main.c"), "one!\n");
+        // the open project's own file stays
+        b.app.rename_path(&b.dir.join("t.mpsde"), "u.mpsde");
+        assert!(b.dir.join("t.mpsde").exists());
+    }
+
+    #[test]
+    fn dragging_moves_files_and_folders() {
+        let mut b = Bench::new("drag", &[("a.c", "one\n"), ("lib/x.c", "x\n"), ("src/c.c", "three\n")]);
+        b.click("a.c");
+        b.drag("a.c", "src");
+        assert_eq!(b.disk("src/a.c"), "one\n", "{}", b.app.status);
+        assert_eq!(b.app.source.path, Some(b.dir.join("src/a.c")));
+        b.drag("src", "lib");
+        assert_eq!(b.disk("lib/src/a.c"), "one\n", "{}", b.app.status);
+        assert_eq!(b.app.source.path, Some(b.dir.join("lib/src/a.c")));
+        // a drop outside a folder does nothing
+        b.drag("lib", "Breakpoints");
+        assert!(b.dir.join("lib/src/a.c").exists());
+        // the top row is the project's folder
+        let root = file_name(&b.dir);
+        b.drag("src", &root);
+        assert_eq!(b.disk("src/a.c"), "one\n", "{}", b.app.status);
+    }
+
+    #[test]
+    fn reload_discards_unsaved_changes_of_a_file_or_a_folder() {
+        let mut b = Bench::new("reload", &[("a.c", "one\n"), ("src/c.c", "three\n"), ("src/d.c", "four\n")]);
+        for f in ["a.c", "src/c.c", "src/d.c"] {
+            b.app.source.open(&b.dir.join(f));
+            b.frame(vec![]);
+            b.press(b.in_text(0, 20), PointerButton::Primary);
+            b.typed("!");
+        }
+        assert_eq!(b.app.source.dirty_files().len(), 3);
+        b.menu("src", "Reload all children (discards unsaved changes in 2 files)");
+        assert_eq!(b.app.source.dirty_files(), [b.dir.join("a.c")]);
+        assert_eq!(b.app.source.buf.text, "four\n");
+        b.menu("a.c", "Reload file (discards unsaved changes)");
+        assert!(b.app.source.dirty_files().is_empty());
+        assert_eq!((b.disk("a.c"), b.disk("src/c.c")), ("one\n".into(), "three\n".into()));
+    }
+
+    #[test]
+    fn build_saves_first_and_not_over_a_changed_file() {
+        let mut b = Bench::new("build", &[("a.c", "one\n")]);
+        b.app.cfg.build_command = "cp a.c built.txt".into();
+        b.click("a.c");
+        b.press(b.in_text(0, 20), PointerButton::Primary);
+        b.typed("!");
+        let build = |b: &mut Bench| {
+            b.app.start_build();
+            let t = std::time::Instant::now();
+            while b.app.build.running && t.elapsed().as_secs() < 5 {
+                b.app.poll();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        build(&mut b);
+        assert_eq!((b.disk("a.c"), b.disk("built.txt")), ("one!\n".into(), "one!\n".into()));
+        b.typed("?");
+        std::fs::write(b.dir.join("a.c"), "changed by git\n").unwrap();
+        build(&mut b);
+        assert_eq!((b.disk("a.c"), b.disk("built.txt")), ("changed by git\n".into(), "one!\n".into()), "{}", b.app.status);
+        b.frame(vec![]);
+        b.click("Overwrite");
+        assert_eq!(b.disk("a.c"), "one!?\n");
+    }
+
+    #[test]
+    fn a_long_file_stays_quick() {
+        let text = "    motor.speed = add(motor.speed, step); // a comment\n".repeat(10_000);
+        let mut b = Bench::new("long", &[("a.c", &text)]);
+        b.app.source.open(&b.dir.join("a.c"));
+        b.frame(vec![]);
+        b.press(b.in_text(3, 10), PointerButton::Primary);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            b.frame(vec![]);
+        }
+        let still = t.elapsed() / 20;
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            b.typed("x");
+        }
+        println!("10000 lines: {still:?} a frame, {:?} a key", t.elapsed() / 10);
+        assert!(b.app.source.buf.dirty());
+    }
 }

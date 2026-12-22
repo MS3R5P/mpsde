@@ -5,7 +5,7 @@ use crate::cond;
 use crate::files;
 use crate::project::{Config, VOLTAGE_RANGE};
 use crate::settings::Action;
-use crate::device::{self, Sfr};
+use crate::device::{self, Breakpoints, Sfr};
 use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, TypeId};
 use crate::elf::{self, LineTable, Symbols};
 use crate::mdb::{LineKind, Out, Session};
@@ -26,6 +26,7 @@ pub enum Tag {
     Setup,
     Connected,
     Programmed,
+    Flashed,
     Control,
     Reset,
     Pc,
@@ -66,6 +67,8 @@ pub enum BpState {
     Off,
     Pending,
     Set(u32),
+    // every breakpoint of the chip is in use: set as soon as one is free
+    Waiting,
     Error(String),
 }
 
@@ -141,6 +144,15 @@ pub enum Chain {
     Build,
     Connect,
     Program,
+    // Program (without Debug): connect as a plain programmer, write the firmware, disconnect
+    FlashConnect,
+    Flash,
+}
+
+impl Chain {
+    pub fn flashing(self) -> bool {
+        matches!(self, Chain::FlashConnect | Chain::Flash)
+    }
 }
 
 // Things the toolbar asks of the window around the project.
@@ -148,14 +160,17 @@ pub enum Request {
     Open,
     New,
     Settings,
+    // software breakpoints were turned on outside the Settings window
+    SoftwareBreakpointsOn,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum LeftTab {
-    Files,
-    Breakpoints,
-    Variables,
-    Watches,
+// A message in the window's corner, with buttons.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Notice {
+    // more breakpoints than the chip has
+    TooMany,
+    // software breakpoints are on, but the running session started without them
+    NewSession,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -182,15 +197,30 @@ pub struct App {
     pub sfrs: Vec<Sfr>,
     // hardware breakpoints: all of them, and how many of those are complex
     pub hw_bps: Option<u32>,
-    pub hw_complex: Option<u32>,
+    pub hw: Option<Breakpoints>,
+    pub sw_support: Option<bool>,
+    pub notice: Option<Notice>,
+    // MDB refused a breakpoint. Nothing can be set or deleted from then on: its Delete reports
+    // no error, but the tool keeps the old breakpoints until a new session.
+    pub bp_stuck: bool,
+    // breakpoints deleted here while MDB was still setting them: they hold a place until then
+    bp_leaving: usize,
+    // the settings the running session was started with
+    setup: Vec<String>,
+    session_tool: String,
+    session_sw: bool,
     pub modules: Vec<(u32, String)>,
     pub source: SourceView,
     pub tree: files::Dir,
     pub tree_file: Option<PathBuf>,
     pub file_filter: String,
+    // the file or folder being renamed in the Files tree, and the text typed so far
+    pub renaming: Option<(PathBuf, String)>,
     pub breakpoints: Vec<Breakpoint>,
     pub new_bp: String,
     pub frames: Vec<Frame>,
+    // the frame picked in the call stack; every stop goes back to 0, where the target is
+    pub frame: usize,
     // each frame's locals as value trees, and what changed since the last stop
     pub locals: Vec<Vec<Node>>,
     pub locals_changed: HashSet<String>,
@@ -211,7 +241,6 @@ pub struct App {
     pub console_input: String,
     pub show_noise: bool,
     pub build: Build,
-    pub left_tab: LeftTab,
     pub bottom_tab: BottomTab,
     pub chain: Option<Chain>,
     pub request: Option<Request>,
@@ -243,15 +272,24 @@ impl App {
             sources: Vec::new(),
             sfrs: Vec::new(),
             hw_bps: None,
-            hw_complex: None,
+            hw: None,
+            sw_support: None,
+            notice: None,
+            bp_stuck: false,
+            bp_leaving: 0,
+            setup: Vec::new(),
+            session_tool: String::new(),
+            session_sw: false,
             modules: Vec::new(),
             source: SourceView::default(),
             tree: files::Dir::default(),
             tree_file: None,
             file_filter: String::new(),
+            renaming: None,
             breakpoints: Vec::new(),
             new_bp: String::new(),
             frames: Vec::new(),
+            frame: 0,
             locals: Vec::new(),
             locals_changed: HashSet::new(),
             dwarf: Dwarf::default(),
@@ -268,7 +306,6 @@ impl App {
             console_input: String::new(),
             show_noise: false,
             build: Build::default(),
-            left_tab: LeftTab::Breakpoints,
             bottom_tab: BottomTab::Console,
             chain: None,
             request: None,
@@ -298,6 +335,10 @@ impl App {
         self.load_project_files();
         self.mods.set_dir(self.cfg.mods_dir.clone());
         self.sync_mod_watches();
+        if self.session_outdated() {
+            self.status = "the debug tool settings changed: press Debug to start a session with them".into();
+        }
+        self.apply_waiting();
     }
 
     fn load_project_files(&mut self) {
@@ -310,8 +351,20 @@ impl App {
                 Err(e) => problems.push(e),
             }
         }
-        self.hw_complex = self.cfg.complex_breakpoints.or_else(|| self.cfg.edc_path().and_then(|p| device::hw_breakpoints(&p)));
-        self.hw_bps = self.hw_complex.map(|c| c + self.cfg.simple_breakpoints.unwrap_or(0));
+        // Asking MDB for one breakpoint too many breaks the session, so what Microchip's files say
+        // wins over the project's own numbers. Those are for chips the files do not cover (or
+        // list with none, which is without a debug header).
+        let known = self.cfg.breakpoints();
+        self.sw_support = known.and_then(|b| b.software);
+        self.hw = match known {
+            _ if self.cfg.tool == "sim" => None,
+            Some(b) if b.total() > 0 => Some(b),
+            _ => {
+                let complex = self.cfg.complex_breakpoints.or(known.map(|b| b.complex)).or_else(|| self.cfg.edc_path().and_then(|p| device::hw_breakpoints(&p)));
+                complex.map(|complex| Breakpoints { complex, simple: self.cfg.simple_breakpoints.unwrap_or(0), software: self.sw_support })
+            }
+        };
+        self.hw_bps = self.hw.map(Breakpoints::total);
         if let Some(s) = &self.cfg.syslog {
             match std::fs::read_to_string(&s.header) {
                 Ok(h) => self.modules = syslog::parse_enum(&h, &s.module_enum),
@@ -329,7 +382,7 @@ impl App {
         let status = self.status.clone();
         self.status.clear();
         self.load_project_files();
-        self.source.load();
+        self.source.refresh();
         self.mods.reload();
         self.sync_mod_watches();
         if self.status.is_empty() {
@@ -474,6 +527,34 @@ impl App {
     }
 
     pub fn connect(&mut self) {
+        self.open_tool(false);
+    }
+
+    // As a programmer (Hwtool ... -p) MDB writes the firmware as it is, without its debug code.
+    // What a session starts with. MDB reads these when the tool connects, not later.
+    fn setup_commands(&self) -> Vec<String> {
+        let mut v = vec![format!("Device {}", self.cfg.device)];
+        // Power is always set explicitly, so the tool never keeps a setting from an earlier session.
+        if self.cfg.power_target {
+            v.push(format!("set voltagevalue {}", self.cfg.voltage));
+        }
+        v.push(format!("set poweroptions.powerenable {}", self.cfg.power_target));
+        v.push(format!("set debugoptions.useswbreakpoints {}", self.cfg.software_breakpoints));
+        v.extend(self.cfg.mdb_options.iter().map(|(k, x)| format!("set {k} {x}")));
+        v
+    }
+
+    // The settings changed since this session started: they need a new one.
+    pub fn session_outdated(&self) -> bool {
+        self.mdb.is_some() && (self.setup != self.setup_commands() || self.session_tool != self.cfg.tool)
+    }
+
+    // Software breakpoints as the running session has them, else as the next one will.
+    pub fn software_bps(&self) -> bool {
+        if self.mdb.is_some() { self.session_sw } else { self.cfg.software_breakpoints }
+    }
+
+    fn open_tool(&mut self, programmer: bool) {
         if self.cfg.device.is_empty() {
             self.status = "set the PIC in Settings > Project".into();
             return;
@@ -495,19 +576,22 @@ impl App {
             }
         }
         self.target = Target::Connecting;
-        self.send(format!("Device {}", self.cfg.device), Tag::Setup);
-        // Power is always set explicitly, so the tool never keeps a setting from an earlier session.
-        if self.cfg.power_target {
-            self.send(format!("set voltagevalue {}", self.cfg.voltage), Tag::Setup);
-            self.send("set poweroptions.powerenable true", Tag::Setup);
-        } else {
-            self.send("set poweroptions.powerenable false", Tag::Setup);
+        self.bp_stuck = false;
+        self.bp_leaving = 0;
+        if self.notice == Some(Notice::NewSession) {
+            self.notice = None;
         }
-        self.send(format!("set debugoptions.useswbreakpoints {}", self.cfg.software_breakpoints), Tag::Setup);
-        for (k, v) in &self.cfg.mdb_options {
-            self.send(format!("set {k} {v}"), Tag::Setup);
+        self.setup = self.setup_commands();
+        self.session_sw = self.cfg.software_breakpoints;
+        self.session_tool = self.cfg.tool.clone();
+        for cmd in self.setup.clone() {
+            self.send(cmd, Tag::Setup);
         }
-        self.send(format!("Hwtool {}", self.cfg.tool), Tag::Connected);
+        if programmer {
+            // else MDB leaves the chip in reset after programming, and the firmware never starts
+            self.send("set HoldInReset false", Tag::Setup);
+        }
+        self.send(hwtool_command(&self.cfg.tool, programmer), Tag::Connected);
     }
 
     pub fn disconnect(&mut self) {
@@ -546,13 +630,18 @@ impl App {
         }
         self.poll_build();
         self.poll_sampler();
-        self.source.check_reload();
+        self.source.poll();
         self.watch_disk();
         self.poll_cond();
         self.poll_mods();
     }
 
     fn handle(&mut self, o: Out<Tag>) {
+        // While flashing there is no debug session: nothing to halt, run or read. The same goes for
+        // what MDB still said before it was closed.
+        if matches!(o, Out::Event(_)) && (self.mdb.is_none() || self.chain.is_some_and(Chain::flashing)) {
+            return;
+        }
         match o {
             Out::Console(line, kind) => {
                 self.console.push((line, kind));
@@ -600,17 +689,21 @@ impl App {
                 let failed = !found
                     && lines.iter().filter(|l| !warning(l.trim_start())).any(|l| {
                         let l = l.to_lowercase();
-                        !l.contains("....") && (l.contains("failed") || l.contains("unable") || l.contains("error") || l.contains("not found") || l.contains("device must be set"))
+                        !l.contains("....") && (l.contains("failed") || l.contains("unable") || l.contains("error") || l.contains("not found") || l.contains("device must be set") || l.contains("invalid device id"))
                     });
                 if failed {
                     self.status = format!("{cmd} failed, see the console");
                     self.kill_mdb();
+                } else if self.chain == Some(Chain::FlashConnect) {
+                    self.chain = Some(Chain::Flash);
+                    self.send(format!("Program {}", self.cfg.elf.display()), Tag::Flashed);
                 } else {
                     self.target = Target::Halted;
                     self.status = format!("connected to {}", self.cfg.tool);
-                    self.resync_breakpoints();
                     if self.chain == Some(Chain::Connect) {
                         self.debug_next();
+                    } else {
+                        self.resync_breakpoints();
                     }
                 }
             }
@@ -630,6 +723,15 @@ impl App {
                     self.chain = None;
                     self.status = "programming failed, see the console".into();
                 }
+            }
+            Tag::Flashed => {
+                let ok = lines.iter().any(|l| l.contains("Program succeeded"));
+                self.disconnect();
+                self.status = if ok {
+                    format!("programmed: the firmware stays on the chip and runs without {}", self.cfg.tool)
+                } else {
+                    "programming failed, see the console".into()
+                };
             }
             Tag::Reset => self.send("Print /x PC", Tag::Pc),
             Tag::Pc => match parse::parse_print(lines).ok().and_then(|v| parse::parse_hex(&v)) {
@@ -715,6 +817,7 @@ impl App {
             self.status = "the target reset itself (stopped at 0x0): read RCON in Memory to see why".into();
         }
         self.stop = Some(s);
+        self.frame = 0;
         let temporary: Vec<u64> = self.breakpoints.iter().filter(|b| b.temporary).map(|b| b.id).collect();
         for id in temporary {
             self.delete_breakpoint(id);
@@ -740,9 +843,140 @@ impl App {
         }
     }
 
+    // ---- files
+
+    pub fn save_file(&mut self, p: &Path, overwrite: bool) -> bool {
+        match self.source.save(p, overwrite) {
+            Ok(()) => {
+                self.status = format!("saved {}", name_of(p));
+                true
+            }
+            Err(e) => {
+                self.status = e;
+                false
+            }
+        }
+    }
+
+    pub fn save_open(&mut self, overwrite: bool) {
+        if let Some(p) = self.source.path.clone()
+            && self.source.is_dirty(&p)
+        {
+            self.save_file(&p, overwrite);
+        }
+    }
+
+    fn save_all(&mut self) -> bool {
+        self.source.dirty_files().iter().all(|p| self.save_file(p, false))
+    }
+
+    // Unsaved changes an earlier session left (quit, crash) come back as unsaved changes.
+    pub fn restore_unsaved(&mut self) {
+        let Some(dir) = crate::settings::config_dir() else { return };
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&self.cfg.path, &mut h);
+        let n = self.source.restore(dir.join("unsaved").join(format!("{:016x}.json", std::hash::Hasher::finish(&h))));
+        if n > 0 {
+            self.status = format!("unsaved changes from the last session are back in {n} file{}", if n == 1 { "" } else { "s" });
+        }
+    }
+
+    pub fn reload_file(&mut self, p: &Path) {
+        let dropped = self.source.is_dirty(p);
+        self.source.reload(p);
+        self.status = format!("reloaded {}{}", name_of(p), if dropped { ", unsaved changes discarded" } else { "" });
+    }
+
+    // Everything in a folder is read from disk again: its list of files, and the files open here.
+    pub fn reload_folder(&mut self, dir: &Path) {
+        let dirty: Vec<PathBuf> = self.source.dirty_files().into_iter().filter(|p| p.starts_with(dir)).collect();
+        for p in &dirty {
+            self.source.reload(p);
+        }
+        if self.source.path.as_ref().is_some_and(|p| p.starts_with(dir)) {
+            self.source.refresh();
+        }
+        self.scan_files();
+        self.status = match dirty.len() {
+            0 => format!("reloaded {}", name_of(dir)),
+            n => format!("reloaded {}, unsaved changes in {n} file{} discarded", name_of(dir), if n == 1 { "" } else { "s" }),
+        };
+    }
+
+    fn scan_files(&mut self) {
+        self.tree = files::scan(&self.cfg.source_root);
+        self.sources = elf::source_files(&self.cfg.source_root);
+    }
+
+    pub fn rename_path(&mut self, from: &Path, name: &str) {
+        match files::check_name(name) {
+            Ok(n) if from.file_name().is_some_and(|f| f == n) => {}
+            Ok(n) => {
+                let to = from.with_file_name(n);
+                self.relocate(from, &to, format!("renamed {} to {n}", name_of(from)));
+            }
+            Err(e) => self.status = format!("not renamed: {e}"),
+        }
+    }
+
+    pub fn move_into(&mut self, from: &Path, dir: &Path) {
+        let Some(name) = from.file_name().filter(|_| from.parent() != Some(dir)) else { return };
+        self.relocate(from, &dir.join(name), format!("moved {} to {}", name_of(from), name_of(dir)));
+    }
+
+    fn relocate(&mut self, from: &Path, to: &Path, done: String) {
+        if self.cfg.path.starts_with(from) {
+            self.status = format!("{} stays: this project is open from it", name_of(from));
+            return;
+        }
+        if let Err(e) = files::rename(from, to) {
+            self.status = format!("{} not moved: {e}", name_of(from));
+            return;
+        }
+        // the open file, unsaved changes and breakpoints go along
+        self.source.relocate(|p| files::moved(p, from, to));
+        self.tree_file = self.tree_file.take().map(|p| files::moved(&p, from, to));
+        for b in &mut self.breakpoints {
+            if let Where::Line(f, _) = &mut b.at {
+                *f = files::moved(f, from, to);
+            }
+        }
+        self.scan_files();
+        self.status = format!("{done}; #include lines and the build files are not changed");
+    }
+
     // ---- toolbar actions
 
+    // Program: write the firmware so that it stays on the chip and runs without the probe. A debug
+    // session ends first, because MDB programs differently there (debug code, chip held by the probe).
     pub fn program(&mut self) {
+        if !self.can_program() {
+            return;
+        }
+        if !self.cfg.elf.is_file() {
+            self.status = format!("no firmware to program: {} is missing, build first", self.cfg.elf.display());
+            return;
+        }
+        if self.mdb.is_some() {
+            self.disconnect();
+        }
+        self.stop = None;
+        self.frames.clear();
+        self.status.clear();
+        self.chain = Some(Chain::FlashConnect);
+        self.open_tool(true);
+        if self.mdb.is_none() {
+            self.chain = None;
+        }
+    }
+
+    // The simulator has no chip to keep the firmware on.
+    pub fn can_program(&self) -> bool {
+        self.chain.is_none() && !self.build.running && (self.mdb.is_none() || self.target != Target::Connecting) && self.cfg.tool != "sim"
+    }
+
+    // Programs for debugging, inside the open debug session.
+    fn load(&mut self) {
         self.send(format!("Program {}", self.cfg.elf.display()), Tag::Programmed);
     }
 
@@ -772,10 +1006,10 @@ impl App {
     }
 
     pub fn run_to(&mut self, file: PathBuf, line: u32) {
-        let id = self.add_breakpoint(Where::Line(file, line));
+        let id = self.new_breakpoint(Where::Line(file, line));
         if let Some(b) = self.breakpoints.iter_mut().find(|b| b.id == id) {
             b.temporary = true;
-            if matches!(b.state, BpState::Error(_)) {
+            if matches!(b.state, BpState::Error(_) | BpState::Waiting) {
                 self.status = "run to cursor: no breakpoint available".into();
                 self.breakpoints.retain(|b| b.id != id);
                 return;
@@ -797,6 +1031,9 @@ impl App {
     }
 
     fn debug_next(&mut self) {
+        if self.mdb.is_some() && (self.bp_stuck || self.session_outdated()) {
+            self.disconnect();
+        }
         if self.mdb.is_none() {
             self.chain = Some(Chain::Connect);
             self.connect();
@@ -813,11 +1050,16 @@ impl App {
             self.halt();
         }
         self.chain = Some(Chain::Program);
-        self.program();
+        self.load();
     }
 
     pub fn start_build(&mut self) {
-        if self.build.running || self.cfg.build_command.is_empty() {
+        if self.build.running || self.cfg.build_command.is_empty() || self.chain.is_some_and(Chain::flashing) {
+            return;
+        }
+        // the compiler reads the files on disk: build what the editor shows
+        if !self.save_all() {
+            self.chain = None;
             return;
         }
         self.bottom_tab = BottomTab::Build;
@@ -875,6 +1117,38 @@ impl App {
     // ---- breakpoints
 
     pub fn add_breakpoint(&mut self, at: Where) -> u64 {
+        let id = self.new_breakpoint(at);
+        self.check_count();
+        id
+    }
+
+    // Tell when more are turned on than the chip has. With no session they would wait at the next one.
+    fn check_count(&mut self) {
+        if self.too_many() {
+            self.notice = Some(if self.cfg.software_breakpoints { Notice::NewSession } else { Notice::TooMany });
+        }
+    }
+
+    pub fn too_many(&self) -> bool {
+        let on = self.breakpoints.iter().filter(|b| b.enabled && !b.temporary).count();
+        !self.software_bps() && self.hw_bps.is_some_and(|n| on > n as usize)
+    }
+
+    // The notice's button: on in the project file, and with the next session in MDB.
+    pub fn enable_software_breakpoints(&mut self) {
+        let mut file = self.cfg.file.clone();
+        file.tool.software_breakpoints = true;
+        if let Err(e) = file.save(&self.cfg.path) {
+            self.status = e;
+            return;
+        }
+        let path = self.cfg.path.clone();
+        self.set_config(Config::resolve(file, &path));
+        self.request = Some(Request::SoftwareBreakpointsOn);
+        self.notice = self.session_outdated().then_some(Notice::NewSession);
+    }
+
+    fn new_breakpoint(&mut self, at: Where) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.breakpoints.push(Breakpoint { id, at, enabled: true, state: BpState::Off, address: None, temporary: false });
@@ -894,14 +1168,18 @@ impl App {
     }
 
     pub fn hw_in_use(&self) -> usize {
-        self.breakpoints.iter().filter(|b| matches!(b.state, BpState::Pending | BpState::Set(_))).count()
+        self.breakpoints.iter().filter(|b| matches!(b.state, BpState::Pending | BpState::Set(_))).count() + self.bp_leaving
     }
 
     fn apply_breakpoint(&mut self, id: u64) {
         let in_use = self.hw_in_use();
         let connected = self.mdb.is_some() && self.target != Target::Connecting;
-        let limit = if self.cfg.software_breakpoints { None } else { self.hw_bps };
+        let limit = if self.software_bps() { None } else { self.hw_bps };
+        let stuck = self.bp_stuck;
         let Some(i) = self.breakpoints.iter().position(|b| b.id == id) else { return };
+        if self.breakpoints[i].state == BpState::Pending {
+            return; // its reply decides
+        }
         let cmd = match &self.breakpoints[i].at {
             Where::Function(name) => match self.symbols.get(name) {
                 // by address: MDB cannot find static functions by name
@@ -922,8 +1200,10 @@ impl App {
                 b.address = (addr != 0).then_some(addr);
                 if !b.enabled || !connected {
                     b.state = BpState::Off;
+                } else if stuck {
+                    b.state = BpState::Error(BP_STUCK.into());
                 } else if limit.is_some_and(|n| in_use as u32 >= n) {
-                    b.state = BpState::Error(format!("all {} hardware breakpoints in use", limit.unwrap()));
+                    b.state = BpState::Waiting;
                 } else {
                     b.state = BpState::Pending;
                     self.send(cmd, Tag::BreakSet(id));
@@ -934,22 +1214,64 @@ impl App {
 
     fn on_break_set(&mut self, id: u64, lines: &[String]) {
         let result = parse::parse_break_set(lines);
+        if parse::break_refused(lines) {
+            self.bp_stuck = true;
+            self.status = BP_STUCK.into();
+            // that is how many this chip has, whatever the project says
+            let set = self.breakpoints.iter().filter(|b| matches!(b.state, BpState::Set(_))).count() as u32;
+            if set > 0 && !self.software_bps() {
+                self.hw_bps = Some(self.hw_bps.map_or(set, |n| n.min(set)));
+            }
+        }
         let Some(b) = self.breakpoints.iter_mut().find(|b| b.id == id) else {
             // deleted while MDB was setting it
+            self.bp_leaving = self.bp_leaving.saturating_sub(1);
             if let Ok(n) = result {
                 self.send(format!("Delete {n}"), Tag::BreakDelete);
             }
+            self.apply_waiting();
             return;
         };
         b.state = match result {
             Ok(n) => BpState::Set(n),
+            Err(_) if self.bp_stuck => BpState::Error(BP_STUCK.into()),
             Err(e) => BpState::Error(e),
         };
-        if !b.enabled
-            && let BpState::Set(n) = b.state {
-                b.state = BpState::Off;
+        if !b.enabled {
+            if let BpState::Set(n) = b.state {
                 self.send(format!("Delete {n}"), Tag::BreakDelete);
             }
+            self.set_off(id);
+        }
+    }
+
+    fn set_off(&mut self, id: u64) {
+        if let Some(b) = self.breakpoints.iter_mut().find(|b| b.id == id) {
+            b.state = BpState::Off;
+        }
+        self.apply_waiting();
+    }
+
+    // A place is free: set the breakpoints that wait for one, oldest first.
+    fn apply_waiting(&mut self) {
+        let ids: Vec<u64> = self.breakpoints.iter().filter(|b| b.enabled && b.state == BpState::Waiting).map(|b| b.id).collect();
+        for id in ids {
+            self.apply_breakpoint(id);
+        }
+    }
+
+    // Take a breakpoint out of MDB; one still being set is taken out when its reply comes.
+    fn release(&mut self, state: BpState) {
+        match state {
+            BpState::Set(n) => {
+                self.send(format!("Delete {n}"), Tag::BreakDelete);
+                if self.bp_stuck {
+                    self.status = BP_STUCK.into();
+                }
+            }
+            BpState::Pending => self.bp_leaving += 1,
+            _ => {}
+        }
     }
 
     pub fn set_enabled(&mut self, id: u64, on: bool) {
@@ -957,30 +1279,34 @@ impl App {
         b.enabled = on;
         if on {
             self.apply_breakpoint(id);
-        } else if let BpState::Set(n) = b.state {
-            b.state = BpState::Off;
-            self.send(format!("Delete {n}"), Tag::BreakDelete);
-        } else if !matches!(b.state, BpState::Pending) {
-            b.state = BpState::Off;
+            self.check_count();
+        } else if b.state != BpState::Pending {
+            let state = b.state.clone();
+            self.release(state);
+            self.set_off(id);
         }
     }
 
     pub fn delete_breakpoint(&mut self, id: u64) {
-        if let Some(b) = self.breakpoints.iter().find(|b| b.id == id)
-            && let BpState::Set(n) = b.state {
-                self.send(format!("Delete {n}"), Tag::BreakDelete);
-            }
-        self.breakpoints.retain(|b| b.id != id);
+        if let Some(i) = self.breakpoints.iter().position(|b| b.id == id) {
+            let b = self.breakpoints.remove(i);
+            self.release(b.state);
+            self.apply_waiting();
+        }
     }
 
     pub fn delete_all_breakpoints(&mut self) {
-        self.breakpoints.clear();
+        for b in std::mem::take(&mut self.breakpoints) {
+            self.release(b.state);
+        }
+        // also the ones typed in the console
         self.send("Delete", Tag::BreakDelete);
     }
 
     // After connect or program: addresses may have moved, so set everything again.
     fn resync_breakpoints(&mut self) {
         self.send("Delete", Tag::BreakDelete);
+        self.bp_leaving = 0;
         for b in &mut self.breakpoints {
             b.state = BpState::Off;
         }
@@ -1417,6 +1743,18 @@ impl App {
 
 const MAX_WATCH_BYTES: u32 = 4096;
 
+const BP_STUCK: &str = "MDB refused a breakpoint: the chip has no more, and breakpoints cannot change in this session. Press Debug to start a new one";
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+// "pickit5", or with an index "pickit5 1": -p goes right after the tool's name.
+fn hwtool_command(tool: &str, programmer: bool) -> String {
+    let (name, rest) = tool.split_once(' ').unwrap_or((tool, ""));
+    format!("Hwtool {name}{} {rest}", if programmer { " -p" } else { "" }).trim_end().to_string()
+}
+
 // Opened from Finder or Spotlight the app gets only /usr/bin:/bin:/usr/sbin:/sbin;
 // build scripts often need Homebrew's tools too.
 fn build_path() -> String {
@@ -1464,4 +1802,258 @@ fn changed_paths(old: &Node, new: &Node, prefix: &str) -> HashSet<String> {
 
 fn first_word(lines: &[String]) -> u32 {
     parse::parse_x(lines).ok().and_then(|w| w.first().copied()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hwtool_command;
+
+    #[test]
+    fn programming_connects_as_a_programmer_and_debugging_does_not() {
+        assert_eq!(hwtool_command("pickit5", false), "Hwtool pickit5");
+        assert_eq!(hwtool_command("pickit5", true), "Hwtool pickit5 -p");
+        assert_eq!(hwtool_command("pickit5 1", true), "Hwtool pickit5 -p 1");
+        assert_eq!(hwtool_command("pickit5 1", false), "Hwtool pickit5 1");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Like the real MDB on a chip with one breakpoint: one too many is refused with number -1, and
+    // from then on nothing can be set and Delete does nothing.
+    const FAKE: &str = r#"#!/bin/sh
+used=; next=0; stuck=; sw=
+while read -r cmd arg rest; do
+  [ "$cmd" = echo ] || echo "$cmd $arg $rest" >> "$0.log"
+  case "$cmd" in
+    echo) echo ">/*$arg*/" ;;
+    set) [ "$arg $rest" = "debugoptions.useswbreakpoints true" ] && sw=1 ;;
+    Hwtool) echo "Target device PIC16F18877 found." ;;
+    Program) echo "Program succeeded." ;;
+    Break) if [ -z "$sw" ] && [ -n "$used$stuck" ]; then stuck=1; echo "Breakpoint -1 at $arg."; else used=$next; next=$((next+1)); echo "Breakpoint $used at $arg."; fi ;;
+    Delete) if [ -z "$stuck" ]; then if [ -z "$arg" ] || [ "$arg" = "$used" ]; then used=; fi; fi ;;
+    Quit) exit 0 ;;
+  esac
+done
+"#;
+
+    struct Fake {
+        app: App,
+        dir: PathBuf,
+    }
+
+    impl Fake {
+        fn new(name: &str, limit: u32) -> Fake {
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-session-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mdb = dir.join("mdb.sh");
+            std::fs::write(&mdb, FAKE).unwrap();
+            std::fs::set_permissions(&mdb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.join("t.mpsde"), format!("name = \"t\"\npic = \"PIC16F18877\"\n[tool]\ncomplex_breakpoints = 1\n[build]\nelf = \"t.elf\"\n[paths]\nmdb = {mdb:?}\n")).unwrap();
+            let cfg = Config::load(&dir.join("t.mpsde")).unwrap();
+            assert_eq!(cfg.mdb, Some(mdb));
+            let mut app = App::new(cfg, egui::Context::default());
+            app.hw_bps = Some(limit);
+            Fake { app, dir }
+        }
+
+        fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+            let t = Instant::now();
+            while !done(&self.app) {
+                assert!(t.elapsed() < Duration::from_secs(10), "no {what}: {:?} {:?}", self.states(), self.app.status);
+                std::thread::sleep(Duration::from_millis(10));
+                self.app.poll();
+            }
+        }
+
+        fn settle(&mut self) {
+            self.until("reply", |a| !a.breakpoints.iter().any(|b| b.state == BpState::Pending) && a.bp_leaving == 0);
+        }
+
+        fn states(&self) -> Vec<BpState> {
+            self.app.breakpoints.iter().map(|b| b.state.clone()).collect()
+        }
+
+        // is this text in the window
+        fn shows(&mut self, text: &str) -> bool {
+            fn find(s: &egui::Shape, text: &str) -> bool {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().any(|s| find(s, text)),
+                    egui::Shape::Text(t) => t.galley.text().contains(text),
+                    _ => false,
+                }
+            }
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            crate::theme::sync(&ctx);
+            let mut found = false;
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 950.0))), ..Default::default() };
+                let out = ctx.run_ui(input, |ui| self.app.draw(ui));
+                found = out.shapes.iter().any(|s| find(&s.shape, text));
+                out.drop_without_applying_deltas();
+            }
+            found
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("mdb.sh.log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.app.kill_mdb();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn at(f: &str) -> Where {
+        Where::Function(f.into())
+    }
+
+    #[test]
+    fn a_breakpoint_that_does_not_fit_waits_for_a_free_one() {
+        let mut f = Fake::new("wait", 1);
+        let (a, b) = (f.app.add_breakpoint(at("a")), f.app.add_breakpoint(at("b")));
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        f.settle();
+        assert_eq!(f.states(), [BpState::Set(0), BpState::Waiting]);
+        // turned off: the other one takes its place, and back
+        f.app.set_enabled(a, false);
+        f.settle();
+        assert_eq!(f.states(), [BpState::Off, BpState::Set(1)]);
+        f.app.set_enabled(a, true);
+        f.app.delete_breakpoint(b);
+        f.settle();
+        assert_eq!(f.states(), [BpState::Set(2)]);
+        // quick clicks, faster than MDB answers
+        f.app.delete_breakpoint(a);
+        for name in ["c", "d", "e"] {
+            let id = f.app.add_breakpoint(at(name));
+            f.app.set_enabled(id, false);
+            f.app.set_enabled(id, true);
+            f.app.delete_breakpoint(id);
+        }
+        let g = f.app.add_breakpoint(at("g"));
+        f.settle();
+        assert!(matches!(f.states()[..], [BpState::Set(_)]), "{:?}", f.states());
+        // programming again sets it again
+        f.app.status.clear();
+        f.app.load();
+        f.until("program", |a| !a.status.is_empty());
+        f.settle();
+        assert!(matches!(f.states()[..], [BpState::Set(_)]), "{:?}", f.states());
+        f.app.set_enabled(g, false);
+        assert_eq!(f.app.hw_in_use(), 0);
+        assert!(!f.app.bp_stuck, "{}", f.log());
+    }
+
+    #[test]
+    fn a_refused_breakpoint_says_so_and_debug_starts_a_new_session() {
+        let mut f = Fake::new("refused", 4);
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        f.app.add_breakpoint(at("a"));
+        let b = f.app.add_breakpoint(at("b"));
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        f.settle();
+        assert_eq!(f.states()[0], BpState::Set(0));
+        assert_eq!(f.states()[1], BpState::Error(BP_STUCK.into()));
+        assert_eq!((f.app.bp_stuck, f.app.hw_bps), (true, Some(1)));
+        f.app.set_enabled(b, false);
+        f.app.set_enabled(b, true);
+        assert_eq!(f.states()[1], BpState::Error(BP_STUCK.into()));
+        f.app.debug();
+        f.until("debug", |a| a.chain.is_none());
+        f.settle();
+        assert_eq!(f.states(), [BpState::Set(0), BpState::Waiting]);
+        assert_eq!((f.app.bp_stuck, f.log().matches("Hwtool").count()), (false, 2));
+    }
+
+    #[test]
+    fn software_breakpoints_turned_on_while_connected_start_with_the_next_debug() {
+        let mut f = Fake::new("software", 1);
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        f.app.add_breakpoint(at("a"));
+        f.app.add_breakpoint(at("b"));
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        f.settle();
+        let mut cfg = f.app.cfg.clone();
+        cfg.software_breakpoints = true;
+        cfg.complex_breakpoints = Some(1);
+        f.app.set_config(cfg);
+        f.settle();
+        // this session still has one
+        assert!(f.app.session_outdated() && !f.app.bp_stuck);
+        assert_eq!(f.states(), [BpState::Set(0), BpState::Waiting]);
+        f.app.debug();
+        f.until("debug", |a| a.chain.is_none());
+        f.settle();
+        assert_eq!(f.states(), [BpState::Set(0), BpState::Set(1)]);
+        assert!(!f.app.session_outdated() && !f.app.bp_stuck, "{}", f.log());
+        assert!(f.shows("2 software breakpoints, no limit"));
+        // turned off again: the chip's own count is back at once, and the next Debug uses it
+        let mut cfg = f.app.cfg.clone();
+        cfg.software_breakpoints = false;
+        f.app.set_config(cfg);
+        assert!(f.shows("1 of 1 hardware breakpoints used") && f.shows("Press Debug to switch (1 will wait)"));
+        f.app.debug();
+        f.until("debug", |a| a.chain.is_none());
+        f.settle();
+        assert_eq!(f.states(), [BpState::Set(0), BpState::Waiting]);
+        assert!(f.shows("1 of 1 hardware breakpoints used") && !f.shows("Press Debug to switch"));
+    }
+
+    #[test]
+    fn too_many_breakpoints_show_a_message_that_turns_on_software_ones() {
+        let mut f = Fake::new("notice", 1);
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        f.app.add_breakpoint(at("a"));
+        assert!(!f.shows("Breakpoint limit exceeded"));
+        // told at once, also without a session; gone when it fits again
+        let b = f.app.add_breakpoint(at("b"));
+        assert!(f.shows("Breakpoint limit exceeded") && f.shows("Enable software breakpoints") && f.shows("Close"));
+        f.app.set_enabled(b, false);
+        assert!(!f.shows("Breakpoint limit exceeded"));
+        // closed: stays away until one more is added
+        f.app.set_enabled(b, true);
+        f.app.notice = None;
+        assert!(!f.shows("Breakpoint limit exceeded"));
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        f.settle();
+        assert_eq!((f.states(), f.app.notice), (vec![BpState::Set(0), BpState::Waiting], None));
+        // no button where the tool cannot do it
+        f.app.add_breakpoint(at("c"));
+        f.app.sw_support = Some(false);
+        assert!(f.shows("cannot use software breakpoints") && !f.shows("Enable software breakpoints"));
+        f.app.sw_support = None;
+        f.app.enable_software_breakpoints();
+        assert!(Config::load(&f.dir.join("t.mpsde")).unwrap().software_breakpoints, "saved in the project");
+        assert!(matches!(f.app.request, Some(Request::SoftwareBreakpointsOn)));
+        assert!(f.shows("Software breakpoints are on") && !f.shows("Breakpoint limit exceeded"));
+        f.app.debug();
+        f.until("debug", |a| a.chain.is_none());
+        f.settle();
+        assert_eq!(f.states(), [BpState::Set(0), BpState::Set(1), BpState::Set(2)]);
+        assert!(!f.shows("Software breakpoints are on") && f.app.notice.is_none());
+    }
+
+    #[test]
+    fn program_lets_the_chip_run() {
+        let mut f = Fake::new("program", 1);
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        f.app.program();
+        f.until("programming", |a| a.mdb.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        let log = f.log();
+        assert!(log.find("set HoldInReset false").unwrap() < log.find("Hwtool pickit5 -p").unwrap(), "{log}");
+    }
 }

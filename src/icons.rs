@@ -4,7 +4,7 @@
 use crate::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
 use std::f32::consts::PI;
 
-// some are only used by panes still to be restyled
+// the design's whole set, also the ones no pane uses yet
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
@@ -38,6 +38,7 @@ pub enum Icon {
     File,
     FileCode,
     Plus,
+    Trash,
 }
 
 enum P {
@@ -121,6 +122,11 @@ fn parts(icon: Icon) -> Vec<P> {
             Line(vec![(6.5, 8.0), (5.0, 9.75), (6.5, 11.5)]),
             Line(vec![(9.5, 8.0), (11.0, 9.75), (9.5, 11.5)]),
         ],
+        Icon::Trash => vec![
+            Line(vec![(2.5, 4.0), (13.5, 4.0)]),
+            Line(vec![(6.0, 4.0), (6.0, 2.5), (10.0, 2.5), (10.0, 4.0)]),
+            Line(vec![(4.0, 4.0), (4.7, 13.5), (11.3, 13.5), (12.0, 4.0)]),
+        ],
         Icon::Plus => vec![Line(vec![(8.0, 3.0), (8.0, 13.0)]), Line(vec![(3.0, 8.0), (13.0, 8.0)])],
     }
 }
@@ -155,7 +161,7 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
-// The same icon, filled where the design fills it (run in the target pill).
+// The same icon, filled where the design fills it (Run).
 pub fn paint_filled(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     if icon == Icon::Run {
         let s = rect.width().min(rect.height()) / 16.0;

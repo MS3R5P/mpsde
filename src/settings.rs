@@ -1,7 +1,8 @@
-// App settings (not per project): keyboard shortcuts and recent projects.
+// App settings (not per project): the theme, keyboard shortcuts and recent projects.
 // Stored in settings.toml in config_dir().
 
 use crate::egui::{Key, Modifiers};
+use crate::theme::Appearance;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ pub enum Action {
     Debug,
     OpenProject,
     Settings,
+    Save,
     Program,
     Run,
     Halt,
@@ -23,11 +25,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 12] = [
         Action::Build,
         Action::Debug,
         Action::OpenProject,
         Action::Settings,
+        Action::Save,
         Action::Program,
         Action::Run,
         Action::Halt,
@@ -43,6 +46,7 @@ impl Action {
             Action::Debug => "debug",
             Action::OpenProject => "open_project",
             Action::Settings => "settings",
+            Action::Save => "save",
             Action::Program => "program",
             Action::Run => "run",
             Action::Halt => "halt",
@@ -59,6 +63,7 @@ impl Action {
             Action::Debug => "Debug (build, program, run)",
             Action::OpenProject => "Open project",
             Action::Settings => "Settings",
+            Action::Save => "Save file",
             Action::Program => "Program",
             Action::Run => "Run",
             Action::Halt => "Halt",
@@ -75,6 +80,7 @@ impl Action {
             Action::Debug => "Cmd+D",
             Action::OpenProject => "Cmd+K O",
             Action::Settings => "Cmd+,",
+            Action::Save => "Cmd+S",
             Action::Run => "F5",
             Action::Halt => "Shift+F5",
             Action::Step => "F11",
@@ -87,6 +93,8 @@ impl Action {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Settings {
+    // "system", "light" or "dark"
+    pub appearance: Appearance,
     pub recent: Vec<PathBuf>,
     // action id -> keys, e.g. "Cmd+K O"; missing ids use the default
     pub shortcuts: BTreeMap<String, String>,
@@ -275,4 +283,21 @@ impl Matcher {
 // The second key of a chord may be pressed with Cmd still held: Cmd+K O also takes Cmd+K Cmd+O.
 fn stroke_matches(i: usize, got: &Stroke, want: &Stroke) -> bool {
     got == want || i > 0 && want.no_mods() && got.key == want.key && got.cmd && !got.ctrl && !got.alt && !got.shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_is_saved_and_older_files_still_load() {
+        let mut s: Settings = toml::from_str("recent = [\"/a/b.mpsde\"]\n[shortcuts]\nrun = \"F6\"\n").unwrap();
+        assert_eq!(s.appearance, Appearance::System);
+        s.appearance = Appearance::Light;
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.appearance, Appearance::Light);
+        assert_eq!(back.keys_text(Action::Run), "F6");
+        assert_eq!(back.recent, s.recent);
+    }
 }

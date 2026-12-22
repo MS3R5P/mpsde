@@ -1,10 +1,13 @@
 // The window: the open project (if any), the welcome page, the settings page and the shortcuts.
 
 use crate::app::{App, Request, Target};
-use crate::egui::{self, RichText, Ui};
+use crate::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
+use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile};
 use crate::settings::{self, Action, Matcher, Settings, Stroke};
 use crate::settings_page::Page;
+use crate::theme;
+use crate::widgets::{self, Btn};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,6 +27,8 @@ impl Gui {
     pub fn new(ctx: egui::Context, project: Option<PathBuf>) -> Gui {
         let bridge = crate::mcp::listen(ctx.clone()).map_err(|e| eprintln!("MCP socket: {e}")).ok();
         let mut g = Gui { ctx, settings: Settings::load(), app: None, page: Page::default(), keys: Matcher::default(), table: Vec::new(), error: None, bridge };
+        theme::apply(&g.ctx, g.settings.appearance);
+        theme::sync(&g.ctx);
         g.shortcuts_changed();
         // the project on the command line, else the last one opened
         match project.or_else(|| g.settings.recent.iter().find(|p| p.exists()).cloned()) {
@@ -58,12 +63,15 @@ impl Gui {
             }
         };
         if let Some(mut old) = self.app.take() {
+            old.source.write_backup();
             old.disconnect();
         }
         self.error = None;
         self.page.draft = None;
         self.settings.add_recent(&cfg.path);
-        self.app = Some(App::new(cfg, self.ctx.clone()));
+        let mut app = App::new(cfg, self.ctx.clone());
+        app.restore_unsaved();
+        self.app = Some(app);
         let _ = self.settings.save();
         self.shortcuts_changed();
         self.set_title();
@@ -136,7 +144,8 @@ impl Gui {
         match a {
             Action::Build => app.start_build(),
             Action::Debug => app.debug(),
-            Action::Program if halted => app.program(),
+            Action::Save => app.save_open(false),
+            Action::Program => app.program(),
             Action::Run if halted => app.run(),
             Action::Halt if on && app.target == Target::Running => app.halt(),
             Action::Step if halted => app.step(),
@@ -152,39 +161,99 @@ impl Gui {
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            ui.add_space(60.0);
-            ui.vertical_centered(|ui| {
-                ui.heading(RichText::new("MPSDE").size(32.0));
-                ui.weak("Debugger for Microchip PIC, dsPIC and PIC32, driving MDB");
-                ui.add_space(20.0);
-                let open = self.table.iter().find(|(a, _)| *a == Action::OpenProject).map_or(String::new(), |(_, s)| format!(" ({})", settings::symbols(s)));
-                if ui.button(format!("Open project…{open}")).clicked() {
+        let c = theme::c();
+        let open_keys = self.table.iter().find(|(a, _)| *a == Action::OpenProject).map_or(String::new(), |(_, s)| settings::symbols(s));
+        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(c.code)).show(ui, |ui| {
+            let area = ui.max_rect();
+            let width = 468.0_f32.min(area.width() - 48.0);
+            let top = (area.height() * 0.2).max(56.0);
+            let column = Rect::from_min_max(pos2(area.center().x - width / 2.0, area.top() + top), pos2(area.center().x + width / 2.0, area.bottom() - 16.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(column));
+            let ui = &mut ui;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                widgets::logo(ui, 64.0);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("MPSDE").font(theme::bold(28.0)).color(c.tx));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Debugger for Microchip PIC, dsPIC and PIC32").color(c.tx2));
+                });
+            });
+            ui.add_space(32.0);
+            ui.horizontal(|ui| {
+                if Btn::new("Open project…").after(&open_keys).ink().height(34.0).show(ui).clicked() {
                     self.open_dialog();
                 }
-                if ui.button("New project…").clicked() {
+                if Btn::new("New project…").line().height(34.0).show(ui).clicked() {
                     self.new_project_dialog();
                 }
-                if let Some(e) = &self.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 60, 60), e);
-                }
-                let recent: Vec<PathBuf> = self.settings.recent.iter().filter(|p| p.exists()).cloned().collect();
-                if !recent.is_empty() {
-                    ui.add_space(20.0);
-                    ui.label(RichText::new("Recent").strong());
-                    for p in recent {
-                        if ui.link(p.to_string_lossy()).clicked() {
-                            self.open_project(&p);
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Btn::icon_only(Icon::Settings, "Settings").quiet().show(ui).on_hover_text("Settings").clicked() {
+                        self.page.open = true;
+                    }
+                });
+            });
+            if let Some(e) = &self.error {
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Error, c.err);
+                    ui.add(egui::Label::new(RichText::new(e).color(c.err)).wrap());
+                });
+            }
+            let recent: Vec<PathBuf> = self.settings.recent.iter().filter(|p| p.exists()).cloned().collect();
+            if recent.is_empty() {
+                return;
+            }
+            ui.add_space(36.0);
+            ui.label(RichText::new("Recent").font(theme::semibold(13.0)));
+            ui.add_space(8.0);
+            // the rows reach 12 past the text on both sides, so their names line up with the title
+            let rows = Rect::from_min_max(ui.cursor().min - vec2(12.0, 0.0), column.max + vec2(12.0, 0.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rows));
+            let mut open = None;
+            egui::ScrollArea::vertical().auto_shrink(false).show(&mut ui, |ui| {
+                for p in recent {
+                    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+                    let name = p.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned());
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {name}")));
+                    let paint = ui.painter().with_clip_rect(row.shrink2(vec2(12.0, 0.0)).intersect(ui.clip_rect()));
+                    if r.hovered() || r.has_focus() {
+                        ui.painter().rect_filled(row, 6.0, c.hover);
+                    }
+                    paint.text(row.left_top() + vec2(12.0, 19.0), Align2::LEFT_CENTER, &name, theme::semibold(13.0), c.tx);
+                    paint.text(row.left_top() + vec2(12.0, 38.0), Align2::LEFT_CENTER, short_home(p.parent().unwrap_or(&p)), theme::mono(12.0), c.tx2);
+                    if r.on_hover_text(p.to_string_lossy()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        open = Some(p.clone());
                     }
                 }
             });
+            if let Some(p) = open {
+                self.open_project(&p);
+            }
         });
+    }
+}
+
+// The path with the home folder as ~.
+pub fn short_home(p: &Path) -> String {
+    match std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|h| p.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
     }
 }
 
 impl eframe::App for Gui {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // mods keep the colors their script asked for, so they run again in the new theme
+        if theme::sync(ctx)
+            && let Some(app) = &mut self.app
+        {
+            app.mods_run_now();
+        }
         if let Some(app) = &mut self.app {
             app.poll();
         }
@@ -213,6 +282,12 @@ impl eframe::App for Gui {
                 Request::Open => self.open_dialog(),
                 Request::New => self.new_project_dialog(),
                 Request::Settings => self.page.open = true,
+                Request::SoftwareBreakpointsOn => {
+                    // else an open Settings page would turn them off again with its next Save
+                    if let Some(d) = &mut self.page.draft {
+                        d.tool.software_breakpoints = true;
+                    }
+                }
             }
         }
         if let Some(p) = self.keys.pending() {
@@ -225,6 +300,7 @@ impl eframe::App for Gui {
 
     fn on_exit(&mut self) {
         if let Some(app) = &mut self.app {
+            app.source.write_backup();
             app.disconnect();
         }
     }

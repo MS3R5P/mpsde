@@ -132,6 +132,11 @@ pub fn parse_x(lines: &[String]) -> Result<Vec<u32>, String> {
 }
 
 // "Breakpoint 3 at file motor.c, line 77." / "... at function main." / "... at 0x0."
+// "Breakpoint -1 at 0x7de.": the chip has no breakpoint left
+pub fn break_refused(lines: &[String]) -> bool {
+    lines.iter().any(|l| clean(l).trim().starts_with("Breakpoint -1 at "))
+}
+
 pub fn parse_break_set(lines: &[String]) -> Result<u32, String> {
     for l in lines {
         let l = clean(l).trim();

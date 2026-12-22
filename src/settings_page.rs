@@ -1,20 +1,20 @@
-// The settings page: keyboard shortcuts, and the open project's .mpsde file.
+// The settings page: the theme and keyboard shortcuts, and the open project's .mpsde file.
 
-use crate::egui::{self, Color32, Key, RichText, TextEdit, Ui};
-use crate::gui::Gui;
+use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
+use crate::gui::{Gui, short_home};
+use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
 use crate::settings::{self, Action, Stroke};
+use crate::theme::{self, Appearance};
+use crate::widgets::{self, Btn, Tab as PageTab};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const RED: Color32 = Color32::from_rgb(220, 60, 60);
-const ORANGE: Color32 = Color32::from_rgb(230, 150, 40);
-
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum Tab {
     #[default]
-    Shortcuts,
+    General,
     Project,
 }
 
@@ -54,28 +54,54 @@ impl Page {
     }
 }
 
+const WIDTH: f32 = 780.0;
+const SIDE: f32 = 24.0;
+const LABEL_W: f32 = 132.0;
+
 impl Gui {
     pub fn settings_window(&mut self, ui: &mut Ui) {
         if !self.page.open {
             self.page.recording = None;
             return;
         }
-        let mut open = true;
-        egui::Window::new("Settings").open(&mut open).default_size([700.0, 600.0]).collapsible(false).show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.page.tab, Tab::Shortcuts, "Shortcuts");
-                ui.selectable_value(&mut self.page.tab, Tab::Project, "Project");
+        let c = theme::c();
+        let screen = ui.ctx().content_rect();
+        let height = (screen.height() - 80.0).min(860.0);
+        egui::Window::new("Settings")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .fixed_size([WIDTH, height])
+            .default_pos(screen.center() - vec2(WIDTH, height) / 2.0)
+            .frame(Frame::new().fill(c.panel).stroke(Line::new(1.0, c.line2)).corner_radius(10.0).shadow(ui.visuals().window_shadow))
+            .show(ui.ctx(), |ui| {
+                ui.set_min_size(vec2(WIDTH, height));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut close = false;
+                widgets::bar(
+                    ui,
+                    52.0,
+                    (SIDE, 12.0),
+                    |ui| {
+                        ui.label(RichText::new("Settings").font(theme::semibold(15.0)));
+                        ui.add_space(12.0);
+                        let tabs = [PageTab::new(Tab::General, "General"), PageTab::new(Tab::Project, "Project")];
+                        widgets::tabs(ui, "settings-tabs", &mut self.page.tab, &tabs, 52.0);
+                    },
+                    |ui| close = Btn::icon_only(Icon::Close, "Close settings").quiet().show(ui).clicked(),
+                );
+                widgets::hline(ui);
+                match self.page.tab {
+                    Tab::General => self.general_tab(ui),
+                    Tab::Project => self.project_tab(ui),
+                }
+                if close {
+                    self.page.open = false;
+                }
             });
-            ui.separator();
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page.tab {
-                Tab::Shortcuts => self.shortcuts_tab(ui),
-                Tab::Project => self.project_tab(ui),
-            });
-        });
-        self.page.open = open;
     }
 
-    fn shortcuts_tab(&mut self, ui: &mut Ui) {
+    fn general_tab(&mut self, ui: &mut Ui) {
         // a recording ends 1 s after the last key, or after the second key of a chord
         if let Some(r) = &self.page.recording
             && !r.strokes.is_empty()
@@ -86,57 +112,111 @@ impl Gui {
             self.page.recording = None;
             self.apply_keys(a, &text);
         }
-        ui.weak("Type keys like Cmd+B, Shift+F5 or a chord Cmd+K O (second key with or without Cmd held), or click Record and press them. Empty = no shortcut.");
+        egui::ScrollArea::vertical().id_salt("general").auto_shrink(false).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::same(SIDE as i8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.appearance(ui);
+                ui.add_space(28.0);
+                self.shortcuts(ui);
+            });
+        });
+    }
+
+    fn appearance(&mut self, ui: &mut Ui) {
+        title(ui, "Appearance");
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let (dark, light) = (&theme::DARK, &theme::LIGHT);
+            for (a, name, l, r) in [(Appearance::System, "Same as system", light, dark), (Appearance::Light, "Light", light, light), (Appearance::Dark, "Dark", dark, dark)] {
+                if widgets::theme_card(ui, name, l, r, self.settings.appearance == a).clicked() {
+                    self.settings.appearance = a;
+                    theme::apply(ui.ctx(), a);
+                    if let Err(e) = self.settings.save() {
+                        self.page.message = Some(e);
+                    }
+                }
+            }
+        });
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui) {
+        let c = theme::c();
+        title(ui, "Shortcuts");
+        ui.add_space(6.0);
+        ui.label(RichText::new("Record a key, or type it: Cmd+B, Shift+F5, or two keys in a row such as Cmd+K O.").color(c.tx2)).on_hover_text("The second key works with or without Cmd held. Empty: no shortcut.");
         ui.add_space(6.0);
         let table = self.settings.table();
         let mut apply = None;
-        egui::Grid::new("shortcuts").num_columns(5).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-            for a in Action::ALL {
-                ui.label(a.label());
-                let recording = self.page.recording.as_ref().filter(|r| r.action == a);
-                if let Some(r) = recording {
-                    let t = if r.strokes.is_empty() { "press keys… (Esc cancels)".to_string() } else { format!("{} …", settings::symbols(&r.strokes)) };
-                    ui.add_sized([160.0, 20.0], egui::Label::new(RichText::new(t).color(ORANGE)));
-                } else {
-                    let text = self.page.texts.entry(a).or_insert_with(|| self.settings.keys_text(a));
-                    let r = ui.add(TextEdit::singleline(text).desired_width(160.0).font(egui::TextStyle::Monospace));
-                    if r.lost_focus() {
-                        apply = Some((a, text.clone()));
-                    }
+        for (i, a) in Action::ALL.into_iter().enumerate() {
+            if i > 0 {
+                widgets::hline(ui);
+            }
+            let recording = self.page.recording.as_ref().filter(|r| r.action == a).map(|r| settings::symbols(&r.strokes));
+            let mut record = false;
+            let left = |ui: &mut Ui| {
+                // fixed columns: the name, the keys, what they mean
+                let row = ui.max_rect();
+                let (name, more) = if a == Action::Debug { ("Debug", " build, program, run") } else { (a.label(), "") };
+                ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, name, theme::ui(13.0), c.tx);
+                if !more.is_empty() {
+                    let x = row.left() + widgets::text_w(ui, name, &theme::ui(13.0)) + 4.0;
+                    ui.painter().text(pos2(x, row.center().y), egui::Align2::LEFT_CENTER, more, theme::ui(13.0), c.tx3);
                 }
-                let label = if recording.is_some() { "Cancel" } else { "Record" };
-                if ui.button(label).clicked() {
-                    self.page.recording = if recording.is_some() { None } else { Some(Recording { action: a, strokes: Vec::new(), last: Instant::now() }) };
+                ui.add_space(270.0);
+                if let Some(keys) = &recording {
+                    let (r, _) = ui.allocate_exact_size(vec2(160.0, 28.0), Sense::hover());
+                    ui.painter().rect(r, 6.0, c.field, Line::new(2.0, c.blue), egui::StrokeKind::Inside);
+                    let t = if keys.is_empty() { "Press keys…".to_string() } else { format!("{keys} …") };
+                    ui.painter().text(r.left_center() + vec2(9.0, 0.0), egui::Align2::LEFT_CENTER, t, theme::mono(12.0), if keys.is_empty() { c.tx3 } else { c.tx });
+                    ui.add_space(8.0);
+                    ui.label(widgets::small("Esc cancels"));
+                    return;
                 }
-                if ui.add_enabled(self.settings.keys_text(a) != a.default_keys(), egui::Button::new("Default")).on_hover_text(a.default_keys()).clicked() {
-                    apply = Some((a, a.default_keys().to_string()));
+                let text = self.page.texts.entry(a).or_insert_with(|| self.settings.keys_text(a));
+                let r = ui.add(widgets::mono_field(text, "None", 160.0).id_salt(("keys", a.id())));
+                if r.lost_focus() {
+                    apply = Some((a, text.clone()));
                 }
-                let text = self.page.texts.get(&a).cloned().unwrap_or_default();
-                match settings::parse(&text) {
+                ui.add_space(8.0);
+                match settings::parse(text) {
                     Err(e) => {
-                        ui.colored_label(ORANGE, e);
+                        widgets::warning(ui, &e);
                     }
-                    Ok(s) if s.is_empty() => {
-                        ui.weak("none");
-                    }
+                    Ok(s) if s.is_empty() => {}
                     Ok(s) => match table.iter().find(|(b, t)| *b != a && (t.starts_with(&s) || s.starts_with(t))) {
                         Some((b, _)) => {
-                            ui.colored_label(ORANGE, format!("clashes with {}", b.label()));
+                            widgets::warning(ui, &format!("Also {}", b.label()));
                         }
                         None => {
-                            ui.weak(settings::symbols(&s));
+                            ui.label(widgets::small(settings::symbols(&s)));
                         }
                     },
                 }
-                ui.end_row();
+            };
+            let changed = self.settings.keys_text(a) != a.default_keys();
+            let mut default = false;
+            widgets::bar(ui, 38.0, (0.0, 0.0), left, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                record = Btn::new(if recording.is_some() { "Cancel" } else { "Record" }).small().show(ui).clicked();
+                if changed && recording.is_none() {
+                    let keys = if a.default_keys().is_empty() { "none" } else { a.default_keys() };
+                    default = Btn::new("Use default").small().quiet().show(ui).on_hover_text(keys).clicked();
+                }
+            });
+            if record {
+                self.page.recording = if recording.is_some() { None } else { Some(Recording { action: a, strokes: Vec::new(), last: Instant::now() }) };
             }
-        });
+            if default {
+                apply = Some((a, a.default_keys().to_string()));
+            }
+        }
         if let Some((a, text)) = apply {
             self.apply_keys(a, &text);
         }
         if let Some(f) = settings::Settings::file() {
             ui.add_space(8.0);
-            ui.weak(format!("Saved in {}", f.display()));
+            ui.label(RichText::new(short_home(&f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("These settings are saved here");
         }
     }
 
@@ -158,172 +238,68 @@ impl Gui {
     }
 
     fn project_tab(&mut self, ui: &mut Ui) {
+        let c = theme::c();
         let Some(app) = &mut self.app else {
-            ui.weak("Open or create a project first.");
+            Frame::new().inner_margin(Margin::same(SIDE as i8)).show(ui, |ui| ui.label(RichText::new("Open or create a project first.").color(c.tx2)));
             return;
         };
         let cfg = app.cfg.clone();
         let draft = self.page.draft.get_or_insert_with(|| cfg.file.clone());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(cfg.path.to_string_lossy()).monospace());
-            if ui.small_button("Reveal").clicked() {
-                crate::files::open_external(cfg.path.as_os_str(), true);
-            }
-        });
-        ui.weak("Relative paths are relative to the project file's folder.");
-        ui.add_space(6.0);
-
-        section(ui, "Device");
-        egui::Grid::new("device").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Name");
-            ui.add(TextEdit::singleline(&mut draft.name).hint_text(&cfg.name).desired_width(300.0));
-            ui.end_row();
-            ui.label("PIC");
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut draft.pic).hint_text("dsPIC33CK1024MP710").desired_width(200.0));
-                if draft.pic == cfg.file.pic {
-                    match &cfg.sfr_header {
-                        Some(h) => ui.weak("pack found").on_hover_text(h.to_string_lossy()),
-                        None if draft.pic.is_empty() => ui.weak(""),
-                        None => ui.colored_label(ORANGE, "no device pack found for this PIC"),
-                    };
-                }
-            });
-            ui.end_row();
-        });
-
-        section(ui, "Debug tool");
-        egui::Grid::new("tool").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Tool");
-            egui::ComboBox::from_id_salt("hwtool").selected_text(&draft.tool.hwtool).show_ui(ui, |ui| {
-                for t in TOOLS {
-                    ui.selectable_value(&mut draft.tool.hwtool, t.to_string(), t);
-                }
-            });
-            ui.end_row();
-            ui.label("Power");
-            ui.checkbox(&mut draft.tool.power_target, "The tool powers the target");
-            ui.end_row();
-            ui.label("Voltage");
-            ui.add_enabled(
-                draft.tool.power_target,
-                egui::DragValue::new(&mut draft.tool.voltage).range(VOLTAGE_RANGE).speed(0.05).fixed_decimals(2).suffix(" V"),
-            );
-            ui.end_row();
-            ui.label("Breakpoints");
-            ui.checkbox(&mut draft.tool.software_breakpoints, "Software breakpoints (no limit; each one rewrites a flash page)");
-            ui.end_row();
-            let edc = cfg.edc_path().and_then(|p| crate::device::hw_breakpoints(&p));
-            ui.label("Complex");
-            count_field(ui, "complex-bps", &mut draft.tool.complex_breakpoints, &edc.map_or("from the EDC file".into(), |n| format!("{n} (from the EDC file)")))
-                .on_hover_text("Hardware breakpoints that can also watch data: datasheet, Debugger Development Support");
-            ui.end_row();
-            ui.label("Simple");
-            count_field(ui, "simple-bps", &mut draft.tool.simple_breakpoints, "0").on_hover_text("Hardware breakpoints for program addresses only");
-            ui.end_row();
-        });
-        if draft.tool.power_target {
-            ui.colored_label(RED, "Only for a board without a supply of its own. Leave it off when the board is powered.");
-        } else {
-            ui.weak("The tool does not power the target (MDB: set poweroptions.powerenable false).");
-        }
-
-        section(ui, "Build");
-        egui::Grid::new("build").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Command");
-            ui.add(TextEdit::singleline(&mut draft.build.command).hint_text("./build.sh debug   (runs in the project folder)").desired_width(460.0));
-            ui.end_row();
-            ui.label("ELF");
-            path_field(ui, &mut draft.build.elf, &cfg.dir, false);
-            ui.end_row();
-            ui.label("Source root");
-            path_field(ui, &mut draft.build.source_root, &cfg.dir, true);
-            ui.end_row();
-        });
-        ui.weak("Source root is the folder the compiler ran in; the Files tree shows it.");
-
-        section(ui, "More MDB options");
-        ui.weak("Sent as `set <key> <value>` before connecting. MDB does not check the keys: a typo is ignored silently.");
-        let mut remove = None;
-        egui::Grid::new("options").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-            for (k, v) in &mut draft.mdb_options {
-                ui.monospace(k);
-                ui.add(TextEdit::singleline(v).desired_width(160.0));
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(k.clone());
-                }
-                ui.end_row();
-            }
-            let (k, v) = &mut self.page.new_option;
-            ui.add(TextEdit::singleline(k).hint_text("programoptions.pgmspeed").desired_width(220.0));
-            ui.add(TextEdit::singleline(v).hint_text("Med").desired_width(160.0));
-            let key = k.trim().to_string();
-            let own = project::OWN_OPTIONS.contains(&key.as_str());
-            if ui.add_enabled(!key.is_empty() && !own, egui::Button::new("Add")).on_disabled_hover_text("power, voltage and breakpoints are set above").clicked() {
-                draft.mdb_options.insert(key, v.trim().to_string());
-                *k = String::new();
-                *v = String::new();
-            }
-            ui.end_row();
-        });
-        if let Some(k) = remove {
-            draft.mdb_options.remove(&k);
-        }
-
-        section(ui, "RAM log");
-        let mut on = draft.syslog.is_some();
-        if ui.checkbox(&mut on, "Decode the syslog ring (Log tab)").changed() {
-            draft.syslog = on.then(Syslog::default);
-        }
-        if let Some(s) = &mut draft.syslog {
-            egui::Grid::new("syslog").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("syslog.h");
-                path_field(ui, &mut s.header, &cfg.dir, false);
-                ui.end_row();
-                ui.label("Module enum");
-                ui.add(TextEdit::singleline(&mut s.module_enum).desired_width(200.0));
-                ui.end_row();
-            });
-        }
-
-        egui::CollapsingHeader::new(RichText::new("Paths (found automatically when empty)").strong()).show(ui, |ui| {
-            egui::Grid::new("paths").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                let p = &mut draft.paths;
-                let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
-                opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
-                opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
-                opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
-                opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
-                opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
-                opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
-                opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
-            });
-        });
-
-        ui.add_space(10.0);
+        let message = &mut self.page.message;
         let dirty = *draft != cfg.file;
+        // a failed save keeps its reason on screen; "Saved." goes once there is something to save again
+        let text = match message.as_deref() {
+            Some(m) if !dirty || !m.starts_with("Saved") => m.to_string(),
+            _ if dirty => "Unsaved changes".into(),
+            _ => String::new(),
+        };
         let mut saved = false;
-        ui.horizontal(|ui| {
-            if ui.add_enabled(dirty, egui::Button::new(RichText::new("Save").strong())).clicked() {
-                match draft.save(&cfg.path) {
-                    Ok(()) => {
-                        app.set_config(Config::resolve(draft.clone(), &cfg.path));
-                        self.page.message = Some(if app.mdb.is_some() { "Saved. Tool and power changes apply on the next Connect." } else { "Saved." }.into());
-                        saved = true;
+        egui::Panel::bottom("settings-save").exact_size(56.0).resizable(false).frame(Frame::new().fill(c.win).corner_radius(egui::CornerRadius { nw: 0, ne: 0, sw: 10, se: 10 })).show(ui, |ui| {
+            widgets::bar(
+                ui,
+                55.0,
+                (SIDE, SIDE),
+                |ui| {
+                    ui.add(egui::Label::new(widgets::small(text)).truncate());
+                },
+                |ui| {
+                    if Btn::new("Save").ink().enabled(dirty).show(ui).clicked() {
+                        match draft.save(&cfg.path) {
+                            Ok(()) => {
+                                app.set_config(Config::resolve(draft.clone(), &cfg.path));
+                                *message = Some(if app.session_outdated() { "Saved. Tool changes start with the next Debug." } else { "Saved." }.into());
+                                saved = true;
+                            }
+                            Err(e) => *message = Some(e),
+                        }
                     }
-                    Err(e) => self.page.message = Some(e),
-                }
-            }
-            if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
-                *draft = cfg.file.clone();
-                self.page.message = None;
-            }
-            if dirty {
-                ui.colored_label(ORANGE, "not saved");
-            }
-            if let Some(m) = &self.page.message {
-                ui.label(m);
-            }
+                    if Btn::new("Revert").enabled(dirty).show(ui).clicked() {
+                        *draft = cfg.file.clone();
+                        *message = None;
+                    }
+                },
+            );
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("project").auto_shrink(false).show(ui, |ui| {
+                Frame::new().inner_margin(Margin { left: SIDE as i8, right: SIDE as i8, top: 10, bottom: 14 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    widgets::bar(
+                        ui,
+                        28.0,
+                        (0.0, 0.0),
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(short_home(&cfg.path)).font(theme::mono(12.0)).color(c.tx2)).truncate()).on_hover_text("Relative paths below are relative to this file's folder.");
+                        },
+                        |ui| {
+                            if Btn::new(if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show folder" }).small().quiet().show(ui).clicked() {
+                                crate::files::open_external(cfg.path.as_os_str(), true);
+                            }
+                        },
+                    );
+                    project_form(ui, draft, &cfg, &mut self.page.new_option);
+                });
+            });
         });
         if saved {
             let name = app.cfg.name.clone();
@@ -332,37 +308,242 @@ impl Gui {
     }
 }
 
-fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(10.0);
-    ui.label(RichText::new(title).strong());
-}
+fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String)) {
+    let c = theme::c();
+    section(ui, "Device", false);
+    row(ui, "Name", |ui| {
+        ui.add(widgets::field(&mut draft.name, &cfg.name, 260.0));
+    });
+    row(ui, "Chip", |ui| {
+        ui.add(widgets::mono_field(&mut draft.pic, "dsPIC33CK1024MP710", 260.0));
+        if draft.pic == cfg.file.pic {
+            match &cfg.sfr_header {
+                Some(h) => {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Check, c.run);
+                    ui.label(widgets::small("Device pack found")).on_hover_text(h.to_string_lossy());
+                }
+                None if draft.pic.is_empty() => {}
+                None => {
+                    widgets::warning(ui, "No device pack found for this chip");
+                }
+            };
+        }
+    });
 
-fn path_field(ui: &mut Ui, value: &mut String, dir: &Path, folder: bool) {
-    ui.horizontal(|ui| {
-        ui.add(TextEdit::singleline(value).desired_width(400.0));
-        if ui.button("Browse…").clicked() {
-            let d = rfd::FileDialog::new().set_directory(dir);
-            let picked = if folder { d.pick_folder() } else { d.pick_file() };
-            if let Some(p) = picked {
-                *value = project::relative_to(dir, &p);
+    section(ui, "Debug tool", true);
+    row(ui, "Tool", |ui| {
+        egui::ComboBox::from_id_salt("hwtool").width(160.0).icon(|ui, r, _, _| {
+            icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), Icon::ChevronDown, theme::c().tx2);
+        }).selected_text(RichText::new(&draft.tool.hwtool).font(theme::mono(12.0))).show_ui(ui, |ui| {
+            for t in TOOLS {
+                ui.selectable_value(&mut draft.tool.hwtool, t.to_string(), RichText::new(t).font(theme::mono(12.0)));
+            }
+        });
+    });
+    row(ui, "Power", |ui| {
+        ui.checkbox(&mut draft.tool.power_target, "The tool powers the target at");
+        ui.add_enabled(draft.tool.power_target, egui::DragValue::new(&mut draft.tool.voltage).range(VOLTAGE_RANGE).speed(0.05).fixed_decimals(2).suffix(" V"));
+    });
+    if draft.tool.power_target {
+        row(ui, "", |ui| {
+            widgets::warning(ui, "Only for a board without a supply of its own. Leave it off when the board is powered.");
+        });
+    }
+    let mut support = None;
+    row(ui, "Breakpoints", |ui| {
+        // filled in from Microchip's files; the fields are for what those do not cover
+        let known = if draft.pic == cfg.file.pic && draft.tool.hwtool == cfg.file.tool.hwtool {
+            cfg.breakpoints()
+        } else {
+            cfg.mdb.as_deref().and_then(|m| crate::device::breakpoints(m, draft.pic.trim(), draft.tool.hwtool.trim()))
+        };
+        support = known.and_then(|b| b.software);
+        match known {
+            _ if draft.tool.hwtool == "sim" => {
+                ui.label(RichText::new("No limit in the simulator").color(c.tx2));
+            }
+            Some(b) if b.total() > 0 => {
+                ui.label(format!("{} hardware", b.text())).on_hover_text("From Microchip's files for this chip and debug tool.");
+            }
+            _ => {
+                ui.label(RichText::new("Complex").color(c.tx2));
+                count_field(ui, "complex-bps", &mut draft.tool.complex_breakpoints, &known.map_or("?".into(), |b| b.complex.to_string()))
+                    .on_hover_text("Microchip's files do not list this chip's breakpoints. Hardware breakpoints that can also watch data: see the datasheet, Debugger Development Support.");
+                ui.add_space(8.0);
+                ui.label(RichText::new("Simple").color(c.tx2));
+                count_field(ui, "simple-bps", &mut draft.tool.simple_breakpoints, "0").on_hover_text("Hardware breakpoints for program addresses only");
             }
         }
     });
+    row(ui, "", |ui| {
+        ui.checkbox(&mut draft.tool.software_breakpoints, "Software breakpoints");
+        ui.label(widgets::small(if support == Some(false) { "this debug tool cannot use them on this chip" } else { "no limit, but each one rewrites a flash page" }));
+    });
+
+    section(ui, "Build", true);
+    row(ui, "Command", |ui| {
+        let w = ui.available_width();
+        ui.add(widgets::mono_field(&mut draft.build.command, "./build.sh debug", w)).on_hover_text("Runs in the project's folder");
+    });
+    row(ui, "ELF", |ui| path_field(ui, &mut draft.build.elf, &cfg.dir, false));
+    row(ui, "Source root", |ui| path_field(ui, &mut draft.build.source_root, &cfg.dir, true));
+    hint(ui, "The source root is the folder the compiler ran in. The Files list shows it.");
+
+    section(ui, "More MDB options", true);
+    let mut remove = None;
+    for (k, v) in &mut draft.mdb_options {
+        option_row(ui, |ui| {
+            if Btn::new("Remove").small().quiet().width(76.0).show(ui).clicked() {
+                remove = Some(k.clone());
+            }
+            ui.add(widgets::mono_field(v, "", 148.0));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(k).font(theme::mono(12.0))));
+        });
+    }
+    if let Some(k) = remove {
+        draft.mdb_options.remove(&k);
+    }
+    option_row(ui, |ui| {
+        let (k, v) = new_option;
+        let key = k.trim().to_string();
+        let own = project::OWN_OPTIONS.contains(&key.as_str());
+        let mut r = Btn::new("Add").small().line().width(76.0).enabled(!key.is_empty() && !own).show(ui);
+        if own {
+            r = r.on_hover_text("Power, voltage and breakpoints are set above");
+        }
+        ui.add(widgets::mono_field(v, "Med", 148.0));
+        let w = ui.available_width();
+        ui.add(widgets::mono_field(k, "programoptions.pgmspeed", w));
+        if r.clicked() {
+            draft.mdb_options.insert(key, v.trim().to_string());
+            k.clear();
+            v.clear();
+        }
+    });
+    hint(ui, "Sent as `set <option> <value>` before connecting. MDB does not check option names, so a typo is ignored silently.");
+
+    ui.add_space(10.0);
+    widgets::hline(ui);
+    ui.add_space(6.0);
+    let note = draft.syslog.as_ref().map_or("Off".to_string(), |s| format!("Decoded with {}", if s.header.is_empty() { "a header you set here" } else { &s.header }));
+    fold(ui, "RAM log", &note, |ui| {
+        row(ui, "", |ui| {
+            let mut on = draft.syslog.is_some();
+            if ui.checkbox(&mut on, "Decode the syslog ring (Log tab)").changed() {
+                draft.syslog = on.then(Syslog::default);
+            }
+        });
+        if let Some(s) = &mut draft.syslog {
+            row(ui, "Header", |ui| path_field(ui, &mut s.header, &cfg.dir, false));
+            row(ui, "Module enum", |ui| {
+                ui.add(widgets::mono_field(&mut s.module_enum, "", 260.0));
+            });
+        }
+    });
+    let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
+    let missing = [("MDB", cfg.mdb.is_none()), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
+    let missing: Vec<&str> = missing.into_iter().filter(|(_, m)| *m).map(|(n, _)| n).collect();
+    let note = if missing.is_empty() { "All found".to_string() } else { format!("Not found: {}", missing.join(", ")) };
+    fold(ui, "Paths", &note, |ui| {
+        hint(ui, "Found automatically when empty.");
+        let p = &mut draft.paths;
+        opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
+        opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
+        opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
+        opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
+        opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
+        opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
+        opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
+    });
+}
+
+fn title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).font(theme::semibold(15.0)));
+}
+
+// A part of the form: a line above it (not for the first) and its title.
+fn section(ui: &mut Ui, text: &str, line: bool) {
+    if line {
+        ui.add_space(9.0);
+        widgets::hline(ui);
+        ui.add_space(13.0);
+    } else {
+        ui.add_space(6.0);
+    }
+    title(ui, text);
+    ui.add_space(6.0);
+}
+
+// One line of the form: the label, then its fields.
+fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, label, theme::ui(13.0), theme::c().tx2);
+    let fields = Rect::from_min_max(pos2(r.left() + LABEL_W + 16.0, r.top()), r.max);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(fields).layout(Layout::left_to_right(Align::Center)));
+    add(&mut ui);
+}
+
+fn option_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
+    add(&mut ui);
+}
+
+fn hint(ui: &mut Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(widgets::small(text)).wrap());
+}
+
+// A part of the form that starts closed; `note` says what is in it.
+fn fold(ui: &mut Ui, name: &str, note: &str, add: impl FnOnce(&mut Ui)) {
+    let c = theme::c();
+    let id = ui.scope_id().with(("fold", name));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, name));
+    let y = r.center().y;
+    let p = ui.painter();
+    icons::paint(p, Rect::from_center_size(pos2(r.left() + 8.0, y), vec2(14.0, 14.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, if resp.hovered() { c.tx } else { c.tx3 });
+    p.text(pos2(r.left() + 24.0, y), egui::Align2::LEFT_CENTER, name, theme::semibold(15.0), c.tx);
+    let x = r.left() + 24.0 + widgets::text_w(ui, name, &theme::semibold(15.0)) + 10.0;
+    p.text(pos2(x, y + 0.5), egui::Align2::LEFT_CENTER, note, theme::ui(12.0), c.tx2);
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        add(ui);
+        ui.add_space(8.0);
+    }
+}
+
+fn path_field(ui: &mut Ui, value: &mut String, dir: &Path, folder: bool) {
+    let w = ui.available_width() - 86.0;
+    ui.add(widgets::mono_field(value, "", w));
+    if Btn::new("Browse…").line().show(ui).clicked() {
+        let d = rfd::FileDialog::new().set_directory(dir);
+        let picked = if folder { d.pick_folder() } else { d.pick_file() };
+        if let Some(p) = picked {
+            *value = project::relative_to(dir, &p);
+        }
+    }
 }
 
 fn opt_field(ui: &mut Ui, label: &str, value: &mut Option<String>, found: &str) {
-    ui.label(label);
-    let mut text = value.clone().unwrap_or_default();
-    if ui.add(TextEdit::singleline(&mut text).hint_text(found).desired_width(460.0)).changed() {
-        *value = (!text.trim().is_empty()).then_some(text);
-    }
-    ui.end_row();
+    row(ui, label, |ui| {
+        let mut text = value.clone().unwrap_or_default();
+        let w = ui.available_width();
+        if ui.add(widgets::mono_field(&mut text, found, w)).on_hover_text(found).changed() {
+            *value = (!text.trim().is_empty()).then_some(text);
+        }
+    });
 }
 
 // A whole number that may be left empty (then `empty` says what is used instead).
 fn count_field(ui: &mut Ui, id: &str, value: &mut Option<u32>, empty: &str) -> egui::Response {
     let mut text = value.map_or(String::new(), |n| n.to_string());
-    let r = ui.add(TextEdit::singleline(&mut text).id_salt(id).hint_text(empty).desired_width(160.0));
+    let r = ui.add(widgets::mono_field(&mut text, empty, 48.0).id_salt(id));
     if r.changed() {
         *value = text.trim().parse().ok();
     }

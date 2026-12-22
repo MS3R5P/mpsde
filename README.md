@@ -5,7 +5,7 @@ A fast, native debugger for Microchip PIC, dsPIC and PIC32 firmware, written in 
 
 MPSDE does not replace Microchip's debug engine: it drives **MDB** (`mdb.sh`), the command-line
 debugger that ships with MPLAB X, and shows its state in a quick UI built for stepping through
-C, watching variables and reading registers. You keep writing code in your own editor.
+C, watching variables and reading registers. You can edit the code in it, or keep using your own editor.
 
 One MDB process stays open for the whole session (starting its JVM and connecting to the debug
 probe is the slow part). MPSDE writes commands to MDB's stdin and parses its text replies. After
@@ -91,8 +91,8 @@ pic = "dsPIC33CK256MP508"
 hwtool = "pickit5"       # pickit5, pickit4, icd5, snap, sim, ... (anything MDB's Hwtool takes)
 power_target = false     # true: the probe powers the board
 voltage = 3.3            # volts, only used when power_target = true
-complex_breakpoints = 3  # optional: the datasheet's breakpoint counts ("Three Complex,
-simple_breakpoints = 5   #   Five Simple"); without them the device file's count is used
+# complex_breakpoints = 3  # only for a chip Microchip's files do not cover: the datasheet's
+# simple_breakpoints = 5   #   breakpoint counts ("Three Complex, Five Simple")
 
 [build]
 command = "make debug"              # runs in the project file's folder; output in the Build tab
@@ -151,12 +151,29 @@ Settings rewrites the file without comments.
 
 ## Use
 
-Toolbar: the project menu (New, Open, Show folder), **Settings**, **Mods**, **Connect**, **Build**,
-**Debug**, **Program**, **Run**, **Halt**, **Step**, **Step over**, **Reset**, **Run to cursor**.
-**Kill MDB** ends a hung MDB at once.
+Toolbar: the project menu (New, Open, Show folder), **Build**, **Program**, **Debug**, then the
+run controls: **Run** (it turns into **Halt** while the target runs), **Step over**, **Step into**,
+**Run to cursor**, **Reset**. At the right are the target and **Settings**: click **Connect** to
+connect; then the same place shows the target's state, with **Disconnect** and **Kill MDB** (ends a
+hung MDB at once) in its menu.
 
 **Debug** builds (if there is a build command), connects if needed, programs and runs; each
 step starts only when the one before succeeded.
+
+**Program** and **Debug** leave different things on the chip:
+
+- **Program** writes the firmware to stay. It connects to the probe as a plain programmer, writes
+  the ELF from the last build and disconnects; the chip then runs on its own, also after you unplug
+  the probe. It starts right after programming. There is no halting or stepping. An open debug session is closed first. (Not with the simulator.)
+- **Debug** programs a debug image: Halt, stepping, breakpoints and watches work, but the firmware
+  only runs with the probe connected. Click **Program** when you are done debugging.
+
+### Light and dark
+
+**Settings > General** has three looks: *Same as system*, *Light* and *Dark*. Colors report the
+target and mean the same in both: amber is this stop (the current line, the PC, values that
+changed), green is running and live, red is breakpoints and errors, orange with a triangle is a
+warning, and blue is only focus, links and the selected row.
 
 ### Shortcuts
 
@@ -168,41 +185,57 @@ step starts only when the one before succeeded.
 | Debug | Cmd+D |
 | Open project | Cmd+K O (second key with or without Cmd) |
 | Settings | Cmd+, |
+| Save file | Cmd+S |
 | Run / Halt | F5 / ⇧F5 |
 | Step into / Step over | F11 / F10 |
 | Program, Reset, Run to cursor | none |
 
-Change them in **Settings > Shortcuts**: type `Cmd+Shift+B` or `Cmd+K O`, or click
-*Record* and press the keys. They are saved with the recent projects in `settings.toml` in
+Change them in **Settings > General**: type `Cmd+Shift+B` or `Cmd+K O`, or click
+*Record* and press the keys. They are saved with the look and the recent projects in `settings.toml` in
 MPSDE's settings folder: `~/.config/mpsde/` on Linux, `~/Library/Application Support/mpsde/`
 on macOS.
 
 ### Panes
 
+Files and breakpoints are at the left, the call stack, locals and watches at the right, all visible
+at once. The tools (console, memory, SFRs, log, build and mods) are tabs below the source. Drag the
+lines between them to resize.
+
 - **Files**: the source root as a folder tree, folders first, like it is on disk (hidden and
-  `build*` folders left out). A filter shows matching paths. Names and icons are colored by type: .c blue, .h purple, assembly orange, docs green, project and build files teal.
+  `build*` folders left out). A filter shows matching paths. Icons are colored by type: .c blue, .h purple, assembly orange, docs green, project and build files teal.
   The tree opens down to the file where the target stopped. It follows the folder on its own
   (checked every second), and a new ELF from a build outside MPSDE (terminal, Zed, git) is
-  loaded once it stops changing. **Rescan** reads everything again at once: the folder, the
+  loaded once it stops changing. **Rescan** (the round arrow) reads everything again at once: the folder, the
   open file, the ELF, the SFR and syslog headers and the mods.
-- **Source**: read-only, with C syntax colors after MPLAB X (bold blue keywords, green
+  Right-click a file to rename it, save it, or reload it from disk, which discards its unsaved
+  changes. Right-click a folder to rename it or to reload everything in it. Drag files and folders
+  onto a folder to move them; nothing is ever replaced. `#include` lines, makefiles and the project
+  file are not changed. A dot marks files with unsaved changes.
+- **Source**: an editor (**Cmd+S** saves; Enter keeps the indentation, Tab and Shift+Tab move the
+  selected lines, Cmd+Z undoes). **Build** and **Debug** save all changed files first. A file keeps its tabs, line ends and encoding.
+  Unsaved changes stay when you open another file, and come back after you quit. If the file also changed on
+  disk, MPSDE keeps your version and asks: *Overwrite* or *Reload*. It has C syntax colors after MPLAB X (bold blue keywords, green
   preprocessor, grey comments, orange strings, purple macros and SFR names). Code in an `#if` /
   `#ifdef` branch the build leaves out is dark grey: the compiler's own preprocessor decides,
   with the chip's flags, `__DEBUG` when the ELF is a debug build, `[build] defines` and every
   source folder as an include path (when it cannot, a note in the file's header says why). Moving the mouse
   over a variable from the ELF (global, static or local, also `cfg.uart.baud` or `p->len`)
-  shows a pill; right-click it for *Add watch* or *Add live watch*. Click the gutter to set or clear a breakpoint; click a line to put
-  the cursor there; right-click for *Run to here*. The yellow line is where the target
+  shows a pill; right-click it for *Add watch* or *Add live watch*. Click the gutter to set or clear a breakpoint; right-click for *Run to here*. The amber line is where the target
   stopped. Small dots mark lines that have code. The file reloads when it changes on disk
   (its time or size), and a warning shows when it is newer than the ELF.
-- **Breakpoints**: function breakpoints by name, line breakpoints from the source view,
-  enable/disable, delete one, **DELETE ALL**. Shows how many hardware breakpoints are used
-  out of the chip's count: `complex_breakpoints` + `simple_breakpoints` from the project , else
-  the device file's count. MPSDE never
-  sends more than that: after MDB refuses one, it refuses every breakpoint in that session.
-- **Variables**: the call stack and each frame's locals as a tree: structs and arrays fold
-  open, with the field names from the ELF's debug info (MDB itself prints values without
-  names). Right-click a field to watch it.
+- **Breakpoints**: **+** adds one at a function by name; line breakpoints come from the source
+  view. Click a breakpoint's dot to turn it off or on, its name to go there, its cross to delete it,
+  the bin to delete all. The bar shows how many hardware breakpoints are used out of the chip's
+  count, which MPSDE takes from MPLAB X's table for the chip and debug tool (else the device file).
+  Adding more than that shows a message that can turn on software breakpoints. A breakpoint that
+  does not fit shows *waiting* and is set as soon as another one is turned off or deleted. MPSDE
+  never sends more than the chip has: after MDB refuses one, breakpoints cannot be set or deleted in
+  that session, and the old ones keep stopping the CPU. If it happens, press **Debug**: it starts a
+  new session. Software breakpoints (Settings > Project) have no limit, but wear the flash.
+  MDB reads the tool settings when a session starts: after changing one while connected, press **Debug**.
+- **Call stack** and **Locals**: click a function in the call stack to go to its line and see its
+  locals. Structs and arrays fold open, with the field names from the ELF's debug info (MDB itself
+  prints values without names). Right-click a field to watch it.
 - **Watches**: `motor`, `motor.speed_rpm`, `cfg.uart[2].baud`, `buf[3]`, ... A watch on a global or
   static is read straight from memory (`x`) and decoded with the ELF's types: every field,
   nested structs, arrays, enums by name, bitfields, floats. Anything else goes through MDB's
@@ -213,18 +246,19 @@ on macOS.
   or a bitfield is read first so the rest of its data word stays as it was. You can type the
   value in any format (`2500`, `0x9C4`, `'$'`, `true`). Values on the stack (plain locals)
   cannot be changed, only globals and statics.
-  **Live**: each top-level watch has a LIVE button; a struct is live as a whole, with all its
-  fields. Marking a watch LIVE turns the *Live* switch on (the switch pauses all live watches);
+  **Live**: each top-level watch has a dot, filled green when it is live; a struct is live as a
+  whole, with all its fields. Marking a watch live turns the *Live* switch on (the switch pauses all live watches);
   then the live watches are read every 500 ms while the target
   runs (halt, read, resume). This is intrusive: the program stops for the read, while timers
   and peripherals keep running. Other watches update when the target stops and show grey
   while it runs. Right-click a watch to remove it.
-- **MDB console**: every command and reply; type any MDB command. JVM log lines are hidden
+- **Console**: every command and reply; type any MDB command. JVM log lines are hidden
   unless you tick the box.
 - **Memory**: an address, an ELF symbol or an SFR name (`RCON`, `0xF80`, `uptime_ms`);
   data memory in the chip's word size (8, 16 or 32 bits), or on PIC24/dsPIC program memory as
   24-bit words. Re-read on every halt.
-- **SFRs**: all registers of the device with their bit fields. Only the registers matching
+- **SFRs**: all registers of the device. The selected one is drawn as in the datasheet, one box per
+  bit field, filled when it is not zero. Only the registers matching
   the filter are read (max 256). Careful: reading some SFRs has side effects (reading
   `UxRXREG` pops the receive FIFO), so filter before reading.
 - **Log** (when `[syslog]` is set): a RAM log ring in the firmware (`uint16_t store[]` with
@@ -237,7 +271,7 @@ A mod is a folder in the project's `mpsde-mods/` (next to the `.mpsde` file; `mo
 the `.mpsde` changes it) with a `mod.toml` (which variables to read) and a `view.rhai` script
 that builds the screen from the values: stats, gauges, line plots over time, x/y plots, bit
 lamps, tables, maps and buttons. A mod is reloaded as soon as a file is saved. The **Mods** menu
-in the toolbar lists them with a checkbox each, so only the ones you want show, and makes new
+at the right of the tool tabs lists them with a checkbox each, so only the ones you want show, and makes new
 ones. A mod shows as a tab in the bottom panel or as its own window: **Pop out** and **Dock** in
 its header move it, and MPSDE remembers this per project. A hidden mod reads nothing from the
 target. Every value read on a halt or live sample is kept as history (5000 samples per value),
@@ -262,13 +296,15 @@ or copy the exact command from **Mods > Copy MCP setup command**. Details: [docs
   table (`readelf --debug-dump=decodedline`) and sets `Break *0xADDR`. A line without code
   moves to the next line that has code.
 - MDB has no enable/disable: disabling a breakpoint deletes it in MDB and enabling sets it
-  again. After Program all breakpoints are set again, because addresses may have moved.
+  again. After Debug programs the chip all breakpoints are set again, because addresses may have moved.
 - A hardware breakpoint stops one instruction after its address (skid).
 - `Print &var` and `x &var` do not work in MDB; symbol addresses come from `nm`.
 - Struct values come without field names (`{0x724E 0x646C ...}`): that is how MDB prints them.
   MPSDE names the fields itself from the ELF's debug info.
 - The PICkit's connect banner says `BLE version ... Query failed` even when all is well;
   connecting counts as done when MDB prints `Target device ... found.`
+- Some chips make MDB ask `Do you wish to continue?` while it connects or programs. MDB takes
+  everything already sent as the answer, the `echo` too, so MPSDE repeats the `echo` until it is answered.
 - When the target resets by itself (brown-out, watchdog, `reset` instruction) MDB stops at
   address 0x0. Read `RCON` in the Memory tab right then to see why.
 

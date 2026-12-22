@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub enum Out<T> {
     // console text: (line, kind)
@@ -119,6 +119,8 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+const REPEAT_ECHO: Duration = Duration::from_secs(1);
+
 struct Pending<T> {
     tag: T,
     cmd: String,
@@ -133,6 +135,10 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
     let mut pending: Option<Pending<T>> = None;
     let mut seq = 0u64;
     let mut idle = false;
+    // MDB asked "Do you wish to continue?": it takes everything already on stdin as the answer, our
+    // echo too, so the reply would never end. Repeat the echo until the marker arrives; the
+    // extra markers are skipped below.
+    let mut asked: Option<Instant> = None;
     let send = |o: Out<T>| {
         let _ = outbox.send(o);
         wake();
@@ -152,10 +158,21 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
                     send(Out::Exited);
                     return;
                 }
+                asked = None;
                 pending = Some(Pending { tag, cmd, marker: format!("/*{marker}*/"), lines: Vec::new(), loud });
             } else if !idle {
                 send(Out::Busy(None));
                 idle = true;
+            }
+        }
+
+        if let (Some(at), Some(p)) = (asked, pending.as_ref())
+            && at.elapsed() >= REPEAT_ECHO
+        {
+            asked = Some(Instant::now());
+            if writeln!(stdin, "echo {}", p.marker.trim_matches(['/', '*'])).and_then(|_| stdin.flush()).is_err() {
+                send(Out::Exited);
+                return;
             }
         }
 
@@ -204,6 +221,9 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
                     send(Out::Console(clean.to_string(), LineKind::Noise));
                     continue;
                 }
+                if asks_to_continue(clean) {
+                    asked = Some(Instant::now());
+                }
                 let fed = parser.feed(&line);
                 let loud = pending.as_ref().is_none_or(|p| p.loud) || fed.consumed;
                 if !clean.is_empty() && loud {
@@ -221,6 +241,11 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
     }
 }
 
+// "CAUTION: ... Do you wish to continue?" (PIC16 with a 5 V part), "... Invalid Device ID. ... Would you like to continue?"
+fn asks_to_continue(line: &str) -> bool {
+    line.ends_with("wish to continue?") || line.ends_with("like to continue?")
+}
+
 // JVM log chatter that MDB prints on stdout.
 fn is_noise(line: &str) -> bool {
     ["INFO:", "WARNING:", "SEVERE:", "["].iter().any(|p| line.starts_with(p)) || is_log_header(line)
@@ -229,4 +254,43 @@ fn is_noise(line: &str) -> bool {
 // "Nov 21, 2026 9:08:28 PM com.microchip.mplab..."
 fn is_log_header(line: &str) -> bool {
     line.split(' ').nth(1).is_some_and(|d| d.ends_with(',')) && (line.contains(" AM ") || line.contains(" PM "))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // A stand-in for MDB: Hwtool asks a question and takes all waiting input as the answer.
+    #[test]
+    fn a_question_that_eats_the_marker_does_not_hang_the_reply() {
+        let path = std::env::temp_dir().join(format!("mpsde-fake-mdb-{}.sh", std::process::id()));
+        let script = r#"#!/bin/sh
+while read -r cmd arg; do
+  case "$cmd" in
+    echo) echo ">/*$arg*/" ;;
+    Hwtool) echo "CAUTION: Check the device. Do you wish to continue?"; sleep 0.3; dd bs=4096 count=1 >/dev/null 2>&1; echo "Target device PIC16F18877 found." ;;
+    Quit) exit 0 ;;
+  esac
+done
+"#;
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = Session::start(&path, || {}).unwrap();
+        s.send("Hwtool pickit5", 1);
+        s.send("Step", 2);
+        let mut replies = Vec::new();
+        while replies.len() < 2 {
+            match s.from_worker.recv_timeout(Duration::from_secs(5)) {
+                Ok(Out::Reply { tag, lines, .. }) => replies.push((tag, lines)),
+                Ok(_) => {}
+                Err(e) => panic!("no reply: {e}"),
+            }
+        }
+        s.quit();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(replies[0].0, 1);
+        assert!(replies[0].1.iter().any(|l| l.contains("found.")));
+        assert_eq!(replies[1].0, 2);
+    }
 }

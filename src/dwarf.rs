@@ -162,14 +162,17 @@ impl Dwarf {
             }
             let ty = match d.tag.as_str() {
                 "DW_TAG_base_type" => {
+                    let name = d.name().unwrap_or_default();
                     let enc = match d.number("DW_AT_encoding").unwrap_or(7) {
                         4 => Enc::Float,
                         2 => Enc::Bool,
                         5 => Enc::Signed,
+                        // int8_t: a number with a sign, not text like a plain char
+                        6 if name == "signed char" => Enc::Signed,
                         6 | 8 => Enc::Char,
                         _ => Enc::Unsigned,
                     };
-                    Some(Ty::Base { name: d.name().unwrap_or_default(), size: d.number("DW_AT_byte_size").unwrap_or(2) as u32, enc })
+                    Some(Ty::Base { name, size: d.number("DW_AT_byte_size").unwrap_or(2) as u32, enc })
                 }
                 "DW_TAG_structure_type" | "DW_TAG_union_type" => {
                     let members = children[i]
@@ -785,4 +788,24 @@ pub fn parse_raw(text: &str) -> Raw {
     let mut it = tokens.into_iter().peekable();
     let mut all = list(&mut it);
     if all.len() == 1 { all.pop().unwrap() } else { Raw::List(all) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // XC8's int8_t (encoding 6, "signed char"), uint8_t (8) and GCC's plain char (6, "char")
+    #[test]
+    fn int8_keeps_its_sign_and_chars_stay_text() {
+        let die = |off: &str, name: &str, enc: u32| {
+            format!(" <1><{off}>: Abbrev Number: 6 (DW_TAG_base_type)\n    <1>   DW_AT_name        : {name}\n    <2>   DW_AT_byte_size   : 1\n    <3>   DW_AT_encoding    : {enc}\t(x)\n")
+        };
+        let dw = Dwarf::parse(&[die("a", "signed char", 6), die("b", "unsigned char", 8), die("c", "char", 6)].concat());
+        let val = |id: TypeId| dw.decode("v", id, &[0xFB], 0).val;
+        assert_eq!(val(0xa).show(false), "-5");
+        assert_eq!(val(0xa).num(), Some(-5.0));
+        assert_eq!(val(0xb).num(), Some(251.0));
+        assert!(matches!(val(0xc), Val::Char(0xFB, 1)));
+        assert_eq!(edit_kind(&dw.types[&0xa]), Some(EditKind::Int { signed: true }));
+    }
 }
