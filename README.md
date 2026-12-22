@@ -128,6 +128,10 @@ writes the unified hex MPLAB X puts next to the ELF (`*.production.unified.hex`)
 than the ELF, or the file you name as `image`. **Debug** always loads the ELF, since MDB has no symbols
 with a hex.
 
+**No build yet (experimental):** Settings > Project > Build > *Create a minimal build* writes a `main.c`
+and fills in one compiler command. That is all a chip needs: the startup code, the linker script and
+the registers come from the compiler and the device pack. It sets no clock, pins or configuration bits.
+
 **XC8 debug builds:** XC8 leaves no mark of a debug build in the ELF, so add
 `defines = ["__DEBUG"]` under `[build]` when you debug a debug build; otherwise MPSDE greys the
 `#ifdef __DEBUG` code as if it were left out.

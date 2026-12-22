@@ -386,6 +386,22 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         let w = ui.available_width();
         ui.add(widgets::mono_field(&mut draft.build.command, "./build.sh debug", w)).on_hover_text("Runs in the project's folder");
     });
+    // experimental: a main.c and a command that builds it, for a project without a build
+    if draft.build.command.trim().is_empty() && draft.pic == cfg.file.pic && cfg.family.is_some() && cfg.pack.is_some() {
+        row(ui, "", |ui| {
+            let id = egui::Id::unique("starter-error");
+            if Btn::new("Create a minimal build").line().show(ui).on_hover_text("Writes main.c next to the project file, if there is no C file yet, and fills in the command and the ELF. Then press Save and Build.").clicked() {
+                let made = crate::starter::create(cfg);
+                if let Ok(command) = &made {
+                    draft.build.command = command.clone();
+                    draft.build.elf = crate::starter::ELF.into();
+                }
+                ui.data_mut(|m| m.insert_temp(id, made.err().unwrap_or_default()));
+            }
+            let error = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_default();
+            ui.label(widgets::small(if error.is_empty() { "main.c and one command, experimental".into() } else { error }));
+        });
+    }
     row(ui, "ELF", |ui| path_field(ui, &mut draft.build.elf, &cfg.dir, false));
     row(ui, "Program with", |ui| opt_path_field(ui, &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
     hint(ui, "For firmware built from two projects (bootloader and application, secure and non-secure): the combined hex. Debug still loads the ELF.");
