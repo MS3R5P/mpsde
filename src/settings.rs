@@ -143,6 +143,9 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        if cfg!(test) {
+            return Ok(()); // a test must not write the user's settings
+        }
         let f = Self::file().ok_or("HOME is not set")?;
         if let Some(d) = f.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;

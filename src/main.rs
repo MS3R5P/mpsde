@@ -3,6 +3,7 @@ mod app;
 mod check;
 mod cond;
 mod device;
+mod dialog;
 mod dwarf;
 mod elf;
 mod family;

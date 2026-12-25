@@ -1,5 +1,6 @@
 // The window: the open project (if any), the welcome page, the settings page and the shortcuts.
 
+use crate::dialog;
 use crate::palette::Mode;
 use crate::app::{App, Request, Target};
 use crate::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -27,6 +28,15 @@ pub struct Gui {
     error: Option<String>,
     // tool calls from AI sessions (`mpsde mcp`)
     bridge: Option<crate::mcp::Bridge>,
+}
+
+// the dialogs' ids
+fn open_id() -> egui::Id {
+    egui::Id::unique("open-project")
+}
+
+fn new_id() -> egui::Id {
+    egui::Id::unique("new-project")
 }
 
 impl Gui {
@@ -85,20 +95,20 @@ impl Gui {
     }
 
     pub fn open_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new().set_title("Open MPSDE project").add_filter("MPSDE project", &[project::EXTENSION]);
+        let mut d = rfd::AsyncFileDialog::new().set_title("Open MPSDE project").add_filter("MPSDE project", &[project::EXTENSION]);
         if let Some(dir) = self.app.as_ref().map(|a| a.cfg.dir.clone()) {
             d = d.set_directory(dir);
         }
-        if let Some(p) = d.pick_file() {
-            self.open_project(&p);
-        }
+        dialog::open(&self.ctx, open_id(), dialog::Kind::File, d);
+    }
+
+    pub fn new_project_dialog(&mut self) {
+        let d = rfd::AsyncFileDialog::new().set_title("New MPSDE project").set_file_name("project.mpsde").add_filter("MPSDE project", &[project::EXTENSION]);
+        dialog::open(&self.ctx, new_id(), dialog::Kind::Save, d);
     }
 
     // Every project needs its own .mpsde file: make one with defaults and edit it in Settings.
-    pub fn new_project_dialog(&mut self) {
-        let Some(mut p) = rfd::FileDialog::new().set_title("New MPSDE project").set_file_name("project.mpsde").add_filter("MPSDE project", &[project::EXTENSION]).save_file() else {
-            return;
-        };
+    fn new_project(&mut self, mut p: PathBuf) {
         if p.extension().and_then(|x| x.to_str()) != Some(project::EXTENSION) {
             p.set_extension(project::EXTENSION);
         }
@@ -332,6 +342,12 @@ impl Gui {
                 ui.ctx().memory_mut(|m| m.request_focus(id));
             }
         }
+        if let Some(p) = dialog::picked(&self.ctx, open_id()) {
+            self.open_project(&p);
+        }
+        if let Some(p) = dialog::picked(&self.ctx, new_id()) {
+            self.new_project(p);
+        }
         self.handle_keys(ui);
         match &mut self.app {
             Some(app) => app.draw(ui),
@@ -370,5 +386,48 @@ impl Gui {
                 egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(g: &mut Gui) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 950.0))), focused: true, ..Default::default() };
+        g.ctx.clone().run_ui(input, |ui| g.show(ui)).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn what_the_file_dialogs_return_is_used_by_a_later_frame() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-dialogs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.mpsde");
+        ProjectFile::new("first").save(&first).unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::sync(&ctx);
+        let app = App::new(Config::load(&first).unwrap(), ctx.clone());
+        let mut g = Gui::bare(ctx.clone(), app);
+        frame(&mut g);
+        // New project: the file is made, opened and shown in Settings
+        dialog::choose(&ctx, new_id(), dir.join("second.txt"));
+        frame(&mut g);
+        let second = dir.join("second.mpsde");
+        assert!(second.is_file() && g.error.is_none(), "{:?}", g.error);
+        assert_eq!((g.app.as_ref().unwrap().cfg.name.as_str(), g.page.open), ("second", true));
+        // Browse in Settings: into its own field only, relative to the project
+        frame(&mut g);
+        dialog::choose(&ctx, crate::settings_page::browse_id("elf", &dir), dir.join("build/app.elf"));
+        frame(&mut g);
+        let b = &g.page.draft.as_ref().unwrap().build;
+        assert_eq!((b.elf.as_str(), b.source_root.as_str(), &b.image), ("build/app.elf", ProjectFile::new("").build.source_root.as_str(), &None));
+        // Open project, and each choice counts once
+        dialog::choose(&ctx, open_id(), first);
+        frame(&mut g);
+        assert_eq!(g.app.as_ref().unwrap().cfg.name, "first");
+        assert!(dialog::picked(&ctx, open_id()).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,5 +1,6 @@
 // The settings page: the theme and keyboard shortcuts, and the open project's .mpsde file.
 
+use crate::dialog;
 use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use crate::gui::{Gui, short_home};
 use crate::icons::{self, Icon};
@@ -410,9 +411,9 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
             ui.label(widgets::small(if error.is_empty() { "main.c and one command, experimental".into() } else { error }));
         });
     }
-    row(ui, "ELF", |ui| path_field(ui, &mut draft.build.elf, &cfg.dir, false));
+    row(ui, "ELF", |ui| path_field(ui, "elf", &mut draft.build.elf, &cfg.dir, false));
     let by_default = draft.build.builds_by_default();
-    row(ui, "Program with", |ui| opt_path_field(ui, &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
+    row(ui, "Program with", |ui| opt_path_field(ui, "image", &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
     if by_default && !draft.build.builds_by_default() {
         // an ELF was just chosen to be programmed as it is
         draft.build.build_before_program = None;
@@ -431,7 +432,7 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         };
         ui.label(widgets::small(note));
     });
-    row(ui, "Source root", |ui| path_field(ui, &mut draft.build.source_root, &cfg.dir, true));
+    row(ui, "Source root", |ui| path_field(ui, "source-root", &mut draft.build.source_root, &cfg.dir, true));
     hint(ui, "The source root is the folder the compiler ran in. The Files list shows it.");
 
     section(ui, "More MDB options", true);
@@ -479,7 +480,7 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
             }
         });
         if let Some(s) = &mut draft.syslog {
-            row(ui, "Header", |ui| path_field(ui, &mut s.header, &cfg.dir, false));
+            row(ui, "Header", |ui| path_field(ui, "log-header", &mut s.header, &cfg.dir, false));
             row(ui, "Module enum", |ui| {
                 ui.add(widgets::mono_field(&mut s.module_enum, "", 260.0));
             });
@@ -562,27 +563,35 @@ fn fold(ui: &mut Ui, name: &str, note: &str, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn path_field(ui: &mut Ui, value: &mut String, dir: &Path, folder: bool) {
+// The Browse button of a path field, and what was chosen with it. `name` tells the fields apart.
+fn browse(ui: &mut Ui, name: &str, dir: &Path, folder: bool) -> Option<String> {
+    let id = browse_id(name, dir);
+    if Btn::new("Browse…").line().show(ui).clicked() {
+        let kind = if folder { dialog::Kind::Folder } else { dialog::Kind::File };
+        dialog::open(ui.ctx(), id, kind, rfd::AsyncFileDialog::new().set_directory(dir));
+    }
+    dialog::picked(ui.ctx(), id).map(|p| project::relative_to(dir, &p))
+}
+
+pub fn browse_id(name: &str, dir: &Path) -> egui::Id {
+    egui::Id::unique(("browse", name, dir))
+}
+
+fn path_field(ui: &mut Ui, name: &str, value: &mut String, dir: &Path, folder: bool) {
     let w = ui.available_width() - 86.0;
     ui.add(widgets::mono_field(value, "", w));
-    if Btn::new("Browse…").line().show(ui).clicked() {
-        let d = rfd::FileDialog::new().set_directory(dir);
-        let picked = if folder { d.pick_folder() } else { d.pick_file() };
-        if let Some(p) = picked {
-            *value = project::relative_to(dir, &p);
-        }
+    if let Some(p) = browse(ui, name, dir, folder) {
+        *value = p;
     }
 }
 
 // A file that may be left empty (then `found` is used).
-fn opt_path_field(ui: &mut Ui, value: &mut Option<String>, dir: &Path, found: &str) {
+fn opt_path_field(ui: &mut Ui, name: &str, value: &mut Option<String>, dir: &Path, found: &str) {
     let mut text = value.clone().unwrap_or_default();
     let w = ui.available_width() - 86.0;
     ui.add(widgets::mono_field(&mut text, found, w));
-    if Btn::new("Browse…").line().show(ui).clicked()
-        && let Some(p) = rfd::FileDialog::new().set_directory(dir).pick_file()
-    {
-        text = project::relative_to(dir, &p);
+    if let Some(p) = browse(ui, name, dir, false) {
+        text = p;
     }
     *value = (!text.trim().is_empty()).then_some(text);
 }
