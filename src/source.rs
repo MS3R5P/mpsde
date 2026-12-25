@@ -12,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 // Quiet time after the last key press before the copy is written and #if branches are worked out.
 const SETTLE: Duration = Duration::from_millis(600);
 
+// A longer file is previewed only up to here.
+const PEEK: u64 = 512 * 1024;
+
 // A file's text as edited, and what is needed to write it back the way it was.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Buffer {
@@ -103,12 +106,16 @@ pub struct SourceView {
     pub menu_var: Option<(usize, usize, String)>,
     pub cursor: Option<u32>,
     pub scroll_to: Option<u32>,
+    // bring the cursor's line into view: it was moved by a command, not by typing
+    pub follow: bool,
     pub error: Option<String>,
     pub modified: Option<SystemTime>,
     // lines in #if branches the compiler leaves out (greyed), worked out in the background
     pub inactive: Vec<bool>,
     pub cond_wanted: bool,
     pub cond_error: Option<String>,
+    // files opened before, the last one first
+    pub opened: Vec<PathBuf>,
     // other files with unsaved changes
     others: BTreeMap<PathBuf, Buffer>,
     // where the copy of unsaved changes goes
@@ -129,11 +136,13 @@ impl Default for SourceView {
             menu_var: None,
             cursor: None,
             scroll_to: None,
+            follow: false,
             error: None,
             modified: None,
             inactive: Vec::new(),
             cond_wanted: false,
             cond_error: None,
+            opened: Vec::new(),
             others: BTreeMap::new(),
             backup: None,
             edited: None,
@@ -149,6 +158,9 @@ impl SourceView {
             return;
         }
         self.set_aside();
+        self.opened.retain(|p| p != path);
+        self.opened.insert(0, path.to_path_buf());
+        self.opened.truncate(50);
         self.path = Some(path.to_path_buf());
         self.cursor = None;
         self.menu_var = None;
@@ -162,6 +174,27 @@ impl SourceView {
             }
             None => self.load(),
         }
+    }
+
+    // A file's text without opening it, as it would open: with its unsaved changes. True when it is
+    // only the beginning of a very long one.
+    pub fn peek(&self, p: &Path) -> Result<(String, bool), String> {
+        if self.path.as_deref() == Some(p) && self.error.is_none() {
+            return Ok((self.buf.text.clone(), false));
+        }
+        if let Some(b) = self.others.get(p) {
+            return Ok((b.text.clone(), false));
+        }
+        if std::fs::metadata(p).map_err(|e| e.to_string())?.len() <= PEEK {
+            return Buffer::read(p).map(|b| (b.text, false));
+        }
+        let mut start = Vec::new();
+        let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(f, PEEK), &mut start).map_err(|e| e.to_string())?;
+        if start.contains(&0) {
+            return Err("a binary file, not shown".into());
+        }
+        Ok((String::from_utf8_lossy(&start).replace("\r\n", "\n"), true))
     }
 
     // Keep the open file's unsaved changes while another file is shown.
@@ -277,6 +310,7 @@ impl SourceView {
             *p = to(p);
             self.cond_wanted = true;
         }
+        self.opened.iter_mut().for_each(|p| *p = to(p));
         self.others = std::mem::take(&mut self.others).into_iter().map(|(p, b)| (to(&p), b)).collect();
         self.write_backup();
     }
@@ -389,6 +423,20 @@ pub fn shift_lines(text: &str, from: usize, to: usize, out: bool) -> (String, us
     (lines.join("\n"), a, b.max(a))
 }
 
+// Copy the lines of the selection (character positions) above or below themselves. The selection
+// comes back on the copy the arrow points to, so that pressing again goes on the same way.
+pub fn duplicate_lines(text: &str, from: usize, to: usize, up: bool) -> (String, usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    // a selection that ends at the start of a line does not take that line
+    let last = if to > from && chars[to - 1] == '\n' { to - 1 } else { to };
+    let start = chars[..from].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+    let end = chars[last..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| last + i);
+    let copy = &chars[start..end];
+    let out = chars[..end].iter().chain(&['\n']).chain(copy).chain(&chars[end..]).collect();
+    let moved = if up { 0 } else { copy.len() + 1 };
+    (out, from + moved, to + moved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +540,31 @@ mod tests {
     }
 
     #[test]
+    fn a_peek_shows_unsaved_changes_and_opens_nothing() {
+        let d = dir("peek");
+        let at = |n: &str, t: &[u8]| {
+            std::fs::write(d.join(n), t).unwrap();
+            d.join(n)
+        };
+        let (a, b) = (at("a.c", b"a\r\nb\r\n"), at("b.c", b"b\n"));
+        let (bin, long) = (at("x.elf", b"\x7fELF\0"), at("long.c", "line č\n".repeat(100_000).as_bytes()));
+        let mut s = SourceView::default();
+        assert_eq!(s.peek(&a).unwrap(), ("a\nb\n".into(), false));
+        assert!(s.path.is_none());
+        s.open(&a);
+        edit(&mut s, "changed\n");
+        assert_eq!(s.peek(&a).unwrap().0, "changed\n");
+        s.open(&b);
+        assert_eq!(s.peek(&a).unwrap().0, "changed\n");
+        assert_eq!(s.opened, [b, a]);
+        assert!(s.peek(&bin).unwrap_err().contains("binary"));
+        let (text, cut) = s.peek(&long).unwrap();
+        assert!(cut && text.starts_with("line č\n") && text.len() <= PEEK as usize + 4);
+        assert!(s.peek(&d.join("gone.c")).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn enter_and_tab_follow_the_indentation() {
         assert_eq!(new_line("    a;", 6), "\n    ");
         assert_eq!(new_line("if (x) {", 8), "\n    ");
@@ -502,5 +575,19 @@ mod tests {
         assert_eq!(shift_lines("    a\n    b\n\nc\n", 0, 12, true), (t.into(), 0, 4));
         assert_eq!(shift_lines("\ta\n  b", 1, 6, true), ("a\nb".into(), 0, 3));
         assert_eq!(shift_lines("ab\ncd", 1, 4, false), ("    ab\n    cd".into(), 5, 12));
+    }
+
+    #[test]
+    fn lines_are_duplicated_up_and_down() {
+        let t = "ab\ncdé\n\nx";
+        assert_eq!(duplicate_lines(t, 4, 4, false), ("ab\ncdé\ncdé\n\nx".into(), 8, 8));
+        assert_eq!(duplicate_lines(t, 4, 4, true), ("ab\ncdé\ncdé\n\nx".into(), 4, 4));
+        // the last line, an empty one, and nothing at all
+        assert_eq!(duplicate_lines(t, 9, 9, false), ("ab\ncdé\n\nx\nx".into(), 11, 11));
+        assert_eq!(duplicate_lines(t, 7, 7, false), ("ab\ncdé\n\n\nx".into(), 8, 8));
+        assert_eq!(duplicate_lines("", 0, 0, false), ("\n".into(), 1, 1));
+        // two lines; the same when the selection ends at the start of the next one
+        assert_eq!(duplicate_lines(t, 1, 5, false), ("ab\ncdé\nab\ncdé\n\nx".into(), 8, 12));
+        assert_eq!(duplicate_lines(t, 0, 7, false), ("ab\ncdé\nab\ncdé\n\nx".into(), 7, 14));
     }
 }

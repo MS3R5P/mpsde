@@ -12,8 +12,10 @@ voltage = 3.3                 # volts, only used when power_target = true
 
 [build]
 command = ""                  # e.g. "make debug" or "./build.sh debug"; runs in this file's folder
+# clean = "rm -rf build"      # what Clean and build runs first; found by itself for make and cmake
 elf = ""                      # e.g. "build/debug/app.elf"
 # image = "build/all.hex"     # what Program writes when the ELF is not everything (two projects)
+# build_before_program = false  # Program writes the last build instead of building first
 source_root = "."             # the folder the compiler ran in
 # defines = ["MY_FLAG=1"]     # -D macros of the build, for greying inactive #if branches
                               # (XC8 debug builds: add "__DEBUG", XC8 leaves no mark of it in the ELF)

@@ -97,8 +97,10 @@ voltage = 3.3            # volts, only used when power_target = true
 
 [build]
 command = "make debug"              # runs in the project file's folder; output in the Build tab
+# clean = "rm -rf build"            # what Clean and build runs first; found by itself for make and cmake
 elf = "build/debug/app.elf"
 # image = "build/all.hex"           # optional: what Program writes when the ELF is not everything
+# build_before_program = false      # Program builds first; by itself off without a command or with an ELF as image
 source_root = "."                   # folder the compiler ran in; the Files tree shows it
 defines = ["MY_FEATURE=1"]          # optional: -D macros of the build (for greying #if branches)
 
@@ -156,8 +158,8 @@ byte and reads them back, reads memory and `PORTA`, and resets. It needs MDB and
 pack (MDB reads its own pack folder; it did not accept symlinked pack folders when tested).
 
 Power: connecting always sends `set poweroptions.powerenable false` unless `power_target` is on;
-then it sends `set voltagevalue <V>` and `set poweroptions.powerenable true`. The toolbar shows a
-red label while the probe powers the target. Power keys are never taken from `[mdb_options]`.
+then it sends `set voltagevalue <V>` and `set poweroptions.powerenable true`. The bottom right corner
+says in red when the probe powers the target. Power keys are never taken from `[mdb_options]`.
 MDB does not check option names: a mistyped key is ignored silently. Saving the project in
 Settings rewrites the file without comments.
 
@@ -172,11 +174,17 @@ hung MDB at once) in its menu.
 **Debug** builds (if there is a build command), connects if needed, programs and runs; each
 step starts only when the one before succeeded.
 
+The arrow beside **Build**, **Program** and **Debug** does the same after a clean, so everything is built
+again. The clean command follows a `make` or `cmake --build` command by itself (`make debug` becomes
+`make clean`). For anything else, such as a script, set it in **Settings > Project > Clean command**.
+
 **Program** and **Debug** leave different things on the chip:
 
-- **Program** writes the firmware to stay. It connects to the probe as a plain programmer, writes
-  the ELF from the last build and disconnects; the chip then runs on its own, also after you unplug
-  the probe. It starts right after programming. There is no halting or stepping. An open debug session is closed first. (Not with the simulator.)
+- **Program** writes the firmware to stay. It builds, connects to the probe as a plain programmer,
+  writes the ELF and disconnects; a failed build programs nothing. Untick *Always build on Program* in
+  **Settings > Project** to write the last build instead. It is off by itself when there is no build
+  command, or when you choose an ELF under *Program with*: that file is written as it is.
+  The chip then runs on its own, also after you unplug the probe. It starts right after programming. There is no halting or stepping. An open debug session is closed first. (Not with the simulator.)
 - **Debug** programs a debug image: Halt, stepping, breakpoints and watches work, but the firmware
   only runs with the probe connected. Click **Program** when you are done debugging.
 
@@ -200,12 +208,72 @@ warning, and blue is only focus, links and the selected row.
 | Save file | Cmd+S |
 | Run / Halt | F5 / ⇧F5 |
 | Step into / Step over | F11 / F10 |
+| Quick menu | Cmd+Shift+P |
+| Find file | Cmd+P |
+| Duplicate line up / down | Ctrl+Shift+Up / Ctrl+Shift+Down |
 | Program, Reset, Run to cursor | none |
+
+macOS can keep Ctrl with an arrow key for Mission Control. If a line is not duplicated, switch that off
+in System Settings > Keyboard > Keyboard Shortcuts > Mission Control, or record other keys in MPSDE.
 
 Change them in **Settings > General**: type `Cmd+Shift+B` or `Cmd+K O`, or click
 *Record* and press the keys. They are saved with the look and the recent projects in `settings.toml` in
 MPSDE's settings folder: `~/.config/mpsde/` on Linux, `~/Library/Application Support/mpsde/`
 on macOS.
+
+### Quick menu
+
+**Cmd+Shift+P**, or the magnifying glass, opens one field with every command below it. Type a few
+letters, pick with the arrow keys, Enter. What is not possible now is grey and says why. Some commands
+go on to a list: *New watch* (the firmware's variables, or any expression you type), *Open file*, *Git
+switch branch*, *Git switch worktree* and *Git add*. Esc goes back.
+
+*Terminal* opens your own shell in the project's folder. It goes on running while the menu is closed,
+until you type `exit`, open another project or quit. `terminal >> make size` in the field, or just
+`>> make size`, runs that command in it. Right-click it to copy or clear; Esc goes back, except in a
+full-screen program such as `less` or `vim`, which gets the Esc itself.
+
+*Git add* lists the changed files, each with a tick box: **Space** ticks, **Enter** adds. The first row
+has *Select all*, *Deselect all* and the button that adds. Files that are added already are ticked:
+untick one to take it out of the next commit again. Nothing happens in git before Enter. **Cmd+Enter**
+adds and goes on to the commit. A conflict is only added when you tick it yourself, since that tells
+git it is solved.
+
+*Git commit* opens a window for the message, with the files that are about to be committed below it.
+**Cmd+Enter** commits. Esc keeps what you typed for the next time. *Git push* and *Git pull* run at
+once; the first push of a branch makes it on the remote. They use your own git settings and keys, and
+cannot ask for a password: when git needs one, a message says so.
+
+### Find a file
+
+**Cmd+P** lists the project's files at the left and shows the picked one at the right, before you open it.
+Type part of a name or a path (`motor.c`, `tests/mo`). Under each name is its path from the source root,
+which tells two files of the same name apart. The arrow keys or a click pick a file, Page Up and Page Down
+or the mouse scroll the preview, Enter or a double click opens it. With nothing typed, the files you had
+open last come first, so Cmd+P and Enter goes back to the one before. Unsaved changes are in the preview.
+
+### Git
+
+When the source root is in a git repository, two menus in the toolbar show the **worktree** and the
+**branch**. Another branch is checked out in place (`git switch`; a remote's branch gets one here that
+follows it). MPSDE does not do it with unsaved files or during a build, and git itself refuses when
+changes would be lost. Another worktree opens the same project file there; if it has none, because
+project files are often ignored, MPSDE offers to copy this one.
+
+The column at the left edge of the files is each file's state against the last commit:
+
+| | |
+|---|---|
+| U | unchanged |
+| N | new |
+| E | edited |
+| D | deleted (still listed, struck through) |
+| ! | conflict |
+
+A letter in a filled box is added for the next commit, in an outlined one added and then changed again.
+Ignored files have none, and a dot marks a folder with a change in it. Right-click a file to add it or
+take it out. MPSDE runs your own `git` and reads the state every two seconds. It never fetches on its own,
+so how far a branch is behind is as of the last pull or fetch.
 
 ### Panes
 
@@ -224,7 +292,7 @@ lines between them to resize.
   onto a folder to move them; nothing is ever replaced. `#include` lines, makefiles and the project
   file are not changed. A dot marks files with unsaved changes.
 - **Source**: an editor (**Cmd+S** saves; Enter keeps the indentation, Tab and Shift+Tab move the
-  selected lines, Cmd+Z undoes). **Build** and **Debug** save all changed files first. A file keeps its tabs, line ends and encoding.
+  selected lines, Ctrl+Shift+Up and Down duplicate them, Cmd+Z undoes). **Build**, **Program** and **Debug** save all changed files first. A file keeps its tabs, line ends and encoding.
   Unsaved changes stay when you open another file, and come back after you quit. If the file also changed on
   disk, MPSDE keeps your version and asks: *Overwrite* or *Reload*. It has C syntax colors after MPLAB X (bold blue keywords, green
   preprocessor, grey comments, orange strings, purple macros and SFR names). Code in an `#if` /
@@ -254,10 +322,12 @@ lines between them to resize.
   `Print`. Structs and arrays fold open as a tree. Values that changed since the last read are
   amber with a dot. Each value has its own format menu: dec, hex, char or bool (enums also
   by name), with a preview of the value in each.
-  **Double-click a value to change it** (target halted): it is written with `write /r`; a byte
-  or a bitfield is read first so the rest of its data word stays as it was. You can type the
-  value in any format (`2500`, `0x9C4`, `'$'`, `true`). Values on the stack (plain locals)
-  cannot be changed, only globals and statics.
+  **Click a value to change it** (target halted; also in Locals): type the new one and press Enter, or
+  pick an enum's name or true and false from the list. It is written with `write /r`; a byte or a
+  bitfield is read first so the rest of its data word stays as it was. Any format works (`2500`,
+  `0x9C4`, `0b101`, `'$'`, `true`). Globals and statics can always be changed. Plain locals live on the
+  stack or in a register: on PIC24 and dsPIC those of the top function can be changed too, once MPSDE
+  has found the memory that holds the value MDB shows. When it cannot, clicking says why.
   **Live**: each top-level watch has a dot, filled green when it is live; a struct is live as a
   whole, with all its fields. Marking a watch live turns the *Live* switch on (the switch pauses all live watches);
   then the live watches are read every 500 ms while the target
@@ -266,7 +336,8 @@ lines between them to resize.
   while it runs. Right-click a watch to remove it.
 - **Console**: every command and reply; type any MDB command. JVM log lines are hidden
   unless you tick the box.
-  Click in the text, then Cmd+A and Cmd+C copy all of it; the same in **Build**.
+  Click in the text, then Cmd+A and Cmd+C copy all of it, or right-click for *Select all*, *Copy all* and
+  *Clear*; the same in **Build**.
 - **Memory**: an address, an ELF symbol or an SFR name (`RCON`, `0xF80`, `uptime_ms`);
   data memory in the chip's word size (8, 16 or 32 bits), or on PIC24/dsPIC program memory as
   24-bit words. Re-read on every halt.

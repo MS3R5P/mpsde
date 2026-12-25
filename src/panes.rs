@@ -2,11 +2,12 @@
 // Left: files and breakpoints (where). Right: call stack, locals and watches (what).
 // Middle: the source, with the tools below it.
 
-use crate::app::{App, BottomTab, BpState, Chain, Notice, Request, Target, Watch, Where};
+use crate::app::{App, BottomTab, BpState, Chain, Notice, Offer, Request, Target, Watch, Where};
 use crate::files::{self, Dir};
+use crate::git::{Change, Kind, Repo, Staged};
 use crate::mods;
 use crate::source;
-use crate::dwarf::{Edit, Fmt, Node, Val};
+use crate::dwarf::{self, Edit, EditKind, Fmt, Node, Val};
 use crate::icons::{self, Icon};
 use crate::syntax::{self, Span};
 use crate::theme;
@@ -114,25 +115,40 @@ impl App {
                 }
             });
             widgets::vsep(ui, 20.0);
-            let flashing = self.chain.is_some_and(Chain::flashing);
+            let flashing = self.chain.is_some_and(Chain::programs);
             let can_build = !self.build.running && !flashing && !self.cfg.build_command.is_empty();
             let tip = if self.cfg.build_command.is_empty() { "Set a build command in Settings > Project".to_string() } else { format!("Build{}", self.hint(Action::Build)) };
-            if Btn::new("Build").icon(Icon::Build).busy(self.build.running && self.chain.is_none()).enabled(can_build).show(ui).on_hover_text(tip).clicked() {
+            let can_clean = self.can_clean();
+            let (b, more) = Btn::new("Build").icon(Icon::Build).busy(self.build.running && self.chain.is_none()).enabled(can_build).split(ui, can_build, "More ways to build");
+            if b.on_hover_text(tip).clicked() {
                 self.start_build();
+            }
+            if self.clean_menu(&more, "Clean and build", can_clean) {
+                self.start_build_with(true);
             }
             let tip = if self.cfg.tool == "sim" {
                 "The simulator has no chip to program: use Debug".to_string()
             } else {
-                format!("Write the firmware to the chip to stay: it runs without the probe. No halting or stepping; for that use Debug{}", self.hint(Action::Program))
+                let first = if self.cfg.file.build.builds_first() { "Build, then write" } else { "Write" };
+                format!("{first} the firmware to the chip to stay: it runs without the probe. No halting or stepping; for that use Debug{}", self.hint(Action::Program))
             };
-            if Btn::new("Program").icon(Icon::Program).busy(flashing).enabled(self.can_program()).show(ui).on_hover_text(tip).clicked() {
+            let can = self.can_program();
+            let (b, more) = Btn::new("Program").icon(Icon::Program).busy(flashing).enabled(can).split(ui, can, "More ways to program");
+            if b.on_hover_text(tip).clicked() {
                 self.program();
+            }
+            if self.clean_menu(&more, "Clean, build and program", can_clean) {
+                self.program_with(true);
             }
             ui.add_space(4.0);
             let can_debug = self.chain.is_none() && !self.build.running && target != Target::Connecting;
             let tip = format!("Build, connect, program for debugging and run, with Halt, stepping and breakpoints. The chip needs the probe: use Program for firmware that stays{}", self.hint(Action::Debug));
-            if Btn::new("Debug").icon(Icon::Debug).ink().busy(self.chain.is_some() && !flashing).enabled(can_debug).show(ui).on_hover_text(tip).clicked() {
+            let (b, more) = Btn::new("Debug").icon(Icon::Debug).ink().busy(self.chain.is_some() && !flashing).enabled(can_debug).split(ui, can_debug, "More ways to debug");
+            if b.on_hover_text(tip).clicked() {
                 self.debug();
+            }
+            if self.clean_menu(&more, "Clean, build and debug", can_clean) {
+                self.debug_with(true);
             }
             ui.add_space(14.0);
             Frame::new().fill(c.panel).stroke(Stroke::new(1.0, c.line2)).corner_radius(8.0).inner_margin(Margin::symmetric(2, 1)).show(ui, |ui| self.run_controls(ui, halted, running));
@@ -142,22 +158,52 @@ impl App {
                 if Btn::icon_only(Icon::Settings, "Settings").quiet().show(ui).on_hover_text(format!("Settings{}", self.hint(Action::Settings))).clicked() {
                     self.request = Some(Request::Settings);
                 }
+                if Btn::icon_only(Icon::Search, "Quick menu").quiet().show(ui).on_hover_text(format!("Quick menu: every command, files, branches{}", self.hint(Action::QuickMenu))).clicked() {
+                    self.request = Some(Request::Menu(crate::palette::Mode::Commands));
+                }
                 self.target_button(ui, target);
-                if self.cfg.power_target {
-                    widgets::power_label(ui, &format!("{} powers the target at {} V", self.cfg.tool, self.cfg.voltage));
+                // what is left between the run controls and Connect
+                if let Some(repo) = self.git.repo.clone() {
+                    let room = ui.available_width() - 28.0;
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(14.0);
+                        self.git_menus(ui, &repo, room);
+                    });
                 }
             });
         });
     }
 
+    // The menu of Build, Program or Debug: the same after a clean. True when it was picked.
+    fn clean_menu(&mut self, r: &egui::Response, name: &str, can: bool) -> bool {
+        let mut go = false;
+        egui::Popup::menu(r).show(|ui| {
+            let clean = self.cfg.file.build.clean_command().unwrap_or_default();
+            go = ui.add_enabled(can, egui::Button::new(name)).on_hover_text(format!("Runs {clean} first")).clicked();
+            if !can && ui.button("Set the clean command…").on_hover_text("MPSDE knows it by itself only for make and cmake").clicked() {
+                self.request = Some(Request::ProjectSettings);
+            }
+        });
+        go
+    }
+
     // The message in the corner, until it is closed or no longer true.
     fn notice(&mut self, ui: &Ui) {
+        if let Some(m) = &self.message {
+            let action = m.offer.as_ref().map(|o| match o {
+                Offer::CopyProject(_) => "Copy it and open",
+            });
+            let (act, close) = corner(ui, &m.title, &m.text, action, true);
+            if let Some(o) = self.message.take_if(|_| act || close).and_then(|m| m.offer).filter(|_| act) {
+                self.accept(o);
+            }
+            return;
+        }
         let Some(n) = self.notice else { return };
         if !self.too_many() {
             self.notice = None;
             return;
         }
-        let c = theme::c();
         let count = self.hw_bps.unwrap_or(0);
         let chip = format!("This chip has {count} hardware breakpoint{}", if count == 1 { "" } else { "s" });
         let (title, text, action) = match n {
@@ -166,23 +212,7 @@ impl App {
             Notice::NewSession => ("Software breakpoints are on", "They start with a new debug session: press Debug. That programs the chip again and restarts the firmware.".to_string(), Some("Debug")),
         };
         let can_debug = self.chain.is_none() && !self.build.running && self.target != Target::Connecting;
-        let (mut act, mut close) = (false, false);
-        egui::Area::new(Id::unique("mpsde-notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, [-12.0, -(theme::STATUS_H + 12.0)]).show(ui.ctx(), |ui| {
-            Frame::popup(ui.style()).fill(c.win).stroke(Stroke::new(1.0, c.line2)).corner_radius(10.0).inner_margin(Margin::same(14)).show(ui, |ui| {
-                ui.set_width(330.0);
-                ui.label(RichText::new(title).color(c.tx).strong());
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap());
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if let Some(a) = action {
-                        act = Btn::new(a).ink().enabled(n == Notice::TooMany || can_debug).show(ui).clicked();
-                    }
-                    close = Btn::new("Close").line().show(ui).clicked();
-                });
-            });
-        });
+        let (act, close) = corner(ui, title, &text, action, n == Notice::TooMany || can_debug);
         if close {
             self.notice = None;
         } else if act {
@@ -275,10 +305,15 @@ impl App {
                         Chain::Build => 0,
                         Chain::Connect => 1,
                         Chain::Program => 2,
-                        Chain::FlashConnect => 0,
-                        Chain::Flash => 1,
+                        Chain::FlashBuild => 0,
+                        Chain::FlashConnect => self.built_first as usize,
+                        Chain::Flash => 1 + self.built_first as usize,
                     };
-                    let steps: &[&str] = if chain.flashing() { &["Connect", "Program"] } else { &["Build", "Connect", "Program", "Run"] };
+                    let steps: &[&str] = match (chain.programs(), self.built_first) {
+                        (false, _) => &["Build", "Connect", "Program", "Run"],
+                        (true, true) => &["Build", "Connect", "Program"],
+                        (true, false) => &["Connect", "Program"],
+                    };
                     for (i, step) in steps.iter().enumerate() {
                         let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
                         if i == now {
@@ -338,6 +373,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut rescan = false;
         ui.add_space(2.0);
+        let repo = self.git.repo.clone();
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
         let mut top = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min + vec2(12.0, 0.0), row.max - vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
         top.spacing_mut().item_spacing.x = 4.0;
@@ -359,10 +395,10 @@ impl App {
         let mut acts = Vec::new();
         let mut renaming = self.renaming.take();
         ScrollArea::vertical().id_salt("files").auto_shrink(false).show(ui, |ui| {
-            let mut cx = TreeCx { current: current.as_deref(), reveal, dirty: &dirty, renaming: &mut renaming, acts: &mut acts };
+            let mut cx = TreeCx { current: current.as_deref(), reveal, dirty: &dirty, repo: repo.as_deref(), can_git: !self.git.busy, renaming: &mut renaming, acts: &mut acts };
             if f.is_empty() {
                 let name = TreeName { text: &self.tree.name, icon: Icon::FolderOpen, color: theme::c().folder };
-                let r = tree_row(ui, 0, Some(true), name, false, false);
+                let r = tree_row(ui, 0, Some(true), name, false, false, cx.mark(&self.tree.path, true));
                 folder_actions(ui, &r, &self.tree, true, &mut cx);
                 tree(ui, &self.tree, 1, &mut cx);
                 if self.scanning() {
@@ -377,6 +413,12 @@ impl App {
                 }
                 for (p, rel) in self.filtered.iter().flat_map(|(_, _, hits)| hits) {
                     file_row(ui, 0, p, rel, &mut cx);
+                }
+                for (p, _) in repo.iter().flat_map(|r| r.deleted.values()).flatten() {
+                    let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy();
+                    if rel.to_lowercase().contains(&f) {
+                        file_row(ui, 0, p, &rel, &mut cx);
+                    }
                 }
             }
         });
@@ -409,7 +451,80 @@ impl App {
                 TreeAct::Reload(p) => self.reload_file(&p),
                 TreeAct::ReloadFolder(p) => self.reload_folder(&p),
                 TreeAct::Reveal(p) => files::open_external(p.as_os_str(), true),
+                TreeAct::Stage(p) => self.stage(vec![p], vec![]),
+                TreeAct::Unstage(p) => self.stage(vec![], vec![p]),
+                TreeAct::Gone(p) => self.status = format!("{} was deleted; the last commit still has it", file_name(&p)),
             }
+        }
+    }
+
+    // In the toolbar: the worktree and the branch, each with a menu of the others. They take at most
+    // `room`; with little of it the names are cut, with none only the icons stay.
+    fn git_menus(&mut self, ui: &mut Ui, repo: &Repo, room: f32) {
+        let c = theme::c();
+        let (tree_name, head) = (repo.worktree_name(), repo.head());
+        let room = room - 6.0;
+        let want = [widgets::dropdown_w(ui, &tree_name), widgets::dropdown_w(ui, &head)].map(|w| w.min(230.0));
+        const LEAST: f32 = 46.0;
+        if room < LEAST * 2.0 {
+            return;
+        }
+        // the shorter name keeps its width as long as the other one has half
+        let [tree_w, branch_w] = if want[0] + want[1] <= room {
+            want
+        } else if want[0] <= room / 2.0 {
+            [want[0], room - want[0]]
+        } else if want[1] <= room / 2.0 {
+            [room - want[1], want[1]]
+        } else {
+            [room / 2.0; 2]
+        }.map(f32::floor);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let more = |ui: &mut Ui, text: &str| ui.button(RichText::new(text).color(c.tx2)).clicked();
+        let mut go = None;
+
+        let r = widgets::dropdown(ui, Icon::Worktree, &tree_name, tree_w, false).on_hover_text(format!("Worktree {}", repo.root.display()));
+        egui::Popup::menu(&r).width(260.0).show(|ui| {
+            ui.label(widgets::small("Open this project in another worktree"));
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for w in &repo.worktrees {
+                    let on = w.branch.clone().unwrap_or_else(|| "no branch".into());
+                    let b = egui::Button::new(w.name()).right_text(RichText::new(on).font(theme::mono(11.0)).color(c.tx2)).selected(w.current).wrap_mode(egui::TextWrapMode::Extend);
+                    if ui.add(b).on_hover_text(w.path.to_string_lossy()).clicked() {
+                        self.open_worktree(w);
+                    }
+                }
+            });
+            if repo.worktrees.len() == 1 {
+                ui.label(widgets::faint("This is the only one. git worktree add makes more."));
+            }
+        });
+
+        let r = widgets::dropdown(ui, Icon::Branch, &head, branch_w, self.git.busy).on_hover_text(repo.head_tip());
+        egui::Popup::menu(&r).width(280.0).show(|ui| {
+            ui.label(widgets::small("Switch branch"));
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for (i, b) in repo.branches.iter().take(60).enumerate() {
+                    if b.remote && (i == 0 || !repo.branches[i - 1].remote) {
+                        ui.separator();
+                    }
+                    let r = ui.add_enabled(b.elsewhere.is_none(), egui::Button::new(&b.name).selected(b.current).truncate());
+                    let r = match &b.elsewhere {
+                        Some(w) => r.on_disabled_hover_text(format!("Checked out in the worktree {}: open that one instead", w.display())),
+                        None if b.remote => r.on_hover_text("Makes a branch here that follows it"),
+                        None => r,
+                    };
+                    if r.clicked() {
+                        self.switch_branch(b);
+                    }
+                }
+            });
+            if repo.branches.len() > 60 && more(ui, "Find another one…") {
+                go = Some(crate::palette::Mode::Branch);
+            }
+        });
+        if let Some(m) = go {
+            self.request = Some(Request::Menu(m));
         }
     }
 
@@ -666,11 +781,13 @@ impl App {
             note(ui, if self.frames.is_empty() { "Shown when the target stops." } else { "This function has none." });
             return;
         }
+        let fixed = self.fixed_reason();
         let mut cx = WatchCx {
             formats: &self.formats,
             editing: &mut self.editing,
             changed: &self.locals_changed,
             can_edit: !old,
+            fixed,
             old,
             live: false,
             dots: false,
@@ -709,6 +826,7 @@ impl App {
             editing: &mut self.editing,
             changed: &changed,
             can_edit: !old,
+            fixed: "This is an expression MDB works out, not a variable with an address, so it cannot be changed",
             old,
             live: false,
             dots: true,
@@ -757,6 +875,7 @@ impl App {
                 }
                 WatchAct::Watch(expr) => self.add_watch(expr),
                 WatchAct::Commit(e, text) => self.write_value(&e, &text),
+                WatchAct::Say(why) => self.status = why.into(),
             }
         }
     }
@@ -852,12 +971,43 @@ impl App {
             self.text_all = false;
         }
         if self.text_all && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
-            let text = match self.bottom_tab {
-                BottomTab::Build => self.build.lines.lock().unwrap().join("\n"),
-                _ => self.console_rows().map(|(text, kind)| console_text(text, *kind)).collect::<Vec<_>>().join("\n"),
-            };
-            ui.ctx().copy_text(text);
+            ui.ctx().copy_text(self.all_text());
         }
+    }
+
+    // everything in the Console or the Build tab
+    fn all_text(&self) -> String {
+        match self.bottom_tab {
+            BottomTab::Build => self.build.lines.lock().unwrap().join("\n"),
+            _ => self.console_rows().map(|(text, kind)| console_text(text, *kind)).collect::<Vec<_>>().join("\n"),
+        }
+    }
+
+    // A right click anywhere in the Console or Build text. Its lines are labels that take the click
+    // for themselves, so the place counts here and not what is under the mouse.
+    fn text_menu(&mut self, ui: &Ui) {
+        let area = ui.available_rect_before_wrap();
+        let id = Id::unique(("text-menu", self.bottom_tab == BottomTab::Build));
+        let over = ui.input(|i| i.pointer.secondary_clicked() && i.pointer.interact_pos().is_some_and(|p| area.contains(p)));
+        let here = over && ui.input(|i| i.pointer.interact_pos()).and_then(|p| ui.ctx().layer_id_at(p)).is_none_or(|l| l == ui.layer_id());
+        egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::PointerFixed, ui.layer_id()).kind(egui::PopupKind::Menu).layout(egui::Layout::top_down_justified(egui::Align::Min)).style(egui::containers::menu::menu_style).open_memory(here.then_some(egui::SetOpenCommand::Bool(true))).show(|ui| {
+            ui.set_min_width(150.0);
+            let keys = |k: &str| crate::settings::parse(k).map(|s| crate::settings::symbols(&s)).unwrap_or_default();
+            if ui.add(egui::Button::new("Select all").shortcut_text(keys("Cmd+A"))).clicked() {
+                (self.text_all, self.text_active) = (true, true);
+                ui.close();
+            }
+            if ui.button("Copy all").clicked() {
+                ui.ctx().copy_text(self.all_text());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Clear").clicked() {
+                self.text_all = false;
+                if self.bottom_tab == BottomTab::Build { self.clear_build() } else { self.clear_console() }
+                ui.close();
+            }
+        });
     }
 
     // the console lines on show
@@ -970,9 +1120,10 @@ impl App {
                 r.request_focus();
             }
             if clear {
-                self.console.clear();
+                self.clear_console();
             }
         });
+        self.text_menu(ui);
         let rows: Vec<&(String, LineKind)> = self.console_rows().collect();
         Frame::new().inner_margin(Margin { left: 14, right: 4, top: 6, bottom: 2 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1186,6 +1337,7 @@ impl App {
             note(ui, &text);
             return;
         }
+        self.text_menu(ui);
         Frame::new().inner_margin(Margin { left: 14, right: 4, top: 6, bottom: 4 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::both().id_salt("build").auto_shrink(false).stick_to_bottom(true).show_rows(ui, theme::LINE_H, lines.len(), |ui, range| {
@@ -1195,7 +1347,7 @@ impl App {
                         selected_row(ui);
                     }
                     let (color, icon) = match line_level(l) {
-                        _ if i == 0 => (c.blue, None),
+                        _ if l.starts_with("$ ") => (c.blue, None),
                         Level::Error => (c.err, Some(Icon::Error)),
                         Level::Warning => (c.warn, Some(Icon::Warning)),
                         Level::Plain => (c.tx2, None),
@@ -1336,6 +1488,11 @@ impl App {
             if let Some(r) = out.cursor_range.filter(|_| resp.has_focus()) {
                 self.source.cursor = Some(line_at(&galley, r.primary) + 1);
             }
+            if std::mem::take(&mut self.source.follow)
+                && let Some(r) = out.cursor_range.and_then(|r| galley.rows.get(line_at(&galley, r.primary) as usize)).map(|r| r.rect().translate(at.to_vec2()))
+            {
+                ui.scroll_to_rect(Rect::from_x_y_ranges(ui.clip_rect().x_range(), r.y_range()).expand2(vec2(0.0, row_h)), None);
+            }
             let line_rect = |i: usize| galley.rows.get(i).map(|r| r.rect().translate(at.to_vec2()));
             let line_under = |p: egui::Pos2| line_at(&galley, galley.cursor_from_pos(vec2(0.0, p.y - at.y))) + 1;
             // the margin is on top of the text field's left edge: a click there sets a breakpoint
@@ -1456,13 +1613,36 @@ impl App {
     }
 }
 
+// A message at the bottom right: was its button pressed, was it closed.
+fn corner(ui: &Ui, title: &str, text: &str, action: Option<&str>, enabled: bool) -> (bool, bool) {
+    let c = theme::c();
+    let (mut act, mut close) = (false, false);
+    egui::Area::new(Id::unique("mpsde-notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, [-12.0, -(theme::STATUS_H + 12.0)]).show(ui.ctx(), |ui| {
+        Frame::popup(ui.style()).fill(c.win).stroke(Stroke::new(1.0, c.line2)).corner_radius(10.0).inner_margin(Margin::same(14)).show(ui, |ui| {
+            ui.set_width(330.0);
+            ui.label(RichText::new(title).color(c.tx).strong());
+            ui.add_space(2.0);
+            ScrollArea::vertical().max_height(260.0).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap()));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(a) = action {
+                    act = Btn::new(a).ink().enabled(enabled).show(ui).clicked();
+                }
+                close = Btn::new("Close").line().show(ui).clicked();
+            });
+        });
+    });
+    (act, close)
+}
+
 pub fn source_id(path: &Path) -> Id {
     Id::unique(("source-text", path))
 }
 
 // Enter keeps the indentation, Tab and Shift+Tab move the selected lines.
 fn type_help(ui: &Ui, id: Id, source: &mut source::SourceView) {
-    let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else { return };
+    let Some(state) = egui::TextEdit::load_state(ui.ctx(), id) else { return };
     let Some(range) = state.cursor.char_range() else { return };
     let [a, b] = range.sorted_cursors().map(|c| c.index.0);
     let text = &source.buf.text;
@@ -1492,10 +1672,29 @@ fn type_help(ui: &Ui, id: Id, source: &mut source::SourceView) {
     });
     if let Some(out) = shift {
         let (text, a, b) = source::shift_lines(text, a, b, out);
-        source.buf.text = text;
-        source.on_edit();
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
-        state.store(ui.ctx(), id);
+        put_text(ui.ctx(), id, state, source, text, (a, b));
+    }
+}
+
+// A command changed the text: put it in the editor, with this selection.
+fn put_text(ctx: &egui::Context, id: Id, mut state: egui::text_edit::TextEditState, source: &mut source::SourceView, text: String, (a, b): (usize, usize)) {
+    source.buf.text = text;
+    source.on_edit();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+    state.store(ctx, id);
+}
+
+impl App {
+    // The cursor's line, or the selected ones, once more above or below.
+    pub fn duplicate_lines(&mut self, ctx: &egui::Context, up: bool) {
+        let Some(id) = self.source.path.as_deref().filter(|_| self.source.error.is_none()).map(source_id) else { return };
+        let Some(state) = egui::TextEdit::load_state(ctx, id) else { return };
+        let Some(range) = state.cursor.char_range() else { return };
+        let [a, b] = range.sorted_cursors().map(|c| c.index.0);
+        let n = self.source.buf.text.chars().count();
+        let (text, a, b) = source::duplicate_lines(&self.source.buf.text, a.min(n), b.min(n), up);
+        put_text(ctx, id, state, &mut self.source, text, (a, b));
+        self.source.follow = true;
     }
 }
 
@@ -1600,7 +1799,7 @@ fn diamond(p: &egui::Painter, at: egui::Pos2, color: Color32) {
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn file_icon(p: &Path) -> Icon {
+pub fn file_icon(p: &Path) -> Icon {
     if files::is_code(p) { Icon::FileCode } else { Icon::File }
 }
 
@@ -1616,15 +1815,56 @@ enum TreeAct {
     Reload(PathBuf),
     ReloadFolder(PathBuf),
     Reveal(PathBuf),
+    // git add, and out of the next commit again
+    Stage(PathBuf),
+    Unstage(PathBuf),
+    // a click on a file that is only in the last commit
+    Gone(PathBuf),
 }
 
 struct TreeCx<'a> {
     current: Option<&'a Path>,
     reveal: bool,
     dirty: &'a [PathBuf],
+    // None: not in a git repository, no status column
+    repo: Option<&'a Repo>,
+    can_git: bool,
     renaming: &'a mut Option<(PathBuf, String)>,
     acts: &'a mut Vec<TreeAct>,
 }
+
+// What the column at the left edge shows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    // no repository: no column
+    Off,
+    // not git's: ignored
+    Blank,
+    Same,
+    Changed(Change),
+    // a folder with a change in it
+    Inside,
+}
+
+impl TreeCx<'_> {
+    fn mark(&self, p: &Path, folder: bool) -> Mark {
+        match self.repo {
+            None => Mark::Off,
+            Some(r) if folder => if r.touched.contains(p) { Mark::Inside } else { Mark::Blank },
+            Some(r) => match r.state(p) {
+                None => Mark::Blank,
+                Some(None) => Mark::Same,
+                Some(Some(c)) => Mark::Changed(c),
+            },
+        }
+    }
+    // where the rows start: right of the column
+    fn indent(&self) -> f32 {
+        if self.repo.is_some() { STATUS_W } else { 0.0 }
+    }
+}
+
+const STATUS_W: f32 = 20.0;
 
 const REVEAL: &str = if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in file manager" };
 
@@ -1639,7 +1879,7 @@ fn tree(ui: &mut Ui, dir: &Dir, depth: usize, cx: &mut TreeCx) {
         if !rename_row(ui, depth, &d.path, cx) && !off_screen(ui) {
             let name = TreeName { text: &d.name, icon: if is_open { Icon::FolderOpen } else { Icon::Folder }, color: theme::c().folder };
             // closed: a dot when something in it is not saved
-            let r = tree_row(ui, depth, Some(is_open), name, false, !is_open && cx.dirty.iter().any(|p| p.starts_with(&d.path)));
+            let r = tree_row(ui, depth, Some(is_open), name, false, !is_open && cx.dirty.iter().any(|p| p.starts_with(&d.path)), cx.mark(&d.path, true));
             if r.clicked() {
                 is_open = !is_open;
             }
@@ -1650,8 +1890,18 @@ fn tree(ui: &mut Ui, dir: &Dir, depth: usize, cx: &mut TreeCx) {
             tree(ui, d, depth + 1, cx);
         }
     }
-    for f in &dir.files {
-        file_row(ui, depth, f, &file_name(f), cx);
+    let gone = cx.repo.and_then(|r| r.deleted.get(&dir.path)).map_or(&[][..], Vec::as_slice);
+    if gone.is_empty() {
+        for f in &dir.files {
+            file_row(ui, depth, f, &file_name(f), cx);
+        }
+        return;
+    }
+    // deleted files keep their place between the others
+    let mut all: Vec<(&PathBuf, String)> = dir.files.iter().map(|f| (f, file_name(f))).chain(gone.iter().filter(|(p, _)| !dir.files.contains(p)).map(|(p, n)| (p, n.clone()))).collect();
+    all.sort_by_cached_key(|(_, n)| n.to_lowercase());
+    for (f, name) in all {
+        file_row(ui, depth, f, &name, cx);
     }
 }
 
@@ -1674,7 +1924,26 @@ fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
         return;
     }
     let dirty = cx.dirty.iter().any(|p| p == f);
-    let r = tree_row(ui, depth, None, TreeName { text, icon: file_icon(f), color: theme::file_color(f) }, selected, dirty);
+    let mark = cx.mark(f, false);
+    let r = tree_row(ui, depth, None, TreeName { text, icon: file_icon(f), color: theme::file_color(f) }, selected, dirty, mark);
+    let change = if let Mark::Changed(c) = mark { Some(c) } else { None };
+    let git_menu = |ui: &mut Ui, acts: &mut Vec<TreeAct>| {
+        let Some(c) = change else { return };
+        ui.separator();
+        if ui.add_enabled(cx.can_git && c.staged != Staged::Yes, egui::Button::new("Git add")).clicked() {
+            acts.push(TreeAct::Stage(f.to_path_buf()));
+        }
+        if ui.add_enabled(cx.can_git && c.staged != Staged::No, egui::Button::new("Git unstage")).on_hover_text("Take it out of the next commit again. The file itself stays as it is.").clicked() {
+            acts.push(TreeAct::Unstage(f.to_path_buf()));
+        }
+    };
+    if change.is_some_and(|c| c.kind == Kind::Deleted) && !f.exists() {
+        if r.clicked() {
+            cx.acts.push(TreeAct::Gone(f.to_path_buf()));
+        }
+        r.context_menu(|ui| git_menu(ui, cx.acts));
+        return;
+    }
     if cx.reveal && selected {
         r.scroll_to_me(Some(egui::Align::Center));
     }
@@ -1693,6 +1962,7 @@ fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
         if ui.button(label).on_hover_text("Read the file from disk again").clicked() {
             cx.acts.push(TreeAct::Reload(f.to_path_buf()));
         }
+        git_menu(ui, cx.acts);
         ui.separator();
         if ui.button(REVEAL).clicked() {
             cx.acts.push(TreeAct::Reveal(f.to_path_buf()));
@@ -1734,12 +2004,15 @@ fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut Tre
 
 // The row of what is being renamed is a text field: Enter renames, Esc or a click elsewhere does not.
 fn rename_row(ui: &mut Ui, depth: usize, path: &Path, cx: &mut TreeCx) -> bool {
+    let indent = cx.indent();
     let Some((_, text)) = cx.renaming.as_mut().filter(|(p, _)| p == path) else { return false };
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
-    let left = row.left() + 8.0 + depth as f32 * 14.0 + 34.0;
+    let left = row.left() + indent + 8.0 + depth as f32 * 14.0 + 34.0;
     let rect = Rect::from_min_max(pos2(left, row.top() + 1.0), pos2(row.right() - 6.0, row.bottom() - 1.0));
     let r = ui.put(rect, widgets::field(text, "Name", rect.width()).id(Id::unique(("rename", path))));
-    if let Some(ok) = edit_outcome(ui, &r) {
+    // the extension usually stays
+    let stem = Path::new(text.as_str()).file_stem().map_or(0, |s| s.to_string_lossy().chars().count());
+    if let Some(ok) = edit_outcome(ui, &r, stem) {
         if let Some((p, name)) = cx.renaming.take().filter(|_| ok) {
             cx.acts.push(TreeAct::Renamed(p, name));
         }
@@ -1754,7 +2027,7 @@ struct TreeName<'a> {
 }
 
 // One row of the Files tree: a chevron for folders, the icon (its color says the kind) and the name.
-fn tree_row(ui: &mut Ui, depth: usize, folder_open: Option<bool>, name: TreeName, selected: bool, dirty: bool) -> egui::Response {
+fn tree_row(ui: &mut Ui, depth: usize, folder_open: Option<bool>, name: TreeName, selected: bool, dirty: bool, mark: Mark) -> egui::Response {
     let c = theme::c();
     let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::click_and_drag());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name.text));
@@ -1763,7 +2036,14 @@ fn tree_row(ui: &mut Ui, depth: usize, folder_open: Option<bool>, name: TreeName
         p.rect_filled(row, 0.0, if selected { c.sel } else { c.hover });
     }
     let y = row.center().y;
-    let x = row.left() + 8.0 + depth as f32 * 14.0;
+    if mark != Mark::Off {
+        let at = Rect::from_min_size(row.min, vec2(STATUS_W + 4.0, row.height()));
+        let tip = status_mark(p, at.center() + vec2(1.0, 0.0), mark);
+        if !tip.is_empty() {
+            ui.interact(at, r.id.with("git"), Sense::hover()).on_hover_text(tip);
+        }
+    }
+    let x = row.left() + if mark == Mark::Off { 0.0 } else { STATUS_W } + 8.0 + depth as f32 * 14.0;
     if let Some(o) = folder_open {
         icons::paint(p, Rect::from_center_size(pos2(x + 6.0, y), vec2(12.0, 12.0)), if o { Icon::ChevronDown } else { Icon::ChevronRight }, c.tx3);
     }
@@ -1775,8 +2055,47 @@ fn tree_row(ui: &mut Ui, depth: usize, folder_open: Option<bool>, name: TreeName
         p.circle_filled(pos2(row.right() - 12.0, y), 3.5, c.tx2);
     }
     let tr = Rect::from_min_max(pos2(x + 40.0, row.top()), pos2(row.right() - if dirty { 20.0 } else { 0.0 }, row.bottom()));
-    p.with_clip_rect(tr.intersect(p.clip_rect())).text(tr.left_center(), Align2::LEFT_CENTER, name.text, font, c.tx);
+    let gone = matches!(mark, Mark::Changed(Change { kind: Kind::Deleted, .. }));
+    let tp = p.with_clip_rect(tr.intersect(p.clip_rect()));
+    let drawn = tp.text(tr.left_center(), Align2::LEFT_CENTER, name.text, font, if gone { c.tx3 } else { c.tx });
+    if gone {
+        tp.hline(drawn.x_range(), y + 0.5, Stroke::new(1.0, c.tx3));
+    }
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// The letter of a file's git status; in a filled box once it is added for the next commit. The
+// colors stay grey: in this window green, amber and red are the target's. Returns what it means.
+pub fn status_mark(p: &egui::Painter, at: egui::Pos2, mark: Mark) -> String {
+    let c = theme::c();
+    match mark {
+        Mark::Off | Mark::Blank => String::new(),
+        Mark::Same => {
+            p.text(at, Align2::CENTER_CENTER, "U", theme::mono(11.0), c.off);
+            "Unchanged since the last commit".into()
+        }
+        Mark::Inside => {
+            p.circle_filled(at, 2.0, c.tx3);
+            "Something in here changed since the last commit".into()
+        }
+        Mark::Changed(x) => {
+            let r = Rect::from_center_size(at, vec2(15.0, 15.0));
+            let color = match x.staged {
+                _ if x.kind == Kind::Conflict => c.warn,
+                Staged::Yes => {
+                    p.rect_filled(r, 3.0, c.ink);
+                    c.ink_tx
+                }
+                Staged::Partly => {
+                    p.rect_stroke(r, 3.0, Stroke::new(1.25, c.tx2), egui::StrokeKind::Inside);
+                    c.tx
+                }
+                Staged::No => c.tx,
+            };
+            p.text(at, Align2::CENTER_CENTER, x.letter(), theme::mono_semibold(11.0), color);
+            x.text()
+        }
+    }
 }
 
 // A mod's header (title, Live switch, Reveal, Pop out or Dock, Hide), its error if any, and its
@@ -1828,7 +2147,7 @@ fn code_format(font: &FontId, color: Color32) -> egui::TextFormat {
 }
 
 // One source line as colored text; a line the compiler leaves out (inactive #if branch) is all grey.
-fn append_line(job: &mut egui::text::LayoutJob, text: &str, spans: &[Span], font: &FontId, inactive: bool) {
+pub fn append_line(job: &mut egui::text::LayoutJob, text: &str, spans: &[Span], font: &FontId, inactive: bool) {
     use syntax::Kind;
     let c = theme::c();
     if inactive {
@@ -1901,6 +2220,8 @@ enum WatchAct {
     NaturalFormat(String),
     Watch(String),
     Commit(Edit, String),
+    // for the status line
+    Say(&'static str),
 }
 
 struct WatchCx<'a> {
@@ -1908,6 +2229,8 @@ struct WatchCx<'a> {
     editing: &'a mut Option<(String, String)>,
     changed: &'a HashSet<String>,
     can_edit: bool,
+    // why a value without a known address cannot be changed
+    fixed: &'static str,
     // the target is not stopped: values are from the last stop, unless they are read live
     old: bool,
     // the watch being drawn is read while the target runs
@@ -2017,6 +2340,9 @@ fn watch_rows(ui: &mut Ui, n: &Node, path: &str, expr: &str, depth: usize, top: 
         if top.is_none() && ui.button(format!("Watch {expr}")).clicked() {
             cx.acts.push(WatchAct::Watch(expr.to_string()));
         }
+        if !kids && ui.add_enabled(cx.can_edit && n.edit.is_some(), egui::Button::new("Change value…")).clicked() {
+            *cx.editing = Some((path.to_string(), n.val.edit_text(fmt)));
+        }
         if !kids && ui.button("Copy value").clicked() {
             ui.ctx().copy_text(n.val.show_as(fmt));
         }
@@ -2055,12 +2381,16 @@ fn watch_rows(ui: &mut Ui, n: &Node, path: &str, expr: &str, depth: usize, top: 
     }
     if editing {
         // the hint under the value being edited
-        let text = cx.editing.as_ref().map_or(String::new(), |(_, t)| t.clone());
+        let text = cx.editing.as_ref().map_or(String::new(), |(_, t)| t.trim().to_string());
         let (hint, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         let p = ui.painter();
         p.rect_filled(hint, 0.0, c.sel);
-        let msg = format!("Enter writes {text} to the target, Esc cancels");
-        p.text(pos2(name_left, hint.center().y), Align2::LEFT_CENTER, msg, theme::ui(12.0), c.tx2);
+        let (msg, color) = match n.edit.as_ref().map(|e| dwarf::encode(e, &text)) {
+            Some(Err(e)) => (e, c.err),
+            _ => (format!("Enter writes {text} to the target, Esc cancels"), c.tx2),
+        };
+        let r = Rect::from_min_max(pos2(name_left, hint.top()), pos2(hint.right() - 12.0, hint.bottom()));
+        p.with_clip_rect(r.intersect(p.clip_rect())).text(r.left_center(), Align2::LEFT_CENTER, msg, theme::ui(12.0), color);
     }
     if kids && open {
         for k in &n.children {
@@ -2090,13 +2420,21 @@ fn value_part(ui: &mut Ui, n: &Node, path: &str, expr: &str, v: ValueText, id: I
             ui.put(rect, field)
         });
         let r = r.inner;
-        match edit_outcome(ui, &r) {
-            Some(true) => {
-                if let Some(e) = &n.edit {
-                    cx.acts.push(WatchAct::Commit(e.clone(), text.clone()));
+        match edit_outcome(ui, &r, text.chars().count()) {
+            Some(true) => match &n.edit {
+                // not a value for this variable: stay, the line below says why
+                Some(e) if dwarf::encode(e, text).is_err() => {
+                    // with the cursor where it is: typing goes on, it does not start over
+                    ui.data_mut(|d| d.insert_temp(r.id.with("started"), true));
+                    r.request_focus();
                 }
-                *cx.editing = None;
-            }
+                e => {
+                    if let Some(e) = e {
+                        cx.acts.push(WatchAct::Commit(e.clone(), text.clone()));
+                    }
+                    *cx.editing = None;
+                }
+            },
             Some(false) => *cx.editing = None,
             None => {}
         }
@@ -2118,29 +2456,74 @@ fn value_part(ui: &mut Ui, n: &Node, path: &str, expr: &str, v: ValueText, id: I
     if changed {
         ui.painter().circle_filled(pos2((v.rect.right() - w).max(text.left()) - 8.0, v.rect.center().y), 3.0, c.stop_shape);
     }
-    let r = ui.interact(v.rect, id.with("value"), Sense::click());
+    // the whole column is the target, not just the digits: a single 0 is hard to hit
+    let hit = Rect::from_min_max(pos2(v.rect.left().min(v.rect.right() - 40.0), v.rect.top()), v.rect.max);
+    let r = ui.interact(hit, id.with("value"), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, cx.can_edit && n.edit.is_some(), format!("{expr}: {}", v.shown)));
     let r = if cut { r.on_hover_text(v.shown) } else { r };
-    if cx.can_edit && n.edit.is_some() {
-        if r.on_hover_text(format!("{expr}: double-click to change")).double_clicked() {
-            let start = match (&n.val, v.fmt) {
-                (Val::Enum(_, Some(name)), None) => name.clone(),
-                (v, f) => v.show_as(f),
-            };
-            *cx.editing = Some((path.to_string(), start));
+    let Some(edit) = n.edit.as_ref().filter(|_| cx.can_edit) else {
+        // nothing to write to: say why, also to a click
+        let why = if cx.old { "Halt the target to change a value" } else { cx.fixed };
+        if !matches!(n.val, Val::None | Val::Text(_)) && r.on_hover_text(why).clicked() {
+            cx.acts.push(WatchAct::Say(why));
         }
-    } else if cx.old && n.edit.is_some() {
-        r.on_hover_text("Halt the target to change a value");
+        return;
+    };
+    let list = id.with("values");
+    if r.hovered() || egui::Popup::is_id_open(ui.ctx(), list) {
+        let left = (v.rect.right() - w.max(16.0) - 5.0).max(v.rect.left());
+        let ring = Rect::from_min_max(pos2(left, v.rect.top() + 3.0), pos2(v.rect.right() + 4.0, v.rect.bottom() - 3.0));
+        ui.painter().rect_stroke(ring, 4.0, Stroke::new(1.0, c.line2), egui::StrokeKind::Inside);
     }
+    let start = || Some((path.to_string(), n.val.edit_text(v.fmt)));
+    let names: Vec<(i64, &str)> = match &edit.kind {
+        EditKind::Bool => vec![(1, "true"), (0, "false")],
+        EditKind::Enum(values) => values.iter().map(|(v, n)| (*v, n.as_str())).collect(),
+        _ => Vec::new(),
+    };
+    if names.is_empty() {
+        if r.on_hover_text(format!("{expr}: click to change")).on_hover_cursor(egui::CursorIcon::Text).clicked() {
+            *cx.editing = start();
+        }
+        return;
+    }
+    // named values are picked from a list
+    let now = match &n.val {
+        Val::Bool(b) => Some(*b as i64),
+        Val::Enum(v, _) => Some(*v),
+        _ => None,
+    };
+    let r = r.on_hover_text(format!("{expr}: click to change")).on_hover_cursor(egui::CursorIcon::PointingHand);
+    egui::Popup::menu(&r).id(list).width(180.0).show(|ui| {
+        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for (v, name) in names {
+                let mono = |t: &str| RichText::new(t.to_string()).font(theme::mono(12.0));
+                if ui.add(egui::Button::new(mono(name)).right_text(mono(&v.to_string()).color(c.tx2)).selected(now == Some(v))).clicked() {
+                    cx.acts.push(WatchAct::Commit(edit.clone(), name.to_string()));
+                }
+            }
+        });
+        if !matches!(edit.kind, EditKind::Bool) {
+            ui.separator();
+            if ui.button("Type a value…").clicked() {
+                *cx.editing = start();
+            }
+        }
+    });
 }
 
 // The end of an in-place value edit: Some(true) to write it (Enter), Some(false) to drop it
 // (Esc, or a click anywhere outside the field), None while still editing.
-fn edit_outcome(ui: &Ui, r: &egui::Response) -> Option<bool> {
+// It opens with the first `select` characters selected, so that typing replaces them.
+fn edit_outcome(ui: &Ui, r: &egui::Response, select: usize) -> Option<bool> {
     let started = r.id.with("started");
     let first = !ui.data(|d| d.get_temp::<bool>(started).unwrap_or(false));
     if first {
         r.request_focus();
         ui.data_mut(|d| d.insert_temp(started, true));
+        let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(select))));
+        state.store(ui.ctx(), r.id);
     }
     let (enter, esc, clicked) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.pointer.any_pressed()));
     let outcome = if esc {
@@ -2174,6 +2557,8 @@ mod tests {
         // every text on screen and where it is
         texts: Vec<(String, Rect)>,
         copied: Option<String>,
+        // also from an earlier frame
+        copied_last: Option<String>,
     }
 
     impl Bench {
@@ -2189,7 +2574,7 @@ mod tests {
             theme::install(&ctx);
             theme::sync(&ctx);
             let app = App::new(Config::load(&dir.join("t.mpsde")).unwrap(), ctx.clone());
-            let mut b = Bench { ctx, app, dir, time: 0.0, texts: Vec::new(), copied: None };
+            let mut b = Bench { ctx, app, dir, time: 0.0, texts: Vec::new(), copied: None, copied_last: None };
             b.frame(vec![]);
             b.frame(vec![]);
             b
@@ -2201,6 +2586,7 @@ mod tests {
             let app = &mut self.app;
             let out = self.ctx.run_ui(input, |ui| app.draw(ui));
             self.copied = out.platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None });
+            self.copied_last = self.copied.clone().or(self.copied_last.take());
             self.texts.clear();
             fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
                 match s {
@@ -2321,6 +2707,153 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_value_edits_it() {
+        let mut b = Bench::new("value", &[("a.c", "int a;\n")]);
+        let edit = |addr, kind| Some(Edit { addr, size: 2, bits: None, kind });
+        let mut speed = Node::new("speed", "int".into());
+        (speed.val, speed.edit) = (Val::Int { v: 1200, size: 2, signed: true }, edit(0x1000, EditKind::Int { signed: true }));
+        let mut mode = Node::new("mode", "mode_t".into());
+        (mode.val, mode.edit) = (Val::Enum(0, Some("OFF".into())), edit(0x1002, EditKind::Enum(vec![(0, "OFF".into()), (2, "RUN".into())])));
+        let mut sum = Node::new("sum", "int".into());
+        sum.val = Val::Int { v: 77, size: 2, signed: true };
+        for n in [speed, mode, sum] {
+            b.app.add_watch(n.name.clone());
+            b.app.watches.last_mut().unwrap().value = Some(Ok(n));
+        }
+        b.frame(vec![]);
+        // not stopped: a click says why it does nothing
+        b.click("1200");
+        assert!(b.app.editing.is_none() && b.app.status.contains("Halt"), "{}", b.app.status);
+        // stopped, with no MDB to answer: `shown_target` needs one, so the session is a `cat`
+        b.app.mdb = Some(crate::mdb::Session::start(Path::new("/bin/cat"), || {}).unwrap());
+        b.app.target = Target::Halted;
+        b.click("1200");
+        assert_eq!(b.app.editing, Some(("/speed".into(), "1200".into())));
+        // typing replaces the old value; something that is not a number stays open and says so
+        b.typed("9x");
+        assert!(b.texts.iter().any(|(t, _)| t == "not a number: 9x"));
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.app.editing.is_some());
+        // and goes on from there
+        b.key(Key::Backspace, Modifiers::NONE);
+        b.typed("00");
+        assert_eq!(b.app.editing.as_ref().unwrap().1, "900");
+        b.key(Key::Escape, Modifiers::NONE);
+        assert!(b.app.editing.is_none());
+        b.click("1200");
+        b.typed("0x10");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.app.editing.is_none());
+        // the names of an enum are in a list
+        b.click("OFF (0)");
+        b.click("RUN");
+        // no address: not editable, and the reason
+        b.click("77");
+        assert!(b.app.editing.is_none() && b.app.status.contains("no") && b.app.status.contains("cannot be changed"), "{}", b.app.status);
+        let t = std::time::Instant::now();
+        while t.elapsed().as_millis() < 300 {
+            b.app.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sent: Vec<_> = b.app.console.iter().filter(|l| l.1 == LineKind::Command).map(|l| l.0.clone()).collect();
+        assert_eq!(sent.first().map(String::as_str), Some("write /r 0x1000 0x0010"), "{sent:?}");
+        b.app.kill_mdb();
+    }
+
+    fn git_bench(name: &str) -> Bench {
+        let mut b = Bench::new(name, &[("main.c", "int main;\n"), ("src/a.c", "a\n"), ("src/b.c", "b\n"), (".gitignore", "*.mpsde\n")]);
+        for args in [&["init", "-q", "-b", "main"][..], &["add", "-A"], &["commit", "-qm", "one"], &["branch", "feature"]] {
+            crate::git::tests::run(&b.dir, args);
+        }
+        b.git(|a| a.git.repo.is_some());
+        b
+    }
+
+    impl Bench {
+        fn git(&mut self, done: impl Fn(&App) -> bool) {
+            let t = std::time::Instant::now();
+            while !done(&self.app) {
+                assert!(t.elapsed().as_secs() < 10, "{:?}", self.app.git.repo);
+                self.app.git.stale();
+                self.app.poll();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        // the status letter in the row of this file
+        fn letter(&self, file: &str) -> Option<String> {
+            let row = self.at(file);
+            self.texts.iter().find(|(_, r)| (r.center().y - row.y).abs() < 6.0 && r.right() < row.x - 20.0 && r.left() < 24.0).map(|t| t.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_files_show_their_git_status() {
+        let mut b = git_bench("git-files");
+        assert_eq!((b.letter("main.c").as_deref(), b.letter("t.mpsde")), (Some("U"), None));
+        b.click("src");
+        std::fs::write(b.dir.join("main.c"), "int other;\n").unwrap();
+        std::fs::write(b.dir.join("new.c"), "").unwrap();
+        std::fs::remove_file(b.dir.join("src/b.c")).unwrap();
+        b.git(|a| a.git.repo.as_ref().unwrap().changes.len() == 3 && a.tree.all_files().iter().any(|p| p.ends_with("new.c")) && !a.tree.all_files().iter().any(|p| p.ends_with("b.c")));
+        let letters: Vec<_> = ["main.c", "new.c", "a.c", "b.c"].into_iter().map(|f| b.letter(f).unwrap()).collect();
+        assert_eq!(letters, ["E", "N", "U", "D"]);
+        // the deleted one keeps its place, and cannot be opened
+        assert!(b.at("a.c").y < b.at("b.c").y && b.at("b.c").y < b.at("main.c").y);
+        b.click("b.c");
+        assert!(b.app.source.path.as_ref() != Some(&b.dir.join("src/b.c")) && b.app.status.contains("deleted"));
+        b.menu("b.c", "Git add");
+        let gone = b.dir.join("src/b.c");
+        b.git(|a| a.git.repo.as_ref().unwrap().changes[&gone].staged == Staged::Yes);
+        b.menu("b.c", "Git unstage");
+        b.git(|a| a.git.repo.as_ref().unwrap().changes[&gone].staged == Staged::No);
+        // the filter finds it too
+        b.app.file_filter = "b.c".into();
+        b.frame(vec![]);
+        assert_eq!(b.letter("src/b.c").as_deref(), Some("D"));
+    }
+
+    #[test]
+    fn branches_and_worktrees_are_switched_above_the_files() {
+        let mut b = git_bench("git-menus");
+        let other = b.dir.with_extension("side");
+        let _ = std::fs::remove_dir_all(&other);
+        crate::git::tests::run(&b.dir, &["worktree", "add", "-q", "-b", "side", other.to_str().unwrap()]);
+        b.git(|a| a.git.repo.as_ref().unwrap().worktrees.len() == 2);
+        // unsaved changes would end up on the other branch
+        b.click("main.c");
+        b.press(b.in_text(0, 30), PointerButton::Primary);
+        b.typed("!");
+        b.click("main");
+        b.click("feature");
+        assert!(b.app.message.as_ref().unwrap().text.contains("unsaved"));
+        b.frame(vec![]);
+        b.click("Close");
+        assert!(b.app.message.is_none());
+        b.app.save_open(false);
+        crate::git::tests::run(&b.dir, &["commit", "-qam", "two"]);
+        b.git(|a| a.git.repo.as_ref().unwrap().changes.is_empty());
+        b.click("main");
+        b.click("feature");
+        b.git(|a| a.git.repo.as_ref().unwrap().branch.as_deref() == Some("feature"));
+        assert_eq!(b.app.source.buf.text, "int main;\n", "the open file follows");
+        // the other worktree has no project file (ignored by git): offered, and copied only then
+        let tree = file_name(&b.dir);
+        std::fs::write(b.dir.join("t.mpsde"), format!("name = \"t\"\n[build]\nelf = \"{}/a.elf\"\n", b.dir.display())).unwrap();
+        let shown = b.texts.iter().map(|t| t.0.clone()).find(|t| t.ends_with('…') && tree.starts_with(t.trim_end_matches('…'))).unwrap_or(tree);
+        b.click(&shown);
+        b.click(&file_name(&other));
+        assert!(!other.join("t.mpsde").exists() && b.app.request.is_none());
+        b.frame(vec![]);
+        b.click("Copy it and open");
+        assert!(matches!(&b.app.request, Some(Request::OpenPath(p)) if *p == other.join("t.mpsde")));
+        assert_eq!(std::fs::read_to_string(other.join("t.mpsde")).unwrap(), format!("name = \"t\"\n[build]\nelf = \"{}/a.elf\"\n", other.display()));
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
     fn select_all_takes_the_whole_console_and_build_output() {
         let mut b = Bench::new("select-all", &[("a.c", "int a;\n")]);
         // more lines than fit on screen
@@ -2346,6 +2879,19 @@ mod tests {
         b.key(Key::A, Modifiers::COMMAND);
         b.frame(vec![Event::Copy]);
         assert_eq!(b.copied.as_deref(), Some(built.as_str()));
+        // the right click: Copy all without a selection, and Clear
+        b.menu("built 299", "Copy all");
+        assert_eq!(b.copied_last.as_deref(), Some(built.as_str()));
+        b.menu("built 299", "Select all");
+        b.frame(vec![Event::Copy]);
+        assert_eq!(b.copied.as_deref(), Some(built.as_str()));
+        b.menu("built 299", "Clear");
+        assert!(b.app.build.lines.lock().unwrap().is_empty());
+        b.app.bottom_tab = BottomTab::Console;
+        b.frame(vec![]);
+        b.frame(vec![]);
+        b.menu("line 299", "Clear");
+        assert!(b.app.console.is_empty() && b.app.console_dropped == 300);
         // in the command field and in the source, Cmd+A stays theirs
         b.app.bottom_tab = BottomTab::Console;
         b.frame(vec![]);

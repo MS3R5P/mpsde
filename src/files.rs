@@ -27,7 +27,7 @@ pub struct Dir {
 }
 
 // Hidden entries and build output folders are left out.
-fn skipped(name: &str) -> bool {
+pub fn skipped(name: &str) -> bool {
     name.starts_with('.') || name == "build" || name.starts_with("build-")
 }
 

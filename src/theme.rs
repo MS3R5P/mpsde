@@ -56,10 +56,9 @@ pub struct Palette {
     pub run_bg: Color32,
     // the switch's knob when it is on
     pub knob: Color32,
-    // red: breakpoints and errors; pwr while the probe powers the board
+    // red: breakpoints and errors, and the probe powering the board
     pub bp: Color32,
     pub err: Color32,
-    pub pwr: Color32,
     // orange, always with a triangle: warnings
     pub warn: Color32,
     // C source
@@ -116,7 +115,6 @@ pub static DARK: Palette = Palette {
     knob: hex(0x10261C),
     bp: hex(0xF0564F),
     err: hex(0xF58580),
-    pwr: hex(0xC9302C),
     warn: hex(0xF29A63),
     syn_keyword: hex(0x7EA6FF),
     syn_type: hex(0x5CC3E4),
@@ -169,7 +167,6 @@ pub static LIGHT: Palette = Palette {
     knob: hex(0xFFFFFF),
     bp: hex(0xD93A33),
     err: hex(0xB02722),
-    pwr: hex(0xC9302C),
     warn: hex(0xA3470F),
     syn_keyword: hex(0x1D4FC4),
     syn_type: hex(0x0B6885),
@@ -401,7 +398,7 @@ mod tests {
             for fg in source {
                 assert!(contrast(fg, p.code) >= 4.5 && contrast(fg, p.stop_line) >= 4.5, "{name}: source color {fg:?}");
             }
-            for (fg, bg) in [(p.stop, p.stop_bg), (p.run, p.run_bg), (p.ink_tx, p.ink), (p.tx, p.sel), (Color32::WHITE, p.pwr)] {
+            for (fg, bg) in [(p.stop, p.stop_bg), (p.run, p.run_bg), (p.ink_tx, p.ink), (p.tx, p.sel)] {
                 assert!(contrast(fg, bg) >= 4.5, "{name}: {fg:?} on {bg:?} is {:.2}", contrast(fg, bg));
             }
         }

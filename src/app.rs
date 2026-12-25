@@ -3,11 +3,13 @@
 use crate::egui;
 use crate::cond;
 use crate::files;
+use crate::git::{self, Git};
 use crate::project::{Config, VOLTAGE_RANGE};
 use crate::settings::Action;
 use crate::device::{self, Breakpoints, Sfr};
-use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, TypeId};
+use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, Place, TypeId};
 use crate::elf::{LineTable, Symbols};
+use crate::family::Family;
 use crate::mdb::{LineKind, Out, Session};
 use crate::parse::{self, Event, Frame, Stop};
 use crate::mods::{self, Mods, Sample};
@@ -33,6 +35,9 @@ pub enum Tag {
     BreakSet(u64),
     BreakDelete,
     Backtrace,
+    // the core registers, then the stack around the top frame's locals (from this address)
+    CoreRegs,
+    Stack(u32),
     Watch(u64),
     // a watch read straight from memory: id, its address and type, first address read
     WatchMem(u64, u32, TypeId, u32),
@@ -144,14 +149,21 @@ pub enum Chain {
     Build,
     Connect,
     Program,
-    // Program (without Debug): connect as a plain programmer, write the firmware, disconnect
+    // Program (without Debug): build, connect as a plain programmer, write the firmware, disconnect
+    FlashBuild,
     FlashConnect,
     Flash,
 }
 
 impl Chain {
+    // MDB is a plain programmer now
     pub fn flashing(self) -> bool {
         matches!(self, Chain::FlashConnect | Chain::Flash)
+    }
+
+    // Program was pressed, and not Debug
+    pub fn programs(self) -> bool {
+        self == Chain::FlashBuild || self.flashing()
     }
 }
 
@@ -160,6 +172,11 @@ pub enum Request {
     Open,
     New,
     Settings,
+    // the Project tab of it
+    ProjectSettings,
+    // the quick menu, at one of its lists
+    Menu(crate::palette::Mode),
+    OpenPath(PathBuf),
     // software breakpoints were turned on outside the Settings window
     SoftwareBreakpointsOn,
 }
@@ -171,6 +188,18 @@ pub enum Notice {
     TooMany,
     // software breakpoints are on, but the running session started without them
     NewSession,
+}
+
+// Something that did not work and needs more room than the status line.
+pub struct Message {
+    pub title: String,
+    pub text: String,
+    pub offer: Option<Offer>,
+}
+
+pub enum Offer {
+    // copy the project file here (another worktree) and open it
+    CopyProject(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -200,6 +229,12 @@ pub struct App {
     pub hw: Option<Breakpoints>,
     pub sw_support: Option<bool>,
     pub notice: Option<Notice>,
+    pub message: Option<Message>,
+    pub git: Git,
+    // the message being written; kept until it is committed
+    pub commit_text: String,
+    // write the commit once the files are added
+    pub commit_next: bool,
     // MDB refused a breakpoint. Nothing can be set or deleted from then on: its Delete reports
     // no error, but the tool keeps the old breakpoints until a new session.
     pub bp_stuck: bool,
@@ -229,6 +264,10 @@ pub struct App {
     // each frame's locals as value trees, and what changed since the last stop
     pub locals: Vec<Vec<Node>>,
     pub locals_changed: HashSet<String>,
+    // W0 to W15 at this stop (PIC24/dsPIC), to find the top frame's locals
+    core_regs: Vec<u32>,
+    // where locals are from W14, for an ELF that gives them from the frame; learned at a stop
+    frame_base: Option<i32>,
     pub dwarf: Dwarf,
     // the value being edited: tree path and text
     pub editing: Option<(String, String)>,
@@ -251,6 +290,8 @@ pub struct App {
     pub text_active: bool,
     pub text_all: bool,
     pub chain: Option<Chain>,
+    // the Program that is running built first
+    pub built_first: bool,
     pub request: Option<Request>,
     pub hints: HashMap<Action, String>,
     pub mods: Mods,
@@ -284,6 +325,10 @@ impl App {
             hw: None,
             sw_support: None,
             notice: None,
+            message: None,
+            git: Git::new(Path::new("")),
+            commit_text: String::new(),
+            commit_next: false,
             bp_stuck: false,
             bp_leaving: 0,
             setup: Vec::new(),
@@ -304,6 +349,8 @@ impl App {
             frame: 0,
             locals: Vec::new(),
             locals_changed: HashSet::new(),
+            core_regs: Vec::new(),
+            frame_base: None,
             dwarf: Dwarf::default(),
             editing: None,
             watches: Vec::new(),
@@ -322,6 +369,7 @@ impl App {
             text_active: false,
             text_all: false,
             chain: None,
+            built_first: false,
             request: None,
             hints: HashMap::new(),
             mods: Mods::new(PathBuf::new()),
@@ -491,6 +539,7 @@ impl App {
     }
 
     pub fn reload_elf(&mut self) {
+        self.frame_base = None;
         // a debug build or not: __DEBUG may change
         self.source.cond_wanted = true;
         self.elf_stamp = source::stamp(&self.cfg.elf);
@@ -651,6 +700,7 @@ impl App {
         self.watch_disk();
         self.poll_cond();
         self.poll_mods();
+        self.poll_git();
     }
 
     fn handle(&mut self, o: Out<Tag>) {
@@ -766,6 +816,16 @@ impl App {
             Tag::Backtrace => {
                 self.frames = parse::parse_backtrace(lines);
                 self.build_locals();
+                self.find_locals();
+            }
+            Tag::CoreRegs => {
+                self.core_regs = parse::parse_x(lines).unwrap_or_default();
+                self.read_stack();
+            }
+            Tag::Stack(start) => {
+                if let Ok(words) = parse::parse_x(lines) {
+                    self.place_locals(start, &to_bytes(&words, self.unit()));
+                }
             }
             Tag::Watch(id) => {
                 let v = parse::parse_print(lines).map(|text| {
@@ -868,6 +928,7 @@ impl App {
         match self.source.save(p, overwrite) {
             Ok(()) => {
                 self.status = format!("saved {}", name_of(p));
+                self.git.stale();
                 true
             }
             Err(e) => {
@@ -924,7 +985,7 @@ impl App {
 
     // Read the project folder now. A normal one is done at once; a huge one goes on in the
     // background and watch_disk takes it when it is ready.
-    fn scan_files(&mut self) {
+    pub fn scan_files(&mut self) {
         self.start_scan();
         self.take_scan(Duration::from_millis(200));
     }
@@ -997,20 +1058,165 @@ impl App {
             }
         }
         self.scan_files();
+        self.git.stale();
         self.status = format!("{done}; #include lines and the build files are not changed");
+    }
+
+    // ---- git
+
+    fn poll_git(&mut self) {
+        let Some((job, result)) = self.git.poll(&self.cfg.source_root, &self.ctx) else { return };
+        let commit_next = std::mem::take(&mut self.commit_next);
+        match result {
+            Ok(done) => {
+                self.status = done;
+                match job {
+                    git::Job::Commit(_) => self.commit_text.clear(),
+                    git::Job::Stage { .. } if commit_next => self.request = Some(Request::Menu(crate::palette::Mode::Commit)),
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                self.status.clear();
+                self.cannot(job.failed(), e);
+            }
+        }
+        if job.changes_files() {
+            // the files on disk are others now
+            self.source.refresh();
+            self.scan_files();
+        }
+    }
+
+    fn cannot(&mut self, title: &str, text: String) {
+        self.message = Some(Message { title: title.into(), text, offer: None });
+    }
+
+    // Start a git command, and say so.
+    fn git_job(&mut self, job: git::Job) {
+        self.message = None;
+        self.status = job.doing().into();
+        self.git.start(job);
+    }
+
+    pub fn commit(&mut self) {
+        if !self.git.busy && !self.commit_text.trim().is_empty() {
+            self.git_job(git::Job::Commit(self.commit_text.clone()));
+        }
+    }
+
+    pub fn push(&mut self) {
+        if !self.git.busy {
+            self.git_job(git::Job::Push);
+        }
+    }
+
+    pub fn pull(&mut self) {
+        if !self.git.busy && self.files_may_change("Not pulled") {
+            self.git_job(git::Job::Pull);
+        }
+    }
+
+    pub fn switch_branch(&mut self, b: &git::Branch) {
+        if !b.current && !self.git.busy && self.files_may_change("Branch not switched") {
+            self.git_job(git::Job::Switch(b.clone()));
+        }
+    }
+
+    // Git is about to change files on disk: not under unsaved changes or a build.
+    fn files_may_change(&mut self, title: &str) -> bool {
+        let dirty = self.source.dirty_files().len();
+        if dirty > 0 {
+            let files = if dirty == 1 { "One file has".to_string() } else { format!("{dirty} files have") };
+            self.cannot(title, format!("{files} unsaved changes here. Save or reload first: git is about to change files on disk."));
+        } else if self.build.running || self.chain.is_some() {
+            self.cannot(title, "Wait until the build or the programming is done: it reads the files on disk.".into());
+        } else {
+            return true;
+        }
+        false
+    }
+
+    // Open this project's file in another worktree.
+    pub fn open_worktree(&mut self, w: &git::Worktree) {
+        let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()).filter(|_| !w.current) else { return };
+        let Ok(rel) = self.cfg.path.strip_prefix(&root).map(Path::to_path_buf) else {
+            self.cannot("Worktree not opened", format!("{} is not in the repository, so the other worktree has none of its own.", self.cfg.path.display()));
+            return;
+        };
+        let to = w.path.join(&rel);
+        if to.is_file() {
+            self.request = Some(Request::OpenPath(to));
+        } else {
+            let text = format!("The worktree {} has no {}: project files are often left out of git. MPSDE can copy this one there. Paths in it that lead to this worktree will lead to that one.", w.name(), rel.display());
+            self.message = Some(Message { title: "No project in that worktree".into(), text, offer: Some(Offer::CopyProject(to)) });
+        }
+    }
+
+    pub fn accept(&mut self, o: Offer) {
+        match o {
+            Offer::CopyProject(to) => match self.copy_project(&to) {
+                Ok(()) => self.request = Some(Request::OpenPath(to)),
+                Err(e) => self.cannot("Project not copied", e),
+            },
+        }
+    }
+
+    fn copy_project(&self, to: &Path) -> Result<(), String> {
+        let named = |e: std::io::Error| format!("{}: {e}", to.display());
+        let root = self.git.repo.as_ref().map(|r| r.root.clone()).ok_or("not in a git repository")?;
+        let rel = self.cfg.path.strip_prefix(&root).map_err(|e| e.to_string())?;
+        let there = to.ancestors().nth(rel.components().count()).ok_or("no such folder")?;
+        let text = std::fs::read_to_string(&self.cfg.path).map_err(|e| e.to_string())?;
+        // only whole folders: not /fw in /fw-old
+        let text = text.replace(&format!("{}/", root.display()), &format!("{}/", there.display()));
+        let mut f = std::fs::File::options().write(true).create_new(true).open(to).map_err(named)?;
+        std::io::Write::write_all(&mut f, text.as_bytes()).map_err(named)
+    }
+
+    // git add, and the opposite. A file with unsaved changes is saved first: git reads the disk.
+    pub fn stage(&mut self, add: Vec<PathBuf>, remove: Vec<PathBuf>) {
+        if self.git.busy || add.is_empty() && remove.is_empty() {
+            return;
+        }
+        for p in &add {
+            if self.source.is_dirty(p) && !self.save_file(p, false) {
+                return;
+            }
+        }
+        self.git_job(git::Job::Stage { add, remove });
     }
 
     // ---- toolbar actions
 
     // Program: write the firmware so that it stays on the chip and runs without the probe. A debug
     // session ends first, because MDB programs differently there (debug code, chip held by the probe).
+    // It builds first, unless the project says not to: what is on the chip is then what is in the
+    // editor.
     pub fn program(&mut self) {
-        if !self.can_program() {
+        self.program_with(false);
+    }
+
+    // `clean`: build everything again first, whatever the project says about building.
+    pub fn program_with(&mut self, clean: bool) {
+        if !self.can_program() || clean && !self.can_clean() {
             return;
         }
+        self.built_first = clean || self.cfg.file.build.builds_first();
+        if self.built_first {
+            self.chain = Some(Chain::FlashBuild);
+            self.start_build_with(clean);
+        } else {
+            self.flash();
+        }
+    }
+
+    fn flash(&mut self) {
+        self.chain = None;
         let image = self.cfg.image();
         if !image.is_file() {
-            self.status = format!("no firmware to program: {} is missing, build first", image.display());
+            let why = if self.built_first { "the build did not make it" } else { "build first" };
+            self.status = format!("no firmware to program: {} is missing, {why}", image.display());
             return;
         }
         if self.mdb.is_some() {
@@ -1075,14 +1281,18 @@ impl App {
     }
 
     pub fn debug(&mut self) {
-        if self.chain.is_some() || self.build.running {
+        self.debug_with(false);
+    }
+
+    pub fn debug_with(&mut self, clean: bool) {
+        if self.chain.is_some() || self.build.running || clean && !self.can_clean() {
             return;
         }
         if self.cfg.build_command.is_empty() {
             self.debug_next();
         } else {
             self.chain = Some(Chain::Build);
-            self.start_build();
+            self.start_build_with(clean);
         }
     }
 
@@ -1109,7 +1319,15 @@ impl App {
         self.load();
     }
 
+    pub fn can_clean(&self) -> bool {
+        !self.cfg.build_command.is_empty() && self.cfg.file.build.clean_command().is_some()
+    }
+
     pub fn start_build(&mut self) {
+        self.start_build_with(false);
+    }
+
+    pub fn start_build_with(&mut self, clean: bool) {
         if self.build.running || self.cfg.build_command.is_empty() || self.chain.is_some_and(Chain::flashing) {
             return;
         }
@@ -1122,15 +1340,17 @@ impl App {
         self.build.running = true;
         self.build.lines.lock().unwrap().clear();
         *self.build.result.lock().unwrap() = None;
-        let cmd = self.cfg.build_command.clone();
+        let clean = self.cfg.file.build.clean_command().filter(|_| clean);
+        let commands: Vec<String> = clean.into_iter().chain([self.cfg.build_command.clone()]).collect();
         let dir = self.cfg.dir.clone();
         let lines = self.build.lines.clone();
-        let result = self.build.result.clone();
+        let done = self.build.result.clone();
         let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
+        let wake = ctx.clone();
+        let run = move |cmd: &str| {
             lines.lock().unwrap().push(format!("$ {cmd}"));
-            let child = Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", build_path()).stdout(Stdio::piped()).spawn();
-            let ok = match child {
+            let child = Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).current_dir(&dir).env("PATH", build_path()).stdout(Stdio::piped()).spawn();
+            match child {
                 Ok(mut c) => {
                     for l in BufReader::new(c.stdout.take().unwrap()).lines().map_while(Result::ok) {
                         lines.lock().unwrap().push(l);
@@ -1142,14 +1362,31 @@ impl App {
                     lines.lock().unwrap().push(e.to_string());
                     false
                 }
-            };
-            *result.lock().unwrap() = Some(ok);
-            ctx.request_repaint();
+            }
+        };
+        std::thread::spawn(move || {
+            // a build after a failed clean would not be a clean one
+            let ok = commands.iter().all(|c| run(c));
+            *done.lock().unwrap() = Some(ok);
+            wake.request_repaint();
         });
     }
 
     pub fn build_result(&self) -> Option<bool> {
         *self.build.result.lock().unwrap()
+    }
+
+    // The Build tab empty again; a build that is running goes on and adds its next lines.
+    pub fn clear_build(&mut self) {
+        self.build.lines.lock().unwrap().clear();
+        if !self.build.running {
+            *self.build.result.lock().unwrap() = None;
+        }
+    }
+
+    pub fn clear_console(&mut self) {
+        self.console_dropped += self.console.len();
+        self.console.clear();
     }
 
     fn poll_build(&mut self) {
@@ -1161,12 +1398,13 @@ impl App {
         if ok {
             self.status = "build OK".into();
             self.reload_elf();
-            if self.chain == Some(Chain::Build) {
-                self.debug_next();
+            match self.chain {
+                Some(Chain::Build) => self.debug_next(),
+                Some(Chain::FlashBuild) => self.flash(),
+                _ => {}
             }
         } else {
-            self.chain = None;
-            self.status = "build FAILED".into();
+            self.status = if self.chain.take() == Some(Chain::FlashBuild) { "build FAILED, nothing programmed" } else { "build FAILED" }.into();
         }
     }
 
@@ -1484,6 +1722,101 @@ impl App {
         self.mods.dirty = true;
     }
 
+    // MDB prints a local's value but not where it is. Statics have an address in the ELF. Others are
+    // on the stack or in a core register, and on PIC24/dsPIC both are data memory: W0 to W15 are at
+    // 0x0 to 0x1E, and W14 points to the running function's frame. So the top frame's locals are
+    // found there, and each one can be edited once its memory holds the value MDB printed.
+    fn find_locals(&mut self) {
+        self.core_regs.clear();
+        if self.cfg.family == Some(Family::Pic16) && !self.at_entry() && !self.placed_locals().is_empty() {
+            self.send_quiet("x /rxh16 0x0", Tag::CoreRegs);
+        }
+    }
+
+    // Stopped on a function's first instruction: its frame does not exist yet.
+    fn at_entry(&self) -> bool {
+        let func = self.frames.first().and_then(|f| f.text.split(" (").next()).map(str::trim);
+        let entry = func.and_then(|f| self.symbols.get(f)).map(|s| s.address);
+        entry.is_some() && entry == self.stop.as_ref().map(|s| s.address)
+    }
+
+    // The top frame's locals that have no address yet: which one, its type and its place.
+    fn placed_locals(&self) -> Vec<(usize, TypeId, Place)> {
+        let (Some(f), Some(nodes)) = (self.frames.first(), self.locals.first()) else { return Vec::new() };
+        let func = f.text.split(" (").next().map(str::trim);
+        let twice = |n: &Node| nodes.iter().filter(|m| m.name == n.name).count() > 1;
+        let var = |n: &Node| self.dwarf.variable(func, &n.name).filter(|v| v.address.is_none());
+        nodes.iter().enumerate().filter(|(_, n)| !twice(n)).filter_map(|(i, n)| var(n).and_then(|v| Some((i, v.ty, v.place?)))).collect()
+    }
+
+    // `base`: the frame from W14, for locals the ELF gives from the frame.
+    fn address_of(&self, p: Place, base: i32) -> Option<u32> {
+        let reg = |n: u32| self.core_regs.get(n as usize).copied();
+        match p {
+            Place::Reg(n) if n < 16 => Some(n * 2),
+            Place::Reg(_) => None,
+            Place::Based(n, o) => reg(n)?.checked_add_signed(o),
+            Place::Frame(o) => reg(14)?.checked_add_signed(base + o),
+        }
+    }
+
+    fn read_stack(&mut self) {
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for (_, ty, p) in self.placed_locals() {
+            let size = self.dwarf.size_of(ty);
+            for base in FRAME_BASES {
+                spans.extend(self.address_of(p, base).filter(|_| !matches!(p, Place::Reg(_))).map(|a| (a, a + size)));
+            }
+        }
+        // registers only: they are here already
+        let Some(start) = spans.iter().map(|s| s.0 & !1).min() else {
+            let regs = to_bytes(&self.core_regs, 2);
+            return self.place_locals(0, &regs);
+        };
+        let end = spans.iter().map(|s| s.1).max().unwrap_or(start).min(start + MAX_WATCH_BYTES);
+        self.send_quiet(format!("x /rxh{} 0x{start:x}", (end - start).div_ceil(2)), Tag::Stack(start));
+    }
+
+    // The stack was read: give the locals whose memory holds the value MDB printed their addresses.
+    fn place_locals(&mut self, start: u32, stack: &[u8]) {
+        let regs = to_bytes(&self.core_regs, 2);
+        let placed = self.placed_locals();
+        let read = |ty: TypeId, p: Place, base: i32| {
+            let addr = self.address_of(p, base)?;
+            let (from, bytes) = if matches!(p, Place::Reg(_)) { (0, &regs[..]) } else { (start, stack) };
+            let at = addr.checked_sub(from)? as usize;
+            Some(self.dwarf.decode("", ty, bytes.get(at..at + self.dwarf.size_of(ty) as usize)?, addr))
+        };
+        // from the frame: the distance from W14 at which the most of them have their values, if that
+        // is at least half of them and no other distance does as well
+        let framed: Vec<_> = placed.iter().filter(|(.., p)| matches!(p, Place::Frame(_))).collect();
+        let base = self.frame_base.or_else(|| {
+            let fits = |b: i32| framed.iter().filter(|(i, ty, p)| read(*ty, *p, b).is_some_and(|m| self.locals[0][*i].same_as(&m))).count();
+            let counts = FRAME_BASES.map(|b| (fits(b), b));
+            let most = counts.iter().max_by_key(|c| c.0).filter(|c| c.0 > 0 && c.0 * 2 >= framed.len())?;
+            (counts.iter().filter(|c| c.0 == most.0).count() == 1).then_some(most.1)
+        });
+        let found: Vec<(usize, Node)> = placed
+            .iter()
+            .filter(|(.., p)| base.is_some() || !matches!(p, Place::Frame(_)))
+            .filter_map(|&(i, ty, p)| Some((i, read(ty, p, base.unwrap_or(0))?)))
+            .collect();
+        self.frame_base = base;
+        for (i, mem) in found {
+            self.locals[0][i].take_edits(&mem);
+        }
+    }
+
+    // Why a value of the locals cannot be changed.
+    pub fn fixed_reason(&self) -> &'static str {
+        match self.cfg.family {
+            _ if self.frame > 0 => "Only locals of the top function in the call stack can be changed here",
+            Some(Family::Pic16) if self.at_entry() => "The function has only just been entered: step once to change its locals",
+            Some(Family::Pic16) => "The build does not say where this local is stored right now (optimized code), so it cannot be changed",
+            _ => "MDB does not say where this local is stored on this chip, so it cannot be changed. Static and global variables can",
+        }
+    }
+
     // ---- mods
 
     // Every mod's `watch` list becomes hidden watches owned by that mod.
@@ -1622,7 +1955,7 @@ impl App {
             self.status = "halt the target to change a value".into();
             return;
         }
-        let value = match self.dwarf.encode(edit, text) {
+        let value = match dwarf::encode(edit, text) {
             Ok(v) => v,
             Err(e) => {
                 self.status = format!("edit: {e}");
@@ -1799,6 +2132,10 @@ impl App {
 
 const MAX_WATCH_BYTES: u32 = 4096;
 
+// How far from W14 a PIC24/dsPIC function's frame can begin: a call pushes the return address
+// (4 bytes) and LNK the old W14 (2), and the stack grows up.
+const FRAME_BASES: [i32; 7] = [0, -2, -4, -6, -8, -10, -12];
+
 const BP_STUCK: &str = "MDB refused a breakpoint: the chip has no more, and breakpoints cannot change in this session. Press Debug to start a new one";
 
 fn name_of(p: &Path) -> String {
@@ -1813,7 +2150,7 @@ fn hwtool_command(tool: &str, programmer: bool) -> String {
 
 // Opened from Finder or Spotlight the app gets only /usr/bin:/bin:/usr/sbin:/sbin;
 // build scripts often need Homebrew's tools too.
-fn build_path() -> String {
+pub fn build_path() -> String {
     let mut path = std::env::var("PATH").unwrap_or_default();
     for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
         if !path.split(':').any(|p| p == extra) {
@@ -2100,6 +2437,120 @@ done
         f.settle();
         assert_eq!(f.states(), [BpState::Set(0), BpState::Set(1), BpState::Set(2)]);
         assert!(!f.shows("Software breakpoints are on") && f.app.notice.is_none());
+    }
+
+    // MDB prints locals without saying where they are: found on the stack and in the registers.
+    #[test]
+    fn locals_on_the_stack_get_an_address_when_the_memory_agrees() {
+        let mut f = Fake::new("stack", 1);
+        let a = &mut f.app;
+        a.cfg.family = Some(Family::Pic16);
+        let var = |off: u32, name: &str, ty: u32, at: &str| format!(" <2><{off:x}>: Abbrev Number: 3 (DW_TAG_variable)\n    <1>   DW_AT_name        : {name}\n    <1>   DW_AT_type        : <0x{ty:x}>\n    <1>   DW_AT_location    : 2 byte block: 0 0 \t({at})\n");
+        let elf = |frame: &str, i: &str| {
+            Dwarf::parse(&[
+                " <1><10>: Abbrev Number: 1 (DW_TAG_base_type)\n    <1>   DW_AT_name        : int\n    <1>   DW_AT_byte_size   : 2\n    <1>   DW_AT_encoding    : 5\t(signed)\n".to_string(),
+                " <1><11>: Abbrev Number: 4 (DW_TAG_structure_type)\n    <1>   DW_AT_name        : pt\n    <1>   DW_AT_byte_size   : 4\n <2><12>: Abbrev Number: 5 (DW_TAG_member)\n    <1>   DW_AT_name        : x\n    <1>   DW_AT_type        : <0x10>\n    <1>   DW_AT_data_member_location: 0\n <2><13>: Abbrev Number: 5 (DW_TAG_member)\n    <1>   DW_AT_name        : y\n    <1>   DW_AT_type        : <0x10>\n    <1>   DW_AT_data_member_location: 2\n".to_string(),
+                format!(" <1><20>: Abbrev Number: 2 (DW_TAG_subprogram)\n    <1>   DW_AT_name        : step\n    <1>   DW_AT_frame_base  : 1 byte block: 0 \t({frame})\n"),
+                var(0x30, "i", 0x10, i),
+                var(0x40, "p", 0x11, "DW_OP_fbreg: 8"),
+                var(0x50, "r", 0x10, "DW_OP_reg2 (r2)"),
+                var(0x60, "wrong", 0x10, "DW_OP_breg14 (r14): 20"),
+            ].concat())
+        };
+        let edits = |a: &App| -> Vec<Option<u32>> {
+            let mut v = Vec::new();
+            for n in &a.locals[0] {
+                n.visit("", &mut |_, n| if n.children.is_empty() { v.push(n.edit.as_ref().map(|e| e.addr)) });
+            }
+            v
+        };
+        let mut stop = |frame: &str, i: &str, shift: usize| {
+            a.dwarf = elf(frame, i);
+            a.frame_base = None;
+            let local = |n: &str, v: &str| (n.to_string(), v.to_string());
+            a.frames = vec![Frame { text: "step () ".into(), locals: vec![local("i", "-3"), local("p", "{ 7 300 }"), local("r", "258"), local("wrong", "9")], ..Default::default() }];
+            a.build_locals();
+            assert_eq!(edits(a), [None; 5], "not before the memory was read");
+            a.core_regs = vec![0; 16];
+            (a.core_regs[2], a.core_regs[14]) = (258, 0x1010);
+            // from 0x1000: i at 0x1014, p at 0x1018 (both moved by `shift`)
+            let mut stack = vec![0u8; 64];
+            stack[0x14 - shift..0x16 - shift].copy_from_slice(&(-3i16).to_le_bytes());
+            stack[0x18 - shift..0x1C - shift].copy_from_slice(&[7, 0, 0x2C, 1]);
+            a.place_locals(0x1000, &stack);
+            edits(a)
+        };
+        // XC16: the frame is W14. The memory of `wrong` holds something else, so it stays as it is
+        assert_eq!(stop("DW_OP_reg14 (r14)", "DW_OP_fbreg: 4", 0), [Some(0x1014), Some(0x1018), Some(0x101A), Some(4), None]);
+        // a newer ELF: the frame starts before the return address, which the values tell
+        assert_eq!(stop("DW_OP_call_frame_cfa", "DW_OP_fbreg: 4", 6), [Some(0x100E), Some(0x1012), Some(0x1014), Some(4), None]);
+        assert_eq!(a.frame_base, Some(-6));
+        assert_eq!(a.fixed_reason().split(':').next(), Some("The build does not say where this local is stored right now (optimized code), so it cannot be changed"));
+        // on the function's first instruction W14 is still the caller's
+        a.stop = Some(Stop::default());
+        assert!(!a.at_entry());
+    }
+
+    #[test]
+    fn program_builds_first_and_stops_when_the_build_fails() {
+        let mut f = Fake::new("build-program", 1);
+        f.app.cfg.file.build.command = "echo x > t.elf".into();
+        f.app.cfg.build_command = f.app.cfg.file.build.command.clone();
+        f.app.program();
+        assert_eq!(f.app.chain, Some(Chain::FlashBuild));
+        f.until("programming", |a| a.chain.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        assert!(f.dir.join("t.elf").is_file() && f.log().contains("Hwtool pickit5 -p"));
+        // a failed build leaves the chip alone, and an open session too
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        f.app.cfg.build_command = "false".into();
+        f.app.program();
+        f.until("the build", |a| a.chain.is_none() && !a.build.running);
+        assert_eq!(f.app.status, "build FAILED, nothing programmed");
+        assert!(f.app.mdb.is_some());
+        assert_eq!(f.log().matches("Program ").count(), 1);
+        // switched off in the project: straight to the chip
+        f.app.cfg.file.build.build_before_program = Some(false);
+        f.app.program();
+        assert_eq!(f.app.chain, Some(Chain::FlashConnect));
+        f.until("programming", |a| a.chain.is_none());
+        assert_eq!(f.log().matches("Program ").count(), 2);
+    }
+
+    #[test]
+    fn clean_and_build_runs_both_and_stops_when_the_first_fails() {
+        let mut f = Fake::new("clean", 1);
+        let set = |a: &mut App, clean: &str| {
+            a.cfg.file.build.command = "cat old.o; echo built # really".into();
+            a.cfg.file.build.clean = Some(clean.into());
+            a.cfg.build_command = a.cfg.file.build.command.clone();
+        };
+        std::fs::write(f.dir.join("old.o"), "old\n").unwrap();
+        let lines = |f: &mut Fake, clean: bool| {
+            f.app.start_build_with(clean);
+            f.until("the build", |a| !a.build.running);
+            f.app.build.lines.lock().unwrap().join("|")
+        };
+        set(&mut f.app, "rm old.o; exit 3");
+        assert_eq!(lines(&mut f, false), "$ cat old.o; echo built # really|old|built");
+        assert_eq!(lines(&mut f, true), "$ rm old.o; exit 3");
+        assert_eq!(f.app.build_result(), Some(false));
+        set(&mut f.app, "rm -f old.o");
+        assert!(lines(&mut f, true).starts_with("$ rm -f old.o|$ cat old.o; echo built # really|cat: "));
+        f.app.clear_build();
+        assert!(f.app.build.lines.lock().unwrap().is_empty() && f.app.build_result().is_none());
+        // Program with a clean build builds even when the project says not to
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        f.app.cfg.file.build.build_before_program = Some(false);
+        f.app.program_with(true);
+        assert_eq!(f.app.chain, Some(Chain::FlashBuild));
+        f.until("programming", |a| a.chain.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        // no way to clean: nothing starts
+        f.app.cfg.file.build.clean = None;
+        f.app.debug_with(true);
+        assert!(!f.app.can_clean() && f.app.chain.is_none() && !f.app.build.running);
     }
 
     #[test]

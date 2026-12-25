@@ -6,6 +6,7 @@ use crate::family::{Family, core_name};
 use crate::project::Config;
 
 pub const ELF: &str = "build/app.elf";
+pub const CLEAN: &str = "rm -f build/app.elf";
 
 fn quoted(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=,".contains(c)) { s.into() } else { format!("'{}'", s.replace('\'', "'\\''")) }

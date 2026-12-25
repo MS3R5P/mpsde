@@ -40,7 +40,19 @@ pub struct Member {
 #[derive(Clone, Copy, Debug)]
 pub struct Var {
     pub address: Option<u32>,
+    // a local without a fixed address: where it is while its function runs
+    pub place: Option<Place>,
     pub ty: TypeId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    // in this core register
+    Reg(u32),
+    // at this register plus an offset
+    Based(u32, i32),
+    // an offset from the function's frame, which the ELF gives as a rule and not as a register
+    Frame(i32),
 }
 
 #[derive(Default)]
@@ -81,6 +93,24 @@ impl Die {
         let v = self.get("DW_AT_location")?;
         let i = v.find("DW_OP_addr: ")?;
         u32::from_str_radix(v[i + 12..].split(|c: char| !c.is_ascii_hexdigit()).next()?, 16).ok()
+    }
+    // "1 byte block: 50 (DW_OP_reg0 (r0))", "2 byte block: 7e 4 (DW_OP_breg14 (r14): 4)",
+    // "2 byte block: 91 4 (DW_OP_fbreg: 4)". Anything with more than one step is not taken.
+    fn place(&self, attr: &str) -> Option<Place> {
+        let v = self.get(attr)?;
+        if v.matches("DW_OP_").count() != 1 {
+            return None;
+        }
+        let op = &v[v.find("DW_OP_")? + 6..];
+        let offset = || op.rsplit_once(':')?.1.trim().trim_end_matches(')').trim().parse::<i32>().ok();
+        let reg = |t: &str| t.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok();
+        if op.starts_with("fbreg") {
+            Some(Place::Frame(offset()?))
+        } else if let Some(t) = op.strip_prefix("breg") {
+            Some(Place::Based(reg(t)?, offset()?))
+        } else {
+            Some(Place::Reg(reg(op.strip_prefix("reg")?)?))
+        }
     }
 }
 
@@ -155,9 +185,10 @@ impl Dwarf {
         }
         let names: HashMap<u64, String> = dies.iter().filter_map(|d| d.name().map(|n| (d.off, n))).collect();
         let mut dw = Dwarf::default();
-        let mut func: Vec<(usize, String)> = Vec::new();
+        // the functions around this entry: depth, name, the register their frame is at
+        let mut func: Vec<(usize, String, Option<Place>)> = Vec::new();
         for (i, d) in dies.iter().enumerate() {
-            while func.last().is_some_and(|(depth, _)| *depth >= d.depth) {
+            while func.last().is_some_and(|(depth, ..)| *depth >= d.depth) {
                 func.pop();
             }
             let ty = match d.tag.as_str() {
@@ -227,7 +258,7 @@ impl Dwarf {
                 "DW_TAG_subprogram" => {
                     let name = d.name().or_else(|| d.reference("DW_AT_specification").or(d.reference("DW_AT_abstract_origin")).and_then(|o| names.get(&o).cloned()));
                     if let Some(n) = name {
-                        func.push((d.depth, n));
+                        func.push((d.depth, n, d.place("DW_AT_frame_base")));
                     }
                 }
                 "DW_TAG_variable" | "DW_TAG_formal_parameter" => {
@@ -235,10 +266,19 @@ impl Dwarf {
                     let name = d.name().or_else(|| spec.and_then(|o| names.get(&o).cloned()));
                     let ty = d.reference("DW_AT_type").or_else(|| spec.and_then(|o| dies.iter().find(|x| x.off == o)?.reference("DW_AT_type")));
                     let (Some(name), Some(ty)) = (name, ty) else { continue };
-                    let var = Var { address: d.address(), ty };
+                    let mut var = Var { address: d.address(), place: d.place("DW_AT_location"), ty };
                     match func.last() {
-                        Some((_, f)) => {
-                            dw.locals.entry(f.clone()).or_default().entry(name).or_insert(var);
+                        Some((_, f, frame)) => {
+                            var.place = match (var.place, frame) {
+                                (Some(Place::Frame(o)), Some(Place::Reg(r))) => Some(Place::Based(*r, o)),
+                                (Some(Place::Frame(o)), Some(Place::Based(r, b))) => Some(Place::Based(*r, b + o)),
+                                (p, _) => p,
+                            };
+                            let known = dw.locals.entry(f.clone()).or_default().entry(name).or_insert(var);
+                            // two blocks with a variable of the same name: which one is meant is not known
+                            if known.place != var.place {
+                                known.place = None;
+                            }
                         }
                         None if var.address.is_some() => {
                             dw.globals.entry(name).or_insert(var);
@@ -487,36 +527,41 @@ impl Dwarf {
         }
         n
     }
+}
 
-    // The value to store for an edit, as the raw bits of the field.
-    pub fn encode(&self, e: &Edit, text: &str) -> Result<u64, String> {
-        let text = text.trim();
-        let bits = e.bits.map_or(e.size * 8, |(_, w)| w);
-        let int = |t: &str| -> Result<u64, String> {
-            let v = parse_value(t).ok_or_else(|| format!("not a number: {t}"))?;
-            let fits = if bits >= 64 { true } else if t.starts_with('-') { (v as i64) >= -(1i64 << (bits - 1)) } else { v <= mask(bits) };
-            if fits { Ok(v & mask(bits)) } else { Err(format!("{t} does not fit in {bits} bits")) }
-        };
-        match &e.kind {
-            EditKind::Int { .. } | EditKind::Pointer => int(text),
-            EditKind::Bool => match text {
-                "true" | "1" => Ok(1),
-                "false" | "0" => Ok(0),
-                _ => Err("true or false".into()),
-            },
-            EditKind::Enum(values) => match values.iter().find(|(_, n)| n == text) {
-                Some((v, _)) => Ok(*v as u64 & mask(bits)),
-                None => int(text),
-            },
-            EditKind::Float => {
-                let f: f64 = text.parse().map_err(|_| format!("not a number: {text}"))?;
-                Ok(if e.size == 8 { f.to_bits() } else { (f as f32).to_bits() as u64 })
-            }
+pub const MAX_CHILDREN: usize = 512;
+
+// The value to store for an edit, as the raw bits of the field.
+pub fn encode(e: &Edit, text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let bits = e.bits.map_or(e.size * 8, |(_, w)| w);
+    let int = |t: &str| -> Result<u64, String> {
+        let v = parse_value(t).or_else(|| one_char(t).filter(|_| bits == 8)).ok_or_else(|| if t.is_empty() { "type a value".to_string() } else { format!("not a number: {t}") })?;
+        let fits = if bits >= 64 { true } else if t.starts_with('-') { (v as i64) >= -(1i64 << (bits - 1)) } else { v <= mask(bits) };
+        if fits { Ok(v & mask(bits)) } else { Err(format!("{t} does not fit in {bits} bits")) }
+    };
+    match &e.kind {
+        EditKind::Int { .. } | EditKind::Pointer => int(text),
+        EditKind::Bool => parse_value(text).filter(|v| *v < 2).ok_or_else(|| "true or false".into()),
+        EditKind::Enum(values) => match values.iter().find(|(_, n)| n == text) {
+            Some((v, _)) => Ok(*v as u64 & mask(bits)),
+            None => int(text),
+        },
+        EditKind::Float => {
+            let f: f64 = text.parse().map_err(|_| format!("not a number: {text}"))?;
+            Ok(if e.size == 8 { f.to_bits() } else { (f as f32).to_bits() as u64 })
         }
     }
 }
 
-pub const MAX_CHILDREN: usize = 512;
+// A letter without its quotes, for a value of one byte: A
+fn one_char(t: &str) -> Option<u64> {
+    let mut it = t.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Some(c as u64),
+        _ => None,
+    }
+}
 
 fn le(b: &[u8]) -> u64 {
     b.iter().take(8).rev().fold(0, |a, &x| a << 8 | x as u64)
@@ -563,6 +608,9 @@ fn parse_value(t: &str) -> Option<u64> {
         "true" => return Some(1),
         "false" => return Some(0),
         _ => {}
+    }
+    if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        return u64::from_str_radix(b, 2).ok();
     }
     match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         Some(h) => u64::from_str_radix(h, 16).ok(),
@@ -683,6 +731,15 @@ impl Val {
         }
     }
 
+    // What the field starts with when the value is edited: something `encode` takes back.
+    pub fn edit_text(&self, fmt: Option<Fmt>) -> String {
+        match (self, fmt) {
+            (Val::Enum(_, Some(name)), None) => name.clone(),
+            (Val::Char(..), None) => self.show_as(Some(Fmt::Char)),
+            _ => self.show_as(fmt),
+        }
+    }
+
     // The value as a number, for plots and scripts.
     pub fn num(&self) -> Option<f64> {
         match self {
@@ -745,6 +802,35 @@ impl Node {
         Node { name: name.to_string(), ty, val: Val::None, children: Vec::new(), edit: None }
     }
 
+    // Take the addresses of the same value read from memory, when that memory holds what is shown
+    // here. False, and nothing taken, when it does not: then it is not where this value is.
+    pub fn take_edits(&mut self, mem: &Node) -> bool {
+        let same = self.same_as(mem);
+        if same {
+            self.copy_edits(mem);
+        }
+        same
+    }
+
+    pub fn same_as(&self, mem: &Node) -> bool {
+        if self.children.len() != mem.children.len() {
+            return false;
+        }
+        match (self.children.is_empty(), &self.val, &mem.val) {
+            (false, ..) => self.children.iter().zip(&mem.children).all(|(a, b)| a.same_as(b)),
+            // MDB prints fewer digits than the value has
+            (_, Val::Float(a), Val::Float(b)) => a == b || (a - b).abs() <= 1e-4 * a.abs().max(b.abs()) || a.is_nan() && b.is_nan(),
+            (_, a, b) => a.num().is_some() && a.num() == b.num(),
+        }
+    }
+
+    fn copy_edits(&mut self, mem: &Node) {
+        self.edit = mem.edit.clone();
+        for (a, b) in self.children.iter_mut().zip(&mem.children) {
+            a.copy_edits(b);
+        }
+    }
+
     // Every node with its C path: `cfg`, `cfg.uart`, `cfg.uart.baud`, `buf[3]`.
     pub fn visit(&self, path: &str, f: &mut impl FnMut(&str, &Node)) {
         f(path, self);
@@ -793,6 +879,58 @@ pub fn parse_raw(text: &str) -> Raw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn int(size: u32) -> Edit {
+        Edit { addr: 0, size, bits: None, kind: EditKind::Int { signed: true } }
+    }
+
+    #[test]
+    fn typed_values_in_every_notation() {
+        let ok = |e: &Edit, t: &str| encode(e, t).unwrap();
+        for t in ["65", "0x41", "0b1000001", "'A'", " 65 "] {
+            assert_eq!(ok(&int(2), t), 65, "{t}");
+        }
+        assert_eq!(ok(&int(2), "-2"), 0xFFFE);
+        for t in ["", "65536", "-32769", "12z", "0x", "-", "A"] {
+            assert!(encode(&int(2), t).is_err(), "{t}");
+        }
+        assert_eq!(ok(&int(1), "A"), 65);
+        let on = Edit { kind: EditKind::Bool, ..int(1) };
+        assert_eq!((ok(&on, "true"), ok(&on, "0x00")), (1, 0));
+        assert!(encode(&on, "2").is_err());
+        let mode = Edit { kind: EditKind::Enum(vec![(0, "OFF".into()), (2, "RUN".into())]), ..int(2) };
+        assert_eq!((ok(&mode, "RUN"), ok(&mode, "7")), (2, 7));
+        assert!(encode(&mode, "WALK").is_err());
+        assert_eq!(ok(&Edit { kind: EditKind::Float, ..int(4) }, "1.5"), 0x3FC0_0000);
+        // what the field starts with is always something it takes back
+        for v in [Val::Int { v: -4, size: 2, signed: true }, Val::Char(0x41, 1), Val::Char(0, 1), Val::Char(0x80, 1)] {
+            for f in [None, Some(Fmt::Dec), Some(Fmt::Hex), Some(Fmt::Char)] {
+                let size = if matches!(v, Val::Char(..)) { 1 } else { 2 };
+                if f == Some(Fmt::Char) && size == 2 {
+                    continue;
+                }
+                assert_eq!(ok(&int(size), &v.edit_text(f)) as u8, v.num().unwrap() as i64 as u8, "{v:?} {f:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn locals_know_their_register_or_place_on_the_stack() {
+        let text = " <1><10>: Abbrev Number: 1 (DW_TAG_base_type)\n    <11>   DW_AT_name        : int\n    <12>   DW_AT_byte_size   : 2\n    <13>   DW_AT_encoding    : 5\t(signed)\n \
+            <1><20>: Abbrev Number: 2 (DW_TAG_subprogram)\n    <21>   DW_AT_name        : step\n    <22>   DW_AT_frame_base  : 1 byte block: 5e \t(DW_OP_reg14 (r14))\n \
+            <2><30>: Abbrev Number: 3 (DW_TAG_variable)\n    <31>   DW_AT_name        : i\n    <32>   DW_AT_type        : <0x10>\n    <33>   DW_AT_location    : 2 byte block: 91 4 \t(DW_OP_fbreg: 4)\n \
+            <2><40>: Abbrev Number: 3 (DW_TAG_variable)\n    <41>   DW_AT_name        : j\n    <42>   DW_AT_type        : <0x10>\n    <43>   DW_AT_location    : 2 byte block: 7e 7e \t(DW_OP_breg14 (r14): -2)\n \
+            <2><50>: Abbrev Number: 3 (DW_TAG_variable)\n    <51>   DW_AT_name        : k\n    <52>   DW_AT_type        : <0x10>\n    <53>   DW_AT_location    : 1 byte block: 50 \t(DW_OP_reg0 (r0))\n \
+            <2><60>: Abbrev Number: 3 (DW_TAG_variable)\n    <61>   DW_AT_name        : k\n    <62>   DW_AT_type        : <0x10>\n    <63>   DW_AT_location    : 1 byte block: 51 \t(DW_OP_reg1 (r1))\n \
+            <2><70>: Abbrev Number: 3 (DW_TAG_variable)\n    <71>   DW_AT_name        : m\n    <72>   DW_AT_type        : <0x10>\n    <73>   DW_AT_location    : 0x40 (location list)\n \
+            <1><80>: Abbrev Number: 2 (DW_TAG_subprogram)\n    <81>   DW_AT_name        : newer\n    <82>   DW_AT_frame_base  : 1 byte block: 9c \t(DW_OP_call_frame_cfa)\n \
+            <2><90>: Abbrev Number: 3 (DW_TAG_variable)\n    <91>   DW_AT_name        : i\n    <92>   DW_AT_type        : <0x10>\n    <93>   DW_AT_location    : 2 byte block: 91 6 \t(DW_OP_fbreg: 6)\n";
+        let dw = Dwarf::parse(text);
+        let place = |f: &str, n: &str| dw.variable(Some(f), n).unwrap().place;
+        assert_eq!((place("step", "i"), place("step", "j")), (Some(Place::Based(14, 4)), Some(Place::Based(14, -2))));
+        assert_eq!((place("step", "k"), place("step", "m")), (None, None));
+        assert_eq!(place("newer", "i"), Some(Place::Frame(6)));
+    }
 
     // XC8's int8_t (encoding 6, "signed char"), uint8_t (8) and GCC's plain char (6, "char")
     #[test]

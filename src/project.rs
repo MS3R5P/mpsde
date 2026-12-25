@@ -59,12 +59,18 @@ impl Default for Tool {
 #[serde(default)]
 pub struct Build {
     pub command: String,
+    // what Clean and build runs first. Unset: worked out from the command when that is make or cmake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean: Option<String>,
     pub elf: String,
     // what Program writes when the ELF is not the whole firmware (a bootloader and an application,
     // the secure and non-secure halves of a TrustZone chip): the combined hex. Unset: MPLAB X's
     // unified hex next to the ELF, else the ELF.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    // Program builds first. Unset: yes, when there is something to build (`builds_first`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_before_program: Option<bool>,
     // folder the compiler ran in: DWARF file names are relative to it
     pub source_root: String,
     // -D macros the build passes (NAME or NAME=value), for greying inactive #if branches.
@@ -73,9 +79,74 @@ pub struct Build {
     pub defines: Vec<String>,
 }
 
+impl Build {
+    pub fn clean_command(&self) -> Option<String> {
+        let own = self.clean.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        own.map(String::from).or_else(|| clean_for(&self.command))
+    }
+
+    // What Program does when the project does not say: build first, unless there is no build command
+    // or an ELF was chosen as the thing to program. That one is written as it is.
+    pub fn builds_by_default(&self) -> bool {
+        let elf = |p: &String| Path::new(p.trim()).extension().is_some_and(|x| x.eq_ignore_ascii_case("elf"));
+        !self.command.trim().is_empty() && !self.image.as_ref().is_some_and(elf)
+    }
+
+    pub fn builds_first(&self) -> bool {
+        !self.command.trim().is_empty() && self.build_before_program.unwrap_or_else(|| self.builds_by_default())
+    }
+}
+
+// `make debug -j8` -> `make -j8 clean`: the same makefile and options with another target. None for
+// anything that is not plainly make or cmake: what a script leaves behind is not known here.
+fn clean_for(command: &str) -> Option<String> {
+    if command.contains(['"', '\'', '\\', '`', '$', ';', '|', '<', '>', '\n']) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut found = false;
+    for part in command.split("&&").map(str::trim) {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        // CC=xc16-gcc make
+        let at = words.iter().position(|w| !w.contains('='))?;
+        let name = Path::new(words[at]).file_name()?.to_str()?;
+        let mut keep: Vec<&str> = words[..=at].to_vec();
+        let mut rest = words[at + 1..].iter().copied();
+        match name {
+            "cd" => keep = words,
+            "make" | "gmake" | "gnumake" => {
+                let mut x = false;
+                while let Some(w) = rest.next() {
+                    if matches!(w, "-C" | "-f" | "-I") {
+                        keep.push(w);
+                        keep.push(rest.next()?);
+                        x |= w == "-f" && keep.last().is_some_and(|f| f.starts_with("nbproject/"));
+                    } else if w.starts_with('-') || w.contains('=') {
+                        keep.push(w);
+                    }
+                }
+                // MPLAB X's own makefiles have their own name for it
+                keep.push(if x { ".clean-conf" } else { "clean" });
+                found = true;
+            }
+            "cmake" if words.get(at + 1) == Some(&"--build") => {
+                keep.extend(["--build", words.get(at + 2)?]);
+                if let Some(i) = words.iter().position(|w| *w == "--config" || *w == "--preset") {
+                    keep.extend([words[i], words.get(i + 1)?]);
+                }
+                keep.extend(["--target", "clean"]);
+                found = true;
+            }
+            _ => return None,
+        }
+        out.push(keep.join(" "));
+    }
+    found.then(|| out.join(" && "))
+}
+
 impl Default for Build {
     fn default() -> Build {
-        Build { command: String::new(), elf: String::new(), image: None, source_root: ".".into(), defines: Vec::new() }
+        Build { command: String::new(), clean: None, elf: String::new(), image: None, build_before_program: None, source_root: ".".into(), defines: Vec::new() }
     }
 }
 
@@ -509,5 +580,48 @@ mod tests {
         file.build.image = Some("all.hex".into());
         assert_eq!(resolve(&file), dir.join("all.hex"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_clean_command_follows_the_build_command() {
+        let clean = |c: &str| Build { command: c.into(), ..Default::default() }.clean_command();
+        for (build, want) in [
+            ("make debug", "make clean"),
+            ("make", "make clean"),
+            ("make -C fw -j8 debug CONF=release", "make -C fw -j8 CONF=release clean"),
+            ("cd fw && make debug", "cd fw && make clean"),
+            ("CC=gcc /usr/bin/make all", "CC=gcc /usr/bin/make clean"),
+            ("make -f nbproject/Makefile-default.mk SUBPROJECTS= .build-conf", "make -f nbproject/Makefile-default.mk SUBPROJECTS= .clean-conf"),
+            ("cmake --build build -j8", "cmake --build build --target clean"),
+        ] {
+            assert_eq!(clean(build).as_deref(), Some(want), "{build}");
+        }
+        for build in ["", "./build.sh debug", "make debug && ./sign.sh", "make CFLAGS=\"-O1 -g\" all", "mkdir -p build && xc-dsc-gcc *.c", "make -C"] {
+            assert_eq!(clean(build), None, "{build}");
+        }
+        let own = Build { command: "./build.sh".into(), clean: Some("rm -rf out".into()), ..Default::default() };
+        assert_eq!(own.clean_command().as_deref(), Some("rm -rf out"));
+    }
+
+    #[test]
+    fn program_builds_first_unless_there_is_nothing_to_build() {
+        let mut b = Build { elf: "app.elf".into(), ..Default::default() };
+        assert!(!b.builds_first());
+        b.command = "make".into();
+        assert!(b.builds_first());
+        // the combined hex comes from the build, an ELF named here is programmed as it is
+        b.image = Some("all.hex".into());
+        assert!(b.builds_first());
+        b.image = Some("release/app.ELF".into());
+        assert!(!b.builds_first());
+        b.build_before_program = Some(true);
+        assert!(b.builds_first());
+        (b.image, b.build_before_program) = (None, Some(false));
+        assert!(!b.builds_first());
+        let file = ProjectFile { build: b, ..Default::default() };
+        let text = toml::to_string_pretty(&file).unwrap();
+        assert!(text.contains("build_before_program = false"));
+        assert_eq!(toml::from_str::<ProjectFile>(&text).unwrap(), file);
+        assert!(!toml::to_string_pretty(&ProjectFile::new("t")).unwrap().contains("build_before"));
     }
 }

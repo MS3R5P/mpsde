@@ -3,7 +3,7 @@
 use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use crate::gui::{Gui, short_home};
 use crate::icons::{self, Icon};
-use crate::project::{self, Config, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
+use crate::project::{self, Build, Config, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
 use crate::settings::{self, Action, Stroke};
 use crate::theme::{self, Appearance};
 use crate::widgets::{self, Btn, Tab as PageTab};
@@ -386,6 +386,13 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         let w = ui.available_width();
         ui.add(widgets::mono_field(&mut draft.build.command, "./build.sh debug", w)).on_hover_text("Runs in the project's folder");
     });
+    row(ui, "Clean command", |ui| {
+        let found = Build { clean: None, ..draft.build.clone() }.clean_command();
+        let mut text = draft.build.clean.clone().unwrap_or_default();
+        let w = ui.available_width();
+        ui.add(widgets::mono_field(&mut text, found.as_deref().unwrap_or("none, for example rm -rf build"), w)).on_hover_text("Runs before the build when you pick Clean and build. Empty: worked out from the command when that is make or cmake.");
+        draft.build.clean = (!text.trim().is_empty()).then_some(text);
+    });
     // experimental: a main.c and a command that builds it, for a project without a build
     if draft.build.command.trim().is_empty() && draft.pic == cfg.file.pic && cfg.family.is_some() && cfg.pack.is_some() {
         row(ui, "", |ui| {
@@ -395,6 +402,7 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
                 if let Ok(command) = &made {
                     draft.build.command = command.clone();
                     draft.build.elf = crate::starter::ELF.into();
+                    draft.build.clean = Some(crate::starter::CLEAN.into());
                 }
                 ui.data_mut(|m| m.insert_temp(id, made.err().unwrap_or_default()));
             }
@@ -403,8 +411,26 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         });
     }
     row(ui, "ELF", |ui| path_field(ui, &mut draft.build.elf, &cfg.dir, false));
+    let by_default = draft.build.builds_by_default();
     row(ui, "Program with", |ui| opt_path_field(ui, &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
+    if by_default && !draft.build.builds_by_default() {
+        // an ELF was just chosen to be programmed as it is
+        draft.build.build_before_program = None;
+    }
     hint(ui, "For firmware built from two projects (bootloader and application, secure and non-secure): the combined hex. Debug still loads the ELF.");
+    row(ui, "", |ui| {
+        let command = !draft.build.command.trim().is_empty();
+        let mut on = draft.build.builds_first();
+        if ui.add_enabled(command, egui::Checkbox::new(&mut on, "Always build on Program")).changed() {
+            draft.build.build_before_program = (on != draft.build.builds_by_default()).then_some(on);
+        }
+        let note = match (command, on) {
+            (false, _) => "there is no build command: Program writes the file as it is",
+            (true, false) => "off: Program writes the file as it is",
+            (true, true) => "a failed build programs nothing",
+        };
+        ui.label(widgets::small(note));
+    });
     row(ui, "Source root", |ui| path_field(ui, &mut draft.build.source_root, &cfg.dir, true));
     hint(ui, "The source root is the folder the compiler ran in. The Files list shows it.");
 

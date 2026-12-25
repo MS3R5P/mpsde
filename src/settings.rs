@@ -22,22 +22,30 @@ pub enum Action {
     StepOver,
     Reset,
     RunToCursor,
+    DuplicateUp,
+    DuplicateDown,
+    QuickMenu,
+    FindFile,
 }
 
 impl Action {
-    pub const ALL: [Action; 12] = [
+    pub const ALL: [Action; 16] = [
         Action::Build,
+        Action::Program,
         Action::Debug,
         Action::OpenProject,
         Action::Settings,
         Action::Save,
-        Action::Program,
         Action::Run,
         Action::Halt,
         Action::Step,
         Action::StepOver,
         Action::Reset,
         Action::RunToCursor,
+        Action::DuplicateUp,
+        Action::DuplicateDown,
+        Action::QuickMenu,
+        Action::FindFile,
     ];
 
     pub fn id(self) -> &'static str {
@@ -54,6 +62,10 @@ impl Action {
             Action::StepOver => "step_over",
             Action::Reset => "reset",
             Action::RunToCursor => "run_to_cursor",
+            Action::DuplicateUp => "duplicate_up",
+            Action::DuplicateDown => "duplicate_down",
+            Action::QuickMenu => "quick_menu",
+            Action::FindFile => "find_file",
         }
     }
 
@@ -71,6 +83,10 @@ impl Action {
             Action::StepOver => "Step over",
             Action::Reset => "Reset",
             Action::RunToCursor => "Run to cursor",
+            Action::DuplicateUp => "Duplicate line up",
+            Action::DuplicateDown => "Duplicate line down",
+            Action::QuickMenu => "Quick menu",
+            Action::FindFile => "Find file",
         }
     }
 
@@ -85,6 +101,10 @@ impl Action {
             Action::Halt => "Shift+F5",
             Action::Step => "F11",
             Action::StepOver => "F10",
+            Action::DuplicateUp => "Ctrl+Shift+Up",
+            Action::DuplicateDown => "Ctrl+Shift+Down",
+            Action::QuickMenu => "Cmd+Shift+P",
+            Action::FindFile => "Cmd+P",
             Action::Program | Action::Reset | Action::RunToCursor => "",
         }
     }
@@ -166,7 +186,12 @@ pub struct Stroke {
 
 impl Stroke {
     pub fn from_event(key: Key, m: Modifiers) -> Stroke {
-        Stroke { cmd: m.mac_cmd || m.command && !m.ctrl, ctrl: m.ctrl && !m.command, alt: m.alt, shift: m.shift, key }
+        Stroke { cmd: m.command || m.mac_cmd, ctrl: m.ctrl, alt: m.alt, shift: m.shift, key }.here(cfg!(target_os = "macos"))
+    }
+
+    // Without a Command key Ctrl does its job: Cmd+B is pressed as Ctrl+B there.
+    fn here(self, mac: bool) -> Stroke {
+        if mac { self } else { Stroke { cmd: self.cmd || self.ctrl, ctrl: false, ..self } }
     }
 
     fn no_mods(&self) -> bool {
@@ -280,14 +305,33 @@ impl Matcher {
     }
 }
 
+// Does a key press start one of the shortcuts?
+pub fn starts_shortcut(s: Stroke, table: &[(Action, Vec<Stroke>)]) -> bool {
+    table.iter().any(|(_, keys)| keys.first().is_some_and(|k| stroke_matches(0, &s, k)))
+}
+
 // The second key of a chord may be pressed with Cmd still held: Cmd+K O also takes Cmd+K Cmd+O.
 fn stroke_matches(i: usize, got: &Stroke, want: &Stroke) -> bool {
+    let want = &want.here(cfg!(target_os = "macos"));
     got == want || i > 0 && want.no_mods() && got.key == want.key && got.cmd && !got.ctrl && !got.alt && !got.shift
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_is_cmd_where_there_is_no_command_key() {
+        let one = |t: &str| parse(t).unwrap()[0];
+        assert_eq!(one("Ctrl+B").here(false), one("Cmd+B"));
+        assert_ne!(one("Ctrl+B").here(true), one("Cmd+B"));
+        // every default parses, and no two start with the same key
+        let table = Settings::default().table();
+        assert_eq!(table.len(), Action::ALL.iter().filter(|a| !a.default_keys().is_empty()).count());
+        for (a, k) in &table {
+            assert!(table.iter().all(|(b, l)| a == b || k[0].here(false) != l[0].here(false)), "{a:?}");
+        }
+    }
 
     #[test]
     fn appearance_is_saved_and_older_files_still_load() {
