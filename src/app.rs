@@ -197,6 +197,13 @@ pub struct Message {
     pub offer: Option<Offer>,
 }
 
+pub struct Creating {
+    // the folder it goes into
+    pub dir: PathBuf,
+    pub folder: bool,
+    pub name: String,
+}
+
 pub enum Offer {
     // copy the project file here (another worktree) and open it
     CopyProject(PathBuf),
@@ -256,6 +263,8 @@ pub struct App {
     pub filtered: Option<(String, Arc<files::Dir>, Vec<(PathBuf, String)>)>,
     // the file or folder being renamed in the Files tree, and the text typed so far
     pub renaming: Option<(PathBuf, String)>,
+    // the file or folder being made there, until it has its name
+    pub creating: Option<Creating>,
     pub breakpoints: Vec<Breakpoint>,
     pub new_bp: String,
     pub frames: Vec<Frame>,
@@ -343,6 +352,7 @@ impl App {
             file_filter: String::new(),
             filtered: None,
             renaming: None,
+            creating: None,
             breakpoints: Vec::new(),
             new_bp: String::new(),
             frames: Vec::new(),
@@ -1032,6 +1042,33 @@ impl App {
                 self.relocate(from, &to, format!("renamed {} to {n}", name_of(from)));
             }
             Err(e) => self.status = format!("not renamed: {e}"),
+        }
+    }
+
+    // Make the file or folder; a file is opened.
+    pub fn create(&mut self, new: &Creating) {
+        let name = match files::check_name(&new.name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.status = format!("not created: {e}");
+                return;
+            }
+        };
+        let p = new.dir.join(name);
+        if let Err(e) = files::create(&p, new.folder) {
+            self.status = format!("not created: {e}");
+            return;
+        }
+        self.scan_files();
+        self.git.stale();
+        self.status = format!("created {name}");
+        if files::skipped(name) {
+            self.status += "; the Files list leaves out hidden and build folders and files";
+        } else if matches!(p.extension().and_then(|x| x.to_str()), Some("c" | "s" | "S")) && !new.folder {
+            self.status += "; the build files are not changed";
+        }
+        if !new.folder {
+            self.source.open(&p);
         }
     }
 

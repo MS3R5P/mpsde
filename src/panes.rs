@@ -2,7 +2,7 @@
 // Left: files and breakpoints (where). Right: call stack, locals and watches (what).
 // Middle: the source, with the tools below it.
 
-use crate::app::{App, BottomTab, BpState, Chain, Notice, Offer, Request, Target, Watch, Where};
+use crate::app::{App, BottomTab, BpState, Chain, Creating, Notice, Offer, Request, Target, Watch, Where};
 use crate::files::{self, Dir};
 use crate::git::{Change, Kind, Repo, Staged};
 use crate::mods;
@@ -394,8 +394,10 @@ impl App {
         let dirty = self.source.dirty_files();
         let mut acts = Vec::new();
         let mut renaming = self.renaming.take();
+        // a filter shows no folders to make something in
+        let mut creating = self.creating.take().filter(|_| f.is_empty());
         ScrollArea::vertical().id_salt("files").auto_shrink(false).show(ui, |ui| {
-            let mut cx = TreeCx { current: current.as_deref(), reveal, dirty: &dirty, repo: repo.as_deref(), can_git: !self.git.busy, renaming: &mut renaming, acts: &mut acts };
+            let mut cx = TreeCx { current: current.as_deref(), reveal, dirty: &dirty, repo: repo.as_deref(), can_git: !self.git.busy, renaming: &mut renaming, creating: &mut creating, acts: &mut acts };
             if f.is_empty() {
                 let name = TreeName { text: &self.tree.name, icon: Icon::FolderOpen, color: theme::c().folder };
                 let r = tree_row(ui, 0, Some(true), name, false, false, cx.mark(&self.tree.path, true));
@@ -432,6 +434,7 @@ impl App {
             p.galley(r.min + vec2(8.0, 4.0), g, c.tx);
         }
         self.renaming = renaming;
+        self.creating = creating;
         for a in acts {
             match a {
                 TreeAct::Open(p) => {
@@ -439,6 +442,12 @@ impl App {
                     self.tree_file = Some(p);
                 }
                 TreeAct::Rename(p) => self.renaming = Some((p.clone(), file_name(&p))),
+                TreeAct::New(dir, folder) => {
+                    // the name is typed in the folder, so it opens
+                    ui.data_mut(|m| m.insert_temp(Id::unique(("files-tree", &dir)), true));
+                    self.creating = Some(Creating { dir, folder, name: String::new() });
+                }
+                TreeAct::Created(new) => self.create(&new),
                 TreeAct::Renamed(p, name) => self.rename_path(&p, &name),
                 TreeAct::Move(p, dir) => {
                     self.move_into(&p, &dir);
@@ -1808,6 +1817,9 @@ struct Dragged(PathBuf);
 
 enum TreeAct {
     Open(PathBuf),
+    // a new file or (true) folder in this folder
+    New(PathBuf, bool),
+    Created(Creating),
     Rename(PathBuf),
     Renamed(PathBuf, String),
     Move(PathBuf, PathBuf),
@@ -1830,6 +1842,7 @@ struct TreeCx<'a> {
     repo: Option<&'a Repo>,
     can_git: bool,
     renaming: &'a mut Option<(PathBuf, String)>,
+    creating: &'a mut Option<Creating>,
     acts: &'a mut Vec<TreeAct>,
 }
 
@@ -1869,6 +1882,7 @@ const STATUS_W: f32 = 20.0;
 const REVEAL: &str = if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show in file manager" };
 
 fn tree(ui: &mut Ui, dir: &Dir, depth: usize, cx: &mut TreeCx) {
+    new_row(ui, depth, dir, cx);
     for d in &dir.dirs {
         let inside = cx.current.is_some_and(|c| c.starts_with(&d.path));
         let id = Id::unique(("files-tree", &d.path));
@@ -1984,6 +1998,13 @@ fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut Tre
         cx.acts.push(TreeAct::Move(x.0.clone(), d.path.clone()));
     }
     r.context_menu(|ui| {
+        if ui.button("New file…").clicked() {
+            cx.acts.push(TreeAct::New(d.path.clone(), false));
+        }
+        if ui.button("New folder…").clicked() {
+            cx.acts.push(TreeAct::New(d.path.clone(), true));
+        }
+        ui.separator();
         if !root && ui.button("Rename…").clicked() {
             cx.acts.push(TreeAct::Rename(d.path.clone()));
         }
@@ -2006,9 +2027,7 @@ fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut Tre
 fn rename_row(ui: &mut Ui, depth: usize, path: &Path, cx: &mut TreeCx) -> bool {
     let indent = cx.indent();
     let Some((_, text)) = cx.renaming.as_mut().filter(|(p, _)| p == path) else { return false };
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
-    let left = row.left() + indent + 8.0 + depth as f32 * 14.0 + 34.0;
-    let rect = Rect::from_min_max(pos2(left, row.top() + 1.0), pos2(row.right() - 6.0, row.bottom() - 1.0));
+    let rect = name_rect(ui, depth, indent).1;
     let r = ui.put(rect, widgets::field(text, "Name", rect.width()).id(Id::unique(("rename", path))));
     // the extension usually stays
     let stem = Path::new(text.as_str()).file_stem().map_or(0, |s| s.to_string_lossy().chars().count());
@@ -2018,6 +2037,34 @@ fn rename_row(ui: &mut Ui, depth: usize, path: &Path, cx: &mut TreeCx) -> bool {
         }
     }
     true
+}
+
+// The row of a name field: where its icon goes, and the field.
+fn name_rect(ui: &mut Ui, depth: usize, indent: f32) -> (Rect, Rect) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), theme::ROW_H), Sense::hover());
+    let x = row.left() + indent + 8.0 + depth as f32 * 14.0;
+    let icon = Rect::from_center_size(pos2(x + 26.0, row.center().y), vec2(15.0, 15.0));
+    (icon, Rect::from_min_max(pos2(x + 34.0, row.top() + 1.0), pos2(row.right() - 6.0, row.bottom() - 1.0)))
+}
+
+// What is being made in this folder: first in it, a text field for the name. Enter makes it, Esc or
+// a click elsewhere does not.
+fn new_row(ui: &mut Ui, depth: usize, dir: &Dir, cx: &mut TreeCx) {
+    let indent = cx.indent();
+    let Some(new) = cx.creating.as_mut().filter(|n| n.dir == dir.path) else { return };
+    let (icon, mut rect) = name_rect(ui, depth, indent);
+    rect.min.x += 4.0;
+    let (i, color) = if new.folder { (Icon::Folder, theme::c().folder) } else { (file_icon(Path::new(&new.name)), theme::file_color(Path::new(&new.name))) };
+    icons::paint(ui.painter(), icon, i, color);
+    let hint = if new.folder { "Folder name" } else { "File name, like main.c" };
+    let r = ui.put(rect, widgets::field(&mut new.name, hint, rect.width()).id(Id::unique(("create", &dir.path, new.folder))));
+    if let Some(ok) = edit_outcome(ui, &r, 0) {
+        if let Some(new) = cx.creating.take().filter(|_| ok) {
+            cx.acts.push(TreeAct::Created(new));
+        }
+    } else if r.gained_focus() {
+        r.scroll_to_me(None);
+    }
 }
 
 struct TreeName<'a> {
@@ -2941,6 +2988,57 @@ mod tests {
         // the open project's own file stays
         b.app.rename_path(&b.dir.join("t.mpsde"), "u.mpsde");
         assert!(b.dir.join("t.mpsde").exists());
+    }
+
+    #[test]
+    fn new_files_and_folders_are_made_in_the_folder_clicked() {
+        let mut b = Bench::new("create", &[("a.c", "one\n"), ("src/c.c", "three\n")]);
+        let root = file_name(&b.dir);
+        // the folder opens, the file is made in it and shown
+        b.menu("src", "New file…");
+        b.typed("new.c");
+        assert!(!b.dir.join("src/new.c").exists());
+        b.key(Key::Enter, Modifiers::NONE);
+        b.frame(vec![]);
+        let new = b.dir.join("src/new.c");
+        assert_eq!((b.disk("src/new.c").as_str(), b.app.source.path.as_ref()), ("", Some(&new)), "{}", b.app.status);
+        b.at("new.c");
+        // it can be typed in at once
+        b.press(b.in_text(0, 0), PointerButton::Primary);
+        b.typed("int x;");
+        b.app.save_open(false);
+        assert_eq!(b.disk("src/new.c"), "int x;");
+        // what is there stays
+        b.menu("src", "New file…");
+        b.typed("c.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.app.status.contains("already exists"), "{}", b.app.status);
+        assert_eq!(b.disk("src/c.c"), "three\n");
+        // in the project's own folder; a folder with nothing in it shows too
+        b.menu(&root, "New folder…");
+        b.typed("lib");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.frame(vec![]);
+        assert!(b.dir.join("lib").is_dir() && b.app.source.path == Some(new));
+        b.menu("lib", "New folder…");
+        b.typed("deep");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.frame(vec![]);
+        assert!(b.dir.join("lib/deep").is_dir());
+        b.at("deep");
+        // Esc, a click elsewhere, and names that are none
+        b.menu("lib", "New file…");
+        b.typed("no.c");
+        b.key(Key::Escape, Modifiers::NONE);
+        assert!(b.app.creating.is_none());
+        b.menu("lib", "New file…");
+        b.typed("no.c");
+        b.click("Breakpoints");
+        assert!(b.app.creating.is_none() && !b.dir.join("lib/no.c").exists());
+        b.menu("lib", "New file…");
+        b.typed("../no.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.app.status.starts_with("not created") && !b.dir.join("no.c").exists(), "{}", b.app.status);
     }
 
     #[test]

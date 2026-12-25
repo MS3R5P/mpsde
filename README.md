@@ -288,7 +288,8 @@ lines between them to resize.
   loaded once it stops changing. **Rescan** (the round arrow) reads everything again at once: the folder, the
   open file, the ELF, the SFR and syslog headers and the mods.
   Right-click a file to rename it, save it, or reload it from disk, which discards its unsaved
-  changes. Right-click a folder to rename it or to reload everything in it. Drag files and folders
+  changes. Right-click a folder to make a new file or folder in it, to rename it or to reload
+  everything in it. Drag files and folders
   onto a folder to move them; nothing is ever replaced. `#include` lines, makefiles and the project
   file are not changed. A dot marks files with unsaved changes.
 - **Source**: an editor (**Cmd+S** saves; Enter keeps the indentation, Tab and Shift+Tab move the

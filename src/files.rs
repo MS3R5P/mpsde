@@ -161,6 +161,15 @@ pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::rename(from, to).map_err(|e| e.to_string())
 }
 
+// Make an empty file or a folder. Never replaces something that is already there.
+pub fn create(p: &Path, folder: bool) -> Result<(), String> {
+    let made = if folder { std::fs::create_dir(p) } else { std::fs::File::create_new(p).map(drop) };
+    made.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{} already exists there", name_of(p)),
+        _ => e.to_string(),
+    })
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
