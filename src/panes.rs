@@ -189,12 +189,16 @@ impl App {
 
     // The message in the corner, until it is closed or no longer true.
     fn notice(&mut self, ui: &Ui) {
+        if !self.debugging() {
+            self.message.take_if(|m| matches!(m.offer, Some(Offer::StopDebugging)));
+        }
         if let Some(m) = &self.message {
             let action = m.offer.as_ref().map(|o| match o {
                 Offer::CopyProject(_) => "Copy it and open",
                 Offer::OpenWorktree(_) => "Open it",
                 Offer::DropStash(_) => "Delete it",
                 Offer::Delete(_) => "Move to Trash",
+                Offer::StopDebugging => "Stop debugging",
             });
             let (act, close) = corner(ui, &m.title, &m.text, action, true);
             if let Some(o) = self.message.take_if(|_| act || close).and_then(|m| m.offer).filter(|_| act) {
@@ -448,9 +452,16 @@ impl App {
                     self.source.open(&p);
                     self.tree_file = Some(p);
                 }
-                TreeAct::Rename(p) => self.renaming = Some((p.clone(), file_name(&p))),
+                TreeAct::Rename(p) => {
+                    if self.may_change(&format!("Cannot rename {}", file_name(&p))) {
+                        self.renaming = Some((p.clone(), file_name(&p)));
+                    }
+                }
                 TreeAct::Delete(p) => self.ask_delete(&p),
                 TreeAct::New(dir, folder) => {
+                    if !self.may_change(if folder { "Cannot make a new folder" } else { "Cannot make a new file" }) {
+                        continue;
+                    }
                     // the name is typed in the folder, so it opens
                     ui.data_mut(|m| m.insert_temp(Id::unique(("files-tree", &dir)), true));
                     self.creating = Some(Creating { dir, folder, name: String::new() });
@@ -1715,8 +1726,13 @@ impl App {
         let mut run_to = None;
         let mut add_watch = None;
         let id = source_id(&path);
+        let locked = self.debugging();
         if ui.memory(|m| m.has_focus(id)) {
-            type_help(ui, id, &mut self.source);
+            if !locked {
+                type_help(ui, id, &mut self.source);
+            } else if take_edits(ui) {
+                self.may_edit_source();
+            }
         }
         ui.add_space(6.0);
         scroll.show(ui, |ui| {
@@ -1725,7 +1741,14 @@ impl App {
             let under = ui.painter().add(egui::Shape::Noop);
             let source::SourceView { buf, job, inactive, .. } = &mut self.source;
             let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| source_galley(ui, text.as_str(), job, inactive, &font);
-            let out = egui::TextEdit::multiline(&mut buf.text)
+            let mut fixed;
+            let text: &mut dyn egui::TextBuffer = if locked {
+                fixed = buf.text.as_str();
+                &mut fixed
+            } else {
+                &mut buf.text
+            };
+            let out = egui::TextEdit::multiline(text)
                 .id(id)
                 .frame(Frame::NONE.inner_margin(Margin { left: text_left as i8, right: 20, top: 0, bottom: 0 }))
                 .font(font.clone())
@@ -2033,6 +2056,32 @@ pub fn source_id(path: &Path) -> Id {
     Id::unique(("source-text", path))
 }
 
+// During a debug session: takes out what would change the text. True when there was something. The
+// cursor, selecting and copying go on.
+fn take_edits(ui: &Ui) -> bool {
+    use egui::{Event, ImeEvent};
+    let mut found = false;
+    ui.input_mut(|i| {
+        i.events.retain_mut(|e| {
+            let edit = match e {
+                Event::Text(t) | Event::Paste(t) | Event::Ime(ImeEvent::Commit(t)) => !t.is_empty(),
+                Event::Cut => true,
+                Event::Key { key, pressed: true, modifiers: m, .. } => match key {
+                    Key::Backspace | Key::Delete => true,
+                    Key::Enter | Key::Tab => !(m.command || m.ctrl || m.alt),
+                    Key::Z | Key::Y => m.command,
+                    Key::H | Key::K | Key::U | Key::W => m.ctrl,
+                    _ => false,
+                },
+                _ => false,
+            };
+            found |= edit;
+            !edit
+        });
+    });
+    found
+}
+
 // Enter keeps the indentation, Tab and Shift+Tab move the selected lines.
 fn type_help(ui: &Ui, id: Id, source: &mut source::SourceView) {
     let Some(state) = egui::TextEdit::load_state(ui.ctx(), id) else { return };
@@ -2083,9 +2132,18 @@ pub fn put_text(ctx: &egui::Context, id: Id, mut state: egui::text_edit::TextEdi
 }
 
 impl App {
+    // May the open file's text change now? Says why not.
+    pub fn may_edit_source(&mut self) -> bool {
+        let name = self.source.path.as_deref().map_or(String::new(), file_name);
+        self.may_change(&format!("Cannot edit {name}"))
+    }
+
     // The cursor's line, or the selected ones, once more above or below.
     pub fn duplicate_lines(&mut self, ctx: &egui::Context, up: bool) {
         let Some(id) = self.source.path.as_deref().filter(|_| self.source.error.is_none()).map(source_id) else { return };
+        if !self.may_edit_source() {
+            return;
+        }
         let Some(state) = egui::TextEdit::load_state(ctx, id) else { return };
         let Some(range) = state.cursor.char_range() else { return };
         let [a, b] = range.sorted_cursors().map(|c| c.index.0);
@@ -3540,6 +3598,53 @@ mod tests {
         b.menu("a.c", "Reload file (discards unsaved changes)");
         assert!(b.app.source.dirty_files().is_empty());
         assert_eq!((b.disk("a.c"), b.disk("src/c.c")), ("one\n".into(), "three\n".into()));
+    }
+
+    #[test]
+    fn typing_in_a_debug_session_changes_nothing_and_says_why() {
+        let mut b = Bench::new("locked", &[("a.c", "one two\nthree\n")]);
+        b.click("a.c");
+        b.press(b.in_text(0, 1), PointerButton::Primary);
+        b.app.chain = Some(Chain::Connect);
+        let key = |k: Key, modifiers: Modifiers| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers };
+        for e in [
+            Event::Text("x".into()),
+            Event::Paste("x".into()),
+            Event::Cut,
+            key(Key::Enter, Modifiers::NONE),
+            key(Key::Tab, Modifiers::NONE),
+            key(Key::Tab, Modifiers::SHIFT),
+            key(Key::Backspace, Modifiers::NONE),
+            key(Key::Delete, Modifiers::NONE),
+            key(Key::Z, Modifiers::COMMAND),
+        ] {
+            let what = format!("{e:?}");
+            b.frame(vec![e]);
+            b.frame(vec![]);
+            assert_eq!((b.app.source.buf.text.as_str(), b.app.source.buf.dirty()), ("one two\nthree\n", false), "{what}");
+            assert_eq!(b.app.message.take().map(|m| m.title).as_deref(), Some("Cannot edit a.c"), "{what}");
+        }
+        // moving, selecting and copying are no changes
+        b.key(Key::ArrowDown, Modifiers::NONE);
+        b.key(Key::A, Modifiers::COMMAND);
+        b.frame(vec![Event::Copy]);
+        assert_eq!(b.copied.as_deref(), Some("one two\nthree\n"));
+        assert!(b.app.source.cursor.is_some() && b.app.message.is_none());
+        let ctx = b.ctx.clone();
+        b.app.duplicate_lines(&ctx, false);
+        assert!(b.app.message.take().is_some() && !b.app.source.buf.dirty());
+        // nor does a name field open in the Files list
+        b.menu("a.c", "Rename…");
+        assert!(b.app.renaming.is_none());
+        b.frame(vec![]);
+        b.at("Cannot rename a.c");
+        // it ends: the message goes, and typing works again
+        b.app.chain = None;
+        b.frame(vec![]);
+        assert!(b.app.message.is_none());
+        b.press(b.in_text(0, 0), PointerButton::Primary);
+        b.typed("x");
+        assert!(b.app.source.buf.dirty() && b.app.message.is_none());
     }
 
     #[test]

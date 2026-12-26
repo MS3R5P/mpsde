@@ -394,7 +394,9 @@ impl Gui {
             ("New file…", Mode::NewFile, has, "no project is open"),
             ("Terminal", Mode::Terminal, has, "no project is open"),
         ];
+        let debugging = self.app.as_ref().is_some_and(|a| a.debugging());
         for (name, mode, on, why) in lists {
+            let (on, why) = if mode == Mode::NewFile && debugging { (false, "not while debugging") } else { (on, why) };
             let note = match mode {
                 Mode::Commit => repo.map_or(0, |r| r.changes.values().filter(|c| c.staged != Staged::No).count()),
                 _ => 0,
@@ -1029,6 +1031,10 @@ impl Gui {
     // `name` can have folders in it that are not there yet: drivers/uart.c
     fn make_file(&mut self, dir: &Path, name: &str, folder: bool) {
         let Some(app) = &mut self.app else { return };
+        // it makes the folders in the name first
+        if !app.may_change("Cannot make a new file") {
+            return;
+        }
         let mut dir = dir.to_path_buf();
         let mut parts: Vec<&str> = name.split('/').collect();
         let last = parts.pop().unwrap_or("");

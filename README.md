@@ -183,6 +183,11 @@ hung MDB at once; **Stop OPEN-ICSP at once** with that box) in its menu.
 **Debug** builds (unless the project only names an ELF), connects if needed, programs and runs; each
 step starts only when the one before succeeded.
 
+Files cannot be changed during a debug session, that is from **Debug** or **Connect** until **Disconnect**:
+the lines on screen stay those of the firmware on the chip. This goes for typing, replacing, new files,
+renaming, moving and deleting, and for the git commands that change files. A message says so, and its **Stop
+debugging** button disconnects. Selecting and copying work as always. Other programs can still change them.
+
 The arrow beside **Build**, **Program** and **Debug** does the same after a clean, so everything is built
 again. The clean command follows a `make` or `cmake --build` command by itself (`make debug` becomes
 `make clean`). For anything else, such as a script, set it in **Settings > Project > Clean command**.

@@ -216,6 +216,8 @@ pub enum Offer {
     DropStash(git::Stash),
     // a file or folder to the Trash
     Delete(PathBuf),
+    // end the debug session, which keeps the files as they are
+    StopDebugging,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1007,6 +1009,24 @@ impl App {
 
     // ---- files
 
+    // Debug is on its way or its session is open. Program alone is not debugging.
+    pub fn debugging(&self) -> bool {
+        let session = self.mdb.is_some() && !self.chain.is_some_and(Chain::flashing);
+        session || matches!(self.chain, Some(Chain::Build | Chain::Connect | Chain::Program))
+    }
+
+    // The lines the debugger shows are those of the firmware on the chip, so the files stay as they
+    // are during a session. Says so, with `title`, when that is why something is not done. Saving is
+    // no change here: it writes what the editor already shows.
+    pub fn may_change(&mut self, title: &str) -> bool {
+        if !self.debugging() {
+            return true;
+        }
+        let text = format!("Files cannot be changed while they are in an active debug session. Stop debugging first: that disconnects {}.", self.cfg.tool);
+        self.message = Some(Message { title: title.into(), text, offer: Some(Offer::StopDebugging) });
+        false
+    }
+
     pub fn save_file(&mut self, p: &Path, overwrite: bool) -> bool {
         match self.source.save(p, overwrite) {
             Ok(()) => {
@@ -1108,6 +1128,9 @@ impl App {
     }
 
     pub fn rename_path(&mut self, from: &Path, name: &str) {
+        if !self.may_change(&format!("Cannot rename {}", name_of(from))) {
+            return;
+        }
         match files::check_name(name) {
             Ok(n) if from.file_name().is_some_and(|f| f == n) => {}
             Ok(n) => {
@@ -1120,6 +1143,9 @@ impl App {
 
     // Make the file or folder; a file is opened.
     pub fn create(&mut self, new: &Creating) {
+        if !self.may_change("Cannot make a new file") {
+            return;
+        }
         let name = match files::check_name(&new.name) {
             Ok(n) => n,
             Err(e) => {
@@ -1147,6 +1173,9 @@ impl App {
 
     // Ask first.
     pub fn ask_delete(&mut self, p: &Path) {
+        if !self.may_change(&format!("Cannot delete {}", name_of(p))) {
+            return;
+        }
         if self.cfg.path.starts_with(p) || self.cfg.source_root.starts_with(p) {
             self.status = format!("{} stays: this project is open from it", name_of(p));
             return;
@@ -1166,6 +1195,10 @@ impl App {
     }
 
     fn delete_path(&mut self, p: &Path) {
+        // a session may have started since the question
+        if !self.may_change(&format!("Cannot delete {}", name_of(p))) {
+            return;
+        }
         if let Err(e) = files::trash(p) {
             self.cannot("Not deleted", format!("{}: {e}", p.display()));
             return;
@@ -1183,6 +1216,9 @@ impl App {
 
     pub fn move_into(&mut self, from: &Path, dir: &Path) {
         let Some(name) = from.file_name().filter(|_| from.parent() != Some(dir)) else { return };
+        if !self.may_change(&format!("Cannot move {}", name_of(from))) {
+            return;
+        }
         self.relocate(from, &dir.join(name), format!("moved {} to {}", name_of(from), name_of(dir)));
     }
 
@@ -1317,8 +1353,11 @@ impl App {
         self.message = Some(Message { title: "Delete this stash?".into(), text, offer: Some(Offer::DropStash(s.clone())) });
     }
 
-    // Git is about to change files on disk: not under unsaved changes or a build.
+    // Git is about to change files on disk: not under a debug session, unsaved changes or a build.
     fn files_may_change(&mut self, title: &str) -> bool {
+        if !self.may_change(title) {
+            return false;
+        }
         let dirty = self.source.dirty_files().len();
         if dirty > 0 {
             let files = if dirty == 1 { "One file has".to_string() } else { format!("{dirty} files have") };
@@ -1357,6 +1396,10 @@ impl App {
             Offer::DropStash(s) if !self.git.busy => self.git_job(git::Job::DropStash(s)),
             Offer::DropStash(_) => {}
             Offer::Delete(p) => self.delete_path(&p),
+            Offer::StopDebugging => {
+                self.disconnect();
+                self.status = "debugging stopped: the files can be changed".into();
+            }
         }
     }
 
@@ -2834,6 +2877,47 @@ done
         assert!(f.app.status.contains("not debug it") && f.app.chain.is_none() && f.app.mdb.is_none(), "{}", f.app.status);
         f.app.connect();
         assert!(f.app.mdb.is_none() && f.app.can_program() && !f.dir.join("built").exists());
+    }
+
+    #[test]
+    fn files_stay_as_they_are_during_a_debug_session() {
+        let mut f = Fake::new("locked", 1);
+        let a = f.dir.join("a.c");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        assert!(!f.app.debugging());
+        // from the build on, and what the editor has is still saved for it
+        f.app.source.open(&a);
+        f.app.source.buf.text = "two\n".into();
+        f.app.cfg.build.command = "sleep 0.2".into();
+        f.app.debug();
+        assert!(f.app.chain == Some(Chain::Build) && f.app.debugging());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "two\n");
+        f.until("the debug session", |a| a.mdb.is_some() && a.chain.is_none());
+        f.app.rename_path(&a, "b.c");
+        assert_eq!(f.app.message.as_ref().unwrap().title, "Cannot rename a.c");
+        f.app.move_into(&a, &f.dir.join("src"));
+        assert_eq!(f.app.message.as_ref().unwrap().title, "Cannot move a.c");
+        f.app.create(&Creating { dir: f.dir.clone(), folder: false, name: "n.c".into() });
+        f.app.accept(Offer::Delete(a.clone()));
+        assert!(a.exists() && !f.dir.join("n.c").exists());
+        assert_eq!(f.app.message.as_ref().unwrap().title, "Cannot delete a.c");
+        assert!(!f.app.files_may_change("Not pulled") && f.shows("Not pulled") && f.shows("Stop debugging"));
+        // the button ends the session, and the message goes with it
+        f.app.accept(Offer::StopDebugging);
+        assert!(f.app.mdb.is_none() && !f.app.debugging() && !f.shows("Not pulled") && f.app.message.is_none());
+        f.app.rename_path(&a, "b.c");
+        assert!(f.dir.join("b.c").exists(), "{}", f.app.status);
+        // Program is no debug session
+        f.app.cfg.build.command.clear();
+        f.app.program();
+        assert!(f.app.chain == Some(Chain::FlashConnect) && !f.app.debugging());
+        f.until("programming", |a| a.mdb.is_none());
+        // a build that fails leaves no session behind
+        f.app.cfg.build.command = "false".into();
+        f.app.debug();
+        f.until("the build", |a| !a.build.running);
+        assert!(!f.app.debugging());
     }
 
     #[test]

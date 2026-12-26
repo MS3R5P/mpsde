@@ -195,6 +195,9 @@ impl App {
 
     // The current one, or all of them. The part that was selected stays the part.
     fn replace_hits(&mut self, ctx: &egui::Context, all: bool) {
+        if !self.may_edit_source() {
+            return;
+        }
         self.look();
         let f = &mut self.find;
         let (Some(path), Some(&now)) = (&self.source.path, f.hits.get(f.at)) else { return };

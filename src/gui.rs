@@ -171,7 +171,12 @@ impl Gui {
             }
             Action::QuickMenu => return self.toggle_menu(Mode::Commands),
             Action::FindFile => return self.toggle_menu(Mode::File),
-            Action::NewFile => return self.toggle_menu(Mode::NewFile),
+            Action::NewFile => {
+                if self.app.as_mut().is_none_or(|a| a.may_change("Cannot make a new file")) {
+                    self.toggle_menu(Mode::NewFile);
+                }
+                return;
+            }
             _ => {}
         }
         let Some(app) = &mut self.app else { return };
