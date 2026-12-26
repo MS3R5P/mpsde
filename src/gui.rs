@@ -6,7 +6,8 @@ use crate::app::{App, Request, Target};
 use crate::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
 use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile};
-use crate::remote::servers::Servers;
+use crate::remote::look::Looks;
+use crate::remote::servers::{Fingerprint, Server, Servers};
 use crate::settings::{self, Action, Matcher, Settings, Stroke};
 use crate::settings_page::Page;
 use crate::theme;
@@ -18,6 +19,10 @@ pub struct Gui {
     pub ctx: egui::Context,
     pub settings: Settings,
     pub servers: Servers,
+    // what they say
+    pub looks: Looks,
+    // a server's certificate that the user is asked about
+    pub certificate: Option<(Server, Fingerprint)>,
     pub app: Option<App>,
     pub page: Page,
     pub menu: Option<crate::palette::Menu>,
@@ -27,7 +32,7 @@ pub struct Gui {
     pub terminal: Option<crate::terminal::Terminal>,
     keys: Matcher,
     pub table: Vec<(Action, Vec<Stroke>)>,
-    error: Option<String>,
+    pub error: Option<String>,
     // tool calls from AI sessions (`mpsde mcp`)
     bridge: Option<crate::mcp::Bridge>,
 }
@@ -44,7 +49,7 @@ fn new_id() -> egui::Id {
 impl Gui {
     pub fn new(ctx: egui::Context, project: Option<PathBuf>) -> Gui {
         let bridge = crate::mcp::listen(ctx.clone()).map_err(|e| eprintln!("MCP socket: {e}")).ok();
-        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
+        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
@@ -320,23 +325,11 @@ impl Gui {
                     }
                 }
             });
-            self.servers.refresh();
-            let (mut add, mut look) = (false, false);
-            start_list(ui, remote, "Remote", |ui| add = Btn::new("Add server…").small().line().show(ui).clicked(), |ui| {
-                if let Some(e) = &self.servers.error {
-                    start_note(ui, e);
-                } else if self.servers.list.is_empty() {
-                    start_note(ui, "Projects on a server your team runs. No server is added yet.");
-                }
-                for s in &self.servers.list {
-                    look |= start_row(ui, &s.address.to_string(), "MPSDE cannot connect to servers yet", "").on_hover_text("Show it in Settings").clicked();
-                }
-            });
-            if add || look {
+            let mut add = false;
+            start_list(ui, remote, "Remote", |ui| add = Btn::new("Add server…").small().line().show(ui).clicked(), |ui| self.remote_list(ui));
+            if add {
                 self.page.open = true;
                 self.page.tab = crate::settings_page::Tab::Servers;
-            }
-            if add {
                 self.edit_server(None);
             }
             if let Some(p) = open {
@@ -354,12 +347,12 @@ fn start_list(ui: &mut Ui, area: Rect, title: &str, button: impl FnOnce(&mut Ui)
     egui::ScrollArea::vertical().auto_shrink(false).show(&mut ui, rows);
 }
 
-fn start_note(ui: &mut Ui, text: &str) {
+pub fn start_note(ui: &mut Ui, text: &str) {
     egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| ui.add(egui::Label::new(widgets::small(text)).wrap()));
 }
 
 // `hint`: the key that opens it.
-fn start_row(ui: &mut Ui, name: &str, place: &str, hint: &str) -> egui::Response {
+pub fn start_row(ui: &mut Ui, name: &str, place: &str, hint: &str) -> egui::Response {
     let c = theme::c();
     let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {name}")));
@@ -443,7 +436,7 @@ impl Gui {
     // The window around one project, without the user's settings and without the MCP socket.
     #[cfg(test)]
     pub fn bare(ctx: egui::Context, app: App) -> Gui {
-        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
+        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
         g.shortcuts_changed();
         g
     }
@@ -469,6 +462,7 @@ impl Gui {
             None => self.start_page(ui),
         }
         self.settings_window(ui);
+        self.certificate_window(ui);
         self.quick_menu(ui);
         if let Some(r) = self.app.as_mut().and_then(|a| a.request.take()) {
             match r {
@@ -731,6 +725,66 @@ mod tests {
             draw(&mut g, vec![egui::Event::PointerMoved(r.center()), egui::Event::PointerButton { pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
         }
         assert!(g.servers.list.is_empty() && !std::fs::read_to_string(g.servers.file.as_ref().unwrap()).unwrap().contains("S3cret"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Draws until this text is there.
+    fn wait_for(g: &mut Gui, text: &str) {
+        let t = std::time::Instant::now();
+        while !draw(g, vec![]).iter().any(|(s, _)| s.contains(text)) {
+            assert!(t.elapsed().as_secs() < 10, "no `{text}`: {:?}", draw(g, vec![]));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_start_page_shows_what_each_server_says() {
+        use crate::remote::fake::{Fake, error};
+        use crate::remote::servers::tests::sample;
+        use crate::remote::team::Team;
+        let (dir, mut servers) = sample("looks");
+        let team = Team::new("maintainer", &[]);
+        let mut slow = Team::new("admin", &[]);
+        slow.state().slow = Duration::from_secs(60);
+        let old = Fake::start(&team.cert, false, |_, s| std::io::Write::write_all(s, &error(400, "client_too_old", Default::default())).unwrap());
+        // not confirmed yet, and one whose PAT is no longer good
+        servers.put(None, Server { fingerprint: None, ..team.server() }).unwrap();
+        servers.put(None, slow.server()).unwrap();
+        servers.put(None, old.server(Some(&team.cert))).unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::sync(&ctx);
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("t.mpsde");
+        ProjectFile::new("t").save(&project).unwrap();
+        let mut g = Gui::bare(ctx.clone(), App::new(Config::load(&project).unwrap(), ctx));
+        g.app = None;
+        (g.servers, g.looks.on) = (servers, true);
+        // the slow one holds up nobody
+        wait_for(&mut g, "needs a newer MPSDE");
+        wait_for(&mut g, "is not confirmed yet");
+        assert!(draw(&mut g, vec![]).iter().any(|(t, _)| t == "Asking the server…"));
+        // cancelled, nothing is remembered; confirmed, only this one counts from then on
+        let shown = team.cert.fingerprint().to_string();
+        click(&mut g, "Look at the certificate");
+        assert!(draw(&mut g, vec![]).iter().any(|(t, _)| *t == shown[..47]));
+        click(&mut g, "Cancel");
+        assert!(g.certificate.is_none() && g.servers.list[0].fingerprint.is_none());
+        click(&mut g, "Look at the certificate");
+        click(&mut g, "It is the same");
+        assert_eq!(g.servers.list[0].fingerprint, Some(team.cert.fingerprint()));
+        wait_for(&mut g, "Motor control");
+        wait_for(&mut g, "Maintainer");
+        // the PAT is revoked: seen when it is asked again
+        team.state().instead.push(("/me".into(), error(401, "unauthorized", Default::default())));
+        let first = g.servers.list[0].clone();
+        g.looks.ask(&g.ctx, &first);
+        wait_for(&mut g, "does not accept this PAT");
+        // Settings say it too, and nothing shows a PAT
+        click(&mut g, &first.address.to_string());
+        wait_for(&mut g, "Servers with projects your team shares");
+        assert!(!draw(&mut g, vec![]).iter().any(|(t, _)| t.contains("S3cret")));
+        slow.fake.port = 0;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

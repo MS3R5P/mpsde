@@ -6,6 +6,7 @@ use crate::project::Paths;
 use crate::settings::write_whole;
 use crate::workspace::{Stamp, disk_stamp};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -95,6 +96,13 @@ impl TryFrom<String> for Pat {
     }
 }
 
+impl Pat {
+    // The header line it is sent in: the only way out of here except servers.toml.
+    pub fn header(&self) -> String {
+        format!("Authorization: Bearer {}\r\n", self.0)
+    }
+}
+
 // The SHA-256 of a certificate as it is usually shown: 3A:5F:...
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(try_from = "String", into = "String")]
@@ -111,6 +119,20 @@ impl TryFrom<String> for Fingerprint {
         }
         let pairs: Vec<&str> = (0..32).map(|i| &hex[i * 2..i * 2 + 2]).collect();
         Ok(Fingerprint(pairs.join(":").to_uppercase()))
+    }
+}
+
+impl Fingerprint {
+    // Of a certificate, given as it comes over the line.
+    pub fn of(certificate: &[u8]) -> Fingerprint {
+        let pairs: Vec<String> = Sha256::digest(certificate).iter().map(|b| format!("{b:02X}")).collect();
+        Fingerprint(pairs.join(":"))
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

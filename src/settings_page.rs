@@ -291,6 +291,7 @@ impl Gui {
     fn servers_tab(&mut self, ui: &mut Ui) {
         let c = theme::c();
         self.servers.refresh();
+        self.looks.follow(&self.ctx, &self.servers.list);
         egui::ScrollArea::vertical().id_salt("servers").auto_shrink(false).show(ui, |ui| {
             Frame::new().inner_margin(Margin::same(SIDE as i8)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -298,7 +299,7 @@ impl Gui {
                 let changing = self.page.server.is_some();
                 widgets::bar(ui, 28.0, (0.0, 0.0), |ui| title(ui, "Servers"), |ui| add = Btn::new("Add server…").small().line().enabled(!changing).show(ui).clicked());
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new("Servers with projects your team shares. MPSDE keeps their addresses and your PATs, but cannot connect to them yet.").color(c.tx2)).wrap());
+                ui.add(egui::Label::new(RichText::new("Servers with projects your team shares. You get a PAT for each from who runs it. The projects are on the start page.").color(c.tx2)).wrap());
                 ui.add_space(10.0);
                 if let Some(e) = &self.servers.error {
                     widgets::warning(ui, e);
@@ -333,6 +334,8 @@ impl Gui {
                         yes = Btn::new("Remove").small().quiet().enabled(!changing).show(ui).clicked();
                         no = Btn::new(if asked { "Keep" } else { "Edit" }).small().enabled(!changing).show(ui).clicked();
                     });
+                    self.server_state(ui, &s);
+                    ui.add_space(10.0);
                     widgets::hline(ui);
                     match (asked, yes, no) {
                         (true, true, _) => {
