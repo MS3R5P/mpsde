@@ -261,6 +261,26 @@ mod tests {
     use crate::app::{BpState, Target, Where};
     use crate::parse::Stop;
 
+    // With an OPEN-ICSP box and the project's chip, any it can program. Writes the project's image.
+    // MPSDE_ICSP_PROJECT=x.mpsde cargo test --release open_icsp_programs -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn open_icsp_programs_a_real_chip() {
+        let project = std::env::var("MPSDE_ICSP_PROJECT").expect("MPSDE_ICSP_PROJECT");
+        let cfg = Config::load(Path::new(&project)).unwrap();
+        assert_eq!(cfg.debugger, crate::project::DebugWith::OpenIcsp);
+        let mut app = App::new(cfg, egui::Context::default());
+        row("debug", app.no_debug().unwrap_or("possible".into()));
+        let t = Instant::now();
+        app.program();
+        let ended = wait(&mut app, 600, |a| a.chain.is_none() && a.status.starts_with("program"));
+        for (l, _) in &app.console {
+            println!("    | {l}");
+        }
+        row("program", format!("{} after {:.1} s", app.status, t.elapsed().as_secs_f64()));
+        assert!(ended && app.console.iter().any(|(l, _)| l.contains("Program succeeded")), "{}", app.status);
+    }
+
     // With an OPEN-ICSP box and a PIC16F18877, which it ERASES. The project needs functions main,
     // update(uint8_t step) and square(uint8_t x), called one from the other in a loop.
     // MPSDE_ICSP_PROJECT=x.mpsde cargo test --release real_chip -- --ignored --nocapture
