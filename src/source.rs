@@ -4,6 +4,7 @@
 // MPSDE's settings folder, so that quitting or a crash does not lose them.
 
 use crate::syntax::{self, Span};
+use crate::workspace::{Stamp, Workspace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,18 +26,22 @@ pub struct Buffer {
     crlf: bool,
     // not UTF-8: every byte is one character
     latin1: bool,
-    // modified time and size when read: a change in either means the file on disk is another one
+    // the file's when it was read: with another one the file on disk is another one
     #[serde(skip)]
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<Stamp>,
     // changed on disk while there were unsaved changes here
     #[serde(skip)]
     pub conflict: bool,
 }
 
 impl Buffer {
-    fn read(p: &Path) -> Result<Buffer, String> {
-        let stamp = stamp(p);
-        let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+    fn read(files: &Workspace, p: &Path) -> Result<Buffer, String> {
+        // the stamp first: a change in between is then seen as one
+        let stamp = files.stamp(p);
+        Buffer::decode(files.read(p)?, stamp)
+    }
+
+    fn decode(bytes: Vec<u8>, stamp: Option<Stamp>) -> Result<Buffer, String> {
         if bytes.contains(&0) {
             return Err("a binary file, not shown".into());
         }
@@ -64,13 +69,13 @@ impl Buffer {
     }
 
     // Is the file on disk another one than the text this started from?
-    fn disk_differs(&mut self, p: &Path) -> bool {
-        let now = stamp(p);
+    fn disk_differs(&mut self, files: &Workspace, p: &Path) -> bool {
+        let now = files.stamp(p);
         if now == self.stamp {
             return self.conflict;
         }
         // touched, but the same text
-        if let Ok(d) = Buffer::read(p)
+        if let Ok(d) = Buffer::read(files, p)
             && d.saved == self.saved
         {
             self.stamp = d.stamp;
@@ -81,19 +86,20 @@ impl Buffer {
         true
     }
 
-    fn save(&mut self, p: &Path, overwrite: bool) -> Result<(), String> {
-        if !overwrite && self.disk_differs(p) {
+    fn save(&mut self, files: &Workspace, p: &Path, overwrite: bool) -> Result<(), String> {
+        if !overwrite && self.disk_differs(files, p) {
             return Err("changed on disk too: use Reload or Overwrite above the source".into());
         }
-        std::fs::write(p, self.bytes()?).map_err(|e| e.to_string())?;
+        files.write(p, &self.bytes()?)?;
         self.saved = self.text.clone();
-        self.stamp = stamp(p);
+        self.stamp = files.stamp(p);
         self.conflict = false;
         Ok(())
     }
 }
 
 pub struct SourceView {
+    pub files: Workspace,
     pub path: Option<PathBuf>,
     pub buf: Buffer,
     // the text's lines, and their syntax colors
@@ -129,6 +135,7 @@ pub struct SourceView {
 impl Default for SourceView {
     fn default() -> Self {
         SourceView {
+            files: Workspace::default(),
             path: None,
             buf: Buffer::default(),
             lines: Vec::new(),
@@ -171,7 +178,7 @@ impl SourceView {
             Some(b) => {
                 self.buf = b;
                 self.error = None;
-                self.modified = stamp(path).map(|s| s.0);
+                self.modified = self.files.stamp(path).map(|s| s.modified);
                 self.text_changed();
                 self.cond_wanted = true;
             }
@@ -188,12 +195,12 @@ impl SourceView {
         if let Some(b) = self.others.get(p) {
             return Ok((b.text.clone(), false));
         }
-        if std::fs::metadata(p).map_err(|e| e.to_string())?.len() <= PEEK {
-            return Buffer::read(p).map(|b| (b.text, false));
+        // one more byte tells whether that is all
+        let mut start = self.files.read_start(p, PEEK + 1)?;
+        if start.len() as u64 <= PEEK {
+            return Buffer::decode(start, None).map(|b| (b.text, false));
         }
-        let mut start = Vec::new();
-        let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
-        std::io::Read::read_to_end(&mut std::io::Read::take(f, PEEK), &mut start).map_err(|e| e.to_string())?;
+        start.truncate(PEEK as usize);
         if start.contains(&0) {
             return Err("a binary file, not shown".into());
         }
@@ -212,17 +219,17 @@ impl SourceView {
     // Read the open file from disk; unsaved changes are dropped.
     fn load(&mut self) {
         let Some(p) = &self.path else { return };
-        match Buffer::read(p) {
+        match Buffer::read(&self.files, p) {
             Ok(b) => {
                 self.buf = b;
                 self.error = None;
             }
             Err(e) => {
-                self.buf = Buffer { stamp: stamp(p), ..Default::default() };
+                self.buf = Buffer { stamp: self.files.stamp(p), ..Default::default() };
                 self.error = Some(format!("{}: {e}", p.display()));
             }
         }
-        self.modified = self.buf.stamp.map(|s| s.0);
+        self.modified = self.buf.stamp.map(|s| s.modified);
         self.text_changed();
         self.cond_wanted = true;
     }
@@ -231,7 +238,7 @@ impl SourceView {
     pub fn refresh(&mut self) {
         if self.buf.dirty() {
             if let Some(p) = &self.path {
-                self.buf.disk_differs(p);
+                self.buf.disk_differs(&self.files, p);
             }
         } else {
             self.load();
@@ -268,7 +275,7 @@ impl SourceView {
         }
         self.checked = Instant::now();
         let Some(p) = &self.path else { return };
-        if stamp(p) != self.buf.stamp {
+        if self.files.stamp(p) != self.buf.stamp {
             self.refresh();
         }
     }
@@ -287,11 +294,11 @@ impl SourceView {
     pub fn save(&mut self, p: &Path, overwrite: bool) -> Result<(), String> {
         let named = |e: String| format!("{} not saved: {e}", p.file_name().unwrap_or_default().to_string_lossy());
         if self.path.as_deref() == Some(p) {
-            self.buf.save(p, overwrite).map_err(named)?;
-            self.modified = self.buf.stamp.map(|s| s.0);
+            self.buf.save(&self.files, p, overwrite).map_err(named)?;
+            self.modified = self.buf.stamp.map(|s| s.modified);
             self.cond_wanted = true;
         } else if let Some(b) = self.others.get_mut(p) {
-            b.save(p, overwrite).map_err(named)?;
+            b.save(&self.files, p, overwrite).map_err(named)?;
             self.others.remove(p);
         }
         self.write_backup();
@@ -345,7 +352,7 @@ impl SourceView {
         self.backup = Some(file);
         let mut n = 0;
         for (p, mut b) in kept {
-            match Buffer::read(&p) {
+            match Buffer::read(&self.files, &p) {
                 // someone saved the same text
                 Ok(d) if d.saved == b.text => continue,
                 Ok(d) => {
@@ -392,10 +399,6 @@ impl SourceView {
             eprintln!("copy of unsaved changes: {e}");
         }
     }
-}
-
-pub fn stamp(p: &Path) -> Option<(SystemTime, u64)> {
-    std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 // ---- typing help (positions count characters, as egui's cursors do)

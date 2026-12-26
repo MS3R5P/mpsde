@@ -487,7 +487,7 @@ impl App {
             }
             "read_mod_file" => {
                 let (id, file) = mod_file_args(args)?;
-                std::fs::read_to_string(self.mods.dir.join(id).join(file)).map(|t| json!({ "content": t })).map_err(|e| format!("{id}/{file}: {e}"))
+                self.files.read_text(&self.mods.dir.join(id).join(file)).map(|t| json!({ "content": t })).map_err(|e| format!("{id}/{file}: {e}"))
             }
             "write_mod_file" => {
                 let (id, file) = mod_file_args(args)?;
@@ -496,8 +496,8 @@ impl App {
                 }
                 let content = args["content"].as_str().ok_or("content is missing")?;
                 let dir = self.mods.dir.join(id);
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                std::fs::write(dir.join(file), content).map_err(|e| e.to_string())?;
+                self.files.create_folders(&dir)?;
+                self.files.write(&dir.join(file), content.as_bytes())?;
                 self.mods.reload();
                 self.sync_mod_watches();
                 self.mods.dirty = true;
@@ -540,7 +540,7 @@ impl App {
     }
 
     fn mod_json(&self, m: &mods::Mod) -> Value {
-        let files: Vec<String> = std::fs::read_dir(&m.dir).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        let files: Vec<String> = self.files.list(&m.dir).unwrap_or_default().iter().filter_map(|e| Some(e.path.file_name()?.to_string_lossy().into_owned())).collect();
         let missing: Vec<&String> = m
             .manifest
             .watch

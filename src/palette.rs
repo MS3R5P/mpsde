@@ -14,6 +14,7 @@ use crate::syntax::{self, Span};
 use crate::terminal::Terminal;
 use crate::theme;
 use crate::widgets;
+use crate::workspace::Workspace;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -324,7 +325,7 @@ impl Gui {
         let open = app.source.path.as_deref().and_then(|p| p.parent()).filter(|d| d.starts_with(root)).unwrap_or(root).to_path_buf();
         let typed = typed.trim();
         let (dir, name) = match typed.rsplit_once('/') {
-            Some((d, n)) if root.join(d).is_dir() => (root.join(d), n),
+            Some((d, n)) if app.files.is_folder(&root.join(d)) => (root.join(d), n),
             Some(_) => (root.clone(), typed),
             None => (open, typed),
         };
@@ -994,7 +995,7 @@ impl Gui {
             });
             // what the name means there
             let dir = &list[m.pick].dir;
-            new = (dir.path.clone(), new_name(&dir.path, &m.query));
+            new = (dir.path.clone(), new_name_in(&app.files, &dir.path, &m.query));
             let mut right = side(ui, [middle, body.right()]);
             right.painter().rect_filled(Rect::from_min_max(pos2(middle, body.top()), body.max), 0.0, c.code);
             contents(&mut right, dir, &tree.path, height);
@@ -1040,8 +1041,8 @@ impl Gui {
         let last = parts.pop().unwrap_or("");
         for p in parts {
             dir.push(p);
-            if !dir.is_dir()
-                && let Err(e) = crate::files::create(&dir, true)
+            if !app.files.is_folder(&dir)
+                && let Err(e) = app.files.create(&dir, true)
             {
                 app.status = format!("not created: {e}");
                 return;
@@ -1257,7 +1258,7 @@ fn file_list(ui: &mut Ui, m: &mut Menu, height: f32) -> bool {
 
 // Can this be made in the folder? Ok(true) is a folder: its name ends with /. An empty error: nothing
 // is typed yet.
-fn new_name(dir: &Path, text: &str) -> Result<bool, String> {
+fn new_name_in(place: &Workspace, dir: &Path, text: &str) -> Result<bool, String> {
     let text = text.trim();
     let folder = text.ends_with('/');
     let name = text.trim_end_matches('/');
@@ -1267,10 +1268,15 @@ fn new_name(dir: &Path, text: &str) -> Result<bool, String> {
     for p in name.split('/') {
         crate::files::check_name(p)?;
     }
-    if dir.join(name).symlink_metadata().is_ok() {
+    if place.kind(&dir.join(name)).is_some() {
         return Err(format!("{name} is there already"));
     }
     Ok(folder)
+}
+
+#[cfg(test)]
+fn new_name(dir: &Path, text: &str) -> Result<bool, String> {
+    new_name_in(&Workspace::default(), dir, text)
 }
 
 // What is in the folder a new file would go to.

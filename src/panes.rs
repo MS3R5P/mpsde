@@ -1301,7 +1301,7 @@ impl App {
                 ui.close();
             }
             if ui.button(if cfg!(target_os = "macos") { "Reveal mods folder in Finder" } else { "Show mods folder" }).on_hover_text(self.mods.dir.to_string_lossy()).clicked() {
-                let _ = std::fs::create_dir_all(&self.mods.dir);
+                let _ = self.files.create_folders(&self.mods.dir);
                 crate::files::open_external(self.mods.dir.as_os_str(), false);
             }
             if ui.button("Reload mods").clicked() {
@@ -1318,9 +1318,9 @@ impl App {
             self.place_mod(i, p);
         }
         if new_mod {
-            let n = (1..).find(|n| !self.mods.dir.join(format!("mod-{n}")).exists()).unwrap_or(1);
+            let n = (1..).find(|n| self.files.kind(&self.mods.dir.join(format!("mod-{n}"))).is_none()).unwrap_or(1);
             let id = format!("mod-{n}");
-            match mods::create(&self.mods.dir, &id) {
+            match mods::create(&self.files, &self.mods.dir, &id) {
                 Ok(folder) => {
                     self.status = format!("new mod in {}", folder.display());
                     reload = true;

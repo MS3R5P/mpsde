@@ -5,13 +5,14 @@
 
 use crate::egui::{self, Align2, Color32, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use crate::theme;
+use crate::workspace::{Stamp, Workspace};
 use rhai::{Array, Dynamic, Engine, Map, AST};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub const GUIDE: &str = include_str!("../docs/MODS.md");
 pub const MANIFEST: &str = "mod.toml";
@@ -159,11 +160,12 @@ impl Shared {
 }
 
 pub struct Mods {
+    pub files: Workspace,
     pub dir: PathBuf,
     pub list: Vec<Mod>,
     pub shared: Rc<RefCell<Shared>>,
     engine: Engine,
-    stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    stamp: Vec<(PathBuf, Option<Stamp>)>,
     checked: Instant,
     ran: Option<Instant>,
     pub dirty: bool,
@@ -174,7 +176,7 @@ pub struct Mods {
 impl Mods {
     pub fn new(dir: PathBuf) -> Mods {
         let shared = Rc::new(RefCell::new(Shared::default()));
-        let mut m = Mods { dir, list: Vec::new(), engine: engine(shared.clone()), shared, stamp: Vec::new(), checked: Instant::now(), ran: None, dirty: true, layout_file: layout_file() };
+        let mut m = Mods { files: Workspace::default(), dir, list: Vec::new(), engine: engine(shared.clone()), shared, stamp: Vec::new(), checked: Instant::now(), ran: None, dirty: true, layout_file: layout_file() };
         m.reload();
         m
     }
@@ -191,14 +193,12 @@ impl Mods {
         let mut places: HashMap<String, Place> = self.layout_file.as_deref().map(|f| load_layout(f).remove(&key(&self.dir)).unwrap_or_default()).unwrap_or_default().into_iter().collect();
         places.extend(self.list.iter().map(|m| (m.id.clone(), m.place)));
         self.list.clear();
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&self.dir)
-            .map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.join(MANIFEST).is_file()).collect())
-            .unwrap_or_default();
+        let mut dirs: Vec<PathBuf> = self.files.list(&self.dir).unwrap_or_default().into_iter().map(|e| e.path).filter(|p| self.files.is_file(&p.join(MANIFEST))).collect();
         dirs.sort();
         for dir in dirs {
             let id = dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
             let mut m = Mod { id: id.clone(), dir: dir.clone(), manifest: Manifest::default(), ast: None, error: None, widgets: Vec::new(), place: Place { shown: true, window: false } };
-            match std::fs::read_to_string(dir.join(MANIFEST)).map_err(|e| e.to_string()).and_then(|t| toml::from_str::<Manifest>(&t).map_err(|e| e.to_string())) {
+            match self.files.read_text(&dir.join(MANIFEST)).and_then(|t| toml::from_str::<Manifest>(&t).map_err(|e| e.to_string())) {
                 Ok(man) => m.manifest = man,
                 Err(e) => m.error = Some(format!("{MANIFEST}: {e}")),
             }
@@ -206,7 +206,7 @@ impl Mods {
             m.place = places.get(&id).copied().unwrap_or(Place { shown: true, window: m.manifest.place == "window" });
             if m.error.is_none() {
                 let script = dir.join(&m.manifest.script);
-                match std::fs::read_to_string(&script) {
+                match self.files.read_text(&script) {
                     Ok(src) => match self.engine.compile(&src) {
                         Ok(ast) => m.ast = Some(ast),
                         Err(e) => m.error = Some(format!("{}: {e}", m.manifest.script)),
@@ -220,21 +220,13 @@ impl Mods {
         self.dirty = true;
     }
 
-    fn stamps(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
-        let mut out = vec![(self.dir.clone(), mtime(&self.dir))];
-        if let Ok(r) = std::fs::read_dir(&self.dir) {
-            for e in r.filter_map(|e| e.ok()) {
-                let p = e.path();
-                if p.is_dir() {
-                    out.push((p.clone(), mtime(&p)));
-                    if let Ok(files) = std::fs::read_dir(&p) {
-                        for f in files.filter_map(|e| e.ok()) {
-                            out.push((f.path(), mtime(&f.path())));
-                        }
-                    }
-                }
-            }
+    fn stamps(&self) -> Vec<(PathBuf, Option<Stamp>)> {
+        let mut all = vec![self.dir.clone()];
+        for d in self.files.list(&self.dir).unwrap_or_default().into_iter().filter(|e| e.kind.is_folder()) {
+            all.extend(self.files.list(&d.path).unwrap_or_default().into_iter().map(|f| f.path));
+            all.push(d.path);
         }
+        let mut out: Vec<_> = all.into_iter().map(|p| (p.clone(), self.files.stamp(&p))).collect();
         out.sort();
         out
     }
@@ -315,26 +307,21 @@ fn key(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
 }
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-}
-
 // A new mod from the template, for the Mods menu.
-pub fn create(dir: &Path, id: &str) -> Result<PathBuf, String> {
+pub fn create(files: &Workspace, dir: &Path, id: &str) -> Result<PathBuf, String> {
     let folder = dir.join(id);
-    if folder.exists() {
+    if files.kind(&folder).is_some() {
         return Err(format!("{} exists", folder.display()));
     }
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    files.create_folders(&folder)?;
     let manifest = format!(
         "name = \"{id}\"\ndescription = \"\"\nplace = \"tab\"          # where it shows first: tab or window (Pop out / Dock moves it)\nwatch = []             # variables to read, e.g. [\"uptime_ms\", \"motor\"]\nlive = false           # also read while running (Live on)\nscript = \"view.rhai\"\n"
     );
-    std::fs::write(folder.join(MANIFEST), manifest).map_err(|e| e.to_string())?;
-    std::fs::write(
-        folder.join("view.rhai"),
-        "// Runs whenever new values arrive. See docs/MODS.md for every function.\nheading(\"New mod\");\nlabel(\"Add variables to watch in mod.toml, then show them here, e.g.:\");\nlabel(\"stat(\\\"Uptime\\\", value(\\\"uptime_ms\\\") / 1000.0, \\\"s\\\");\");\n",
-    )
-    .map_err(|e| e.to_string())?;
+    files.write(&folder.join(MANIFEST), manifest.as_bytes())?;
+    files.write(
+        &folder.join("view.rhai"),
+        b"// Runs whenever new values arrive. See docs/MODS.md for every function.\nheading(\"New mod\");\nlabel(\"Add variables to watch in mod.toml, then show them here, e.g.:\");\nlabel(\"stat(\\\"Uptime\\\", value(\\\"uptime_ms\\\") / 1000.0, \\\"s\\\");\");\n",
+    )?;
     Ok(folder)
 }
 

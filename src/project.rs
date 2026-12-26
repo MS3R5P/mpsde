@@ -4,6 +4,7 @@
 use crate::autobuild;
 use crate::family::Family;
 use crate::icsp;
+use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use crate::device::{self, Breakpoints};
 use std::collections::BTreeMap;
@@ -254,9 +255,13 @@ impl ProjectFile {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.save_to(&Workspace::default(), path)
+    }
+
+    pub fn save_to(&self, files: &Workspace, path: &Path) -> Result<(), String> {
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         let text = format!("# MPSDE project. Relative paths are relative to this file.\n{body}");
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+        files.write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -301,8 +306,12 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
-        let path = &std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Config::load_from(&Workspace::default(), path)
+    }
+
+    pub fn load_from(files: &Workspace, path: &Path) -> Result<Config, String> {
+        let path = &files.canonical(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = files.read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file: ProjectFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Config::resolve(file, path))
     }

@@ -32,6 +32,7 @@ mod syslog;
 mod terminal;
 mod theme;
 mod widgets;
+mod workspace;
 
 use std::path::PathBuf;
 

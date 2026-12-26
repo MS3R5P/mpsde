@@ -15,14 +15,15 @@ use crate::probe::Probe;
 use crate::icsp;
 use crate::parse::{self, Event, Frame, Stop};
 use crate::mods::{self, Mods, Sample};
-use crate::source::{self, SourceView};
+use crate::source::SourceView;
 use crate::syslog;
+use crate::workspace::{Kind, Stamp, Workspace, disk_stamp};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Tag {
@@ -233,6 +234,8 @@ pub enum BottomTab {
 
 pub struct App {
     pub cfg: Config,
+    // where the project's files are; `source` and `mods` have the same one (set_files)
+    pub files: Workspace,
     // MDB or the OPEN-ICSP box
     pub mdb: Option<Probe<Tag>>,
     pub target: Target,
@@ -322,8 +325,8 @@ pub struct App {
     pub hints: HashMap<Action, String>,
     pub mods: Mods,
     // the ELF as last loaded, and as last seen on disk (reloaded once it stops changing)
-    elf_stamp: Option<(SystemTime, u64)>,
-    elf_seen: Option<(SystemTime, u64)>,
+    elf_stamp: Option<Stamp>,
+    elf_seen: Option<Stamp>,
     disk_checked: Instant,
     scanned: Instant,
     // the preprocessor run that greys the open file's inactive #if branches
@@ -336,8 +339,13 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, ctx: egui::Context) -> App {
+        App::new_in(Workspace::default(), cfg, ctx)
+    }
+
+    pub fn new_in(files: Workspace, cfg: Config, ctx: egui::Context) -> App {
         let mut app = App {
             cfg,
+            files: files.clone(),
             mdb: None,
             target: Target::Off,
             busy: None,
@@ -412,6 +420,7 @@ impl App {
             next_id: 1,
             ctx,
         };
+        app.set_files(files);
         app.mods.set_dir(app.cfg.mods_dir.clone());
         app.sync_mod_watches();
         app.load_project_files();
@@ -419,6 +428,12 @@ impl App {
             app.source.show_line(&f, l);
         }
         app
+    }
+
+    fn set_files(&mut self, files: Workspace) {
+        self.source.files = files.clone();
+        self.mods.files = files.clone();
+        self.files = files;
     }
 
     // After the project file was edited. A running MDB keeps its tool settings until the next connect.
@@ -459,7 +474,7 @@ impl App {
         };
         self.hw_bps = self.hw.map(Breakpoints::total);
         if let Some(s) = &self.cfg.syslog {
-            match std::fs::read_to_string(&s.header) {
+            match self.files.read_text(Path::new(&s.header)) {
                 Ok(h) => self.modules = syslog::parse_enum(&h, &s.module_enum),
                 Err(e) => problems.push(format!("{}: {e}", s.header)),
             }
@@ -501,7 +516,7 @@ impl App {
         if self.build.running {
             return;
         }
-        let now = source::stamp(&self.cfg.elf);
+        let now = disk_stamp(&self.cfg.elf);
         // unchanged, or still being written: wait a second more
         if now == self.elf_stamp || now != self.elf_seen {
             self.elf_seen = now;
@@ -572,7 +587,7 @@ impl App {
         self.frame_base = None;
         // a debug build or not: __DEBUG may change
         self.source.cond_wanted = true;
-        self.elf_stamp = source::stamp(&self.cfg.elf);
+        self.elf_stamp = disk_stamp(&self.cfg.elf);
         self.elf_seen = self.elf_stamp;
         self.scan_files();
         if !self.cfg.elf.is_file() {
@@ -1099,7 +1114,7 @@ impl App {
             self.sources.clear();
         }
         let ctx = self.ctx.clone();
-        self.scan = Some(files::Scan::start(self.cfg.source_root.clone(), self.tree.clone(), move || ctx.request_repaint()));
+        self.scan = Some(files::Scan::start(self.files.clone(), self.cfg.source_root.clone(), self.tree.clone(), move || ctx.request_repaint()));
     }
 
     // True when the folder was read and something in it changed.
@@ -1154,7 +1169,7 @@ impl App {
             }
         };
         let p = new.dir.join(name);
-        if let Err(e) = files::create(&p, new.folder) {
+        if let Err(e) = self.files.create(&p, new.folder) {
             self.status = format!("not created: {e}");
             return;
         }
@@ -1180,11 +1195,10 @@ impl App {
             self.status = format!("{} stays: this project is open from it", name_of(p));
             return;
         }
-        let link = p.is_symlink();
-        let what = match p.is_dir() && !link {
-            true => "The folder and everything in it, hidden files too, go to the Trash.",
-            false if link => "It is a link: the link goes to the Trash, what it leads to stays.",
-            false => "It goes to the Trash.",
+        let what = match self.files.kind(p) {
+            Some(Kind::Folder) => "The folder and everything in it, hidden files too, go to the Trash.",
+            Some(k) if k.is_link() => "It is a link: the link goes to the Trash, what it leads to stays.",
+            _ => "It goes to the Trash.",
         };
         let lost = match self.source.dirty_files().iter().filter(|f| f.starts_with(p)).count() {
             0 => String::new(),
@@ -1199,7 +1213,7 @@ impl App {
         if !self.may_change(&format!("Cannot delete {}", name_of(p))) {
             return;
         }
-        if let Err(e) = files::trash(p) {
+        if let Err(e) = self.files.trash(p) {
             self.cannot("Not deleted", format!("{}: {e}", p.display()));
             return;
         }
@@ -1227,7 +1241,7 @@ impl App {
             self.status = format!("{} stays: this project is open from it", name_of(from));
             return;
         }
-        if let Err(e) = files::rename(from, to) {
+        if let Err(e) = self.files.rename(from, to) {
             self.status = format!("{} not moved: {e}", name_of(from));
             return;
         }
@@ -1686,7 +1700,7 @@ impl App {
     pub fn enable_software_breakpoints(&mut self) {
         let mut file = self.cfg.file.clone();
         file.tool.software_breakpoints = true;
-        if let Err(e) = file.save(&self.cfg.path) {
+        if let Err(e) = file.save_to(&self.files, &self.cfg.path) {
             self.status = e;
             return;
         }

@@ -265,7 +265,7 @@ impl Gui {
                 },
                 |ui| {
                     if Btn::new("Save").ink().enabled(dirty).show(ui).clicked() {
-                        match draft.save(&cfg.path) {
+                        match draft.save_to(&app.files, &cfg.path) {
                             Ok(()) => {
                                 app.set_config(Config::resolve(draft.clone(), &cfg.path));
                                 *message = Some(if app.session_outdated() { "Saved. Tool changes start with the next Debug." } else { "Saved." }.into());

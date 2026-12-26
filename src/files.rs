@@ -1,5 +1,7 @@
-// The project's folder as a tree, the way it is on disk (folders first, then files).
+// The project's folder as a tree, the way it is on disk (folders first, then files), and how files
+// are made, moved and deleted on the disk. The rest of MPSDE does that through workspace.rs.
 
+use crate::workspace::{Kind, Workspace};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,8 +33,9 @@ pub fn skipped(name: &str) -> bool {
     name.starts_with('.') || name == "build" || name.starts_with("build-")
 }
 
+#[cfg(test)]
 pub fn scan(root: &Path) -> Dir {
-    scan_in(root, false)
+    scan_in(&Workspace::default(), root, false)
 }
 
 fn name_of(p: &Path) -> String {
@@ -41,23 +44,19 @@ fn name_of(p: &Path) -> String {
 
 // `linked`: already inside a folder reached through a link. Links in there are not followed, nor
 // one to a folder it lies in, so links in a circle end.
-fn scan_in(root: &Path, linked: bool) -> Dir {
+fn scan_in(files: &Workspace, root: &Path, linked: bool) -> Dir {
     let mut d = Dir::empty(root);
-    let Ok(rd) = std::fs::read_dir(root) else { return d };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if skipped(&name) {
+    let Ok(list) = files.list(root) else { return d };
+    for e in list {
+        if skipped(&name_of(&e.path)) {
             continue;
         }
-        let p = crate::elf::normalize(&e.path());
-        let kind = e.file_type();
-        if kind.as_ref().is_ok_and(|k| k.is_symlink()) && p.is_dir() {
-            let above = matches!((p.canonicalize(), root.canonicalize()), (Ok(to), Ok(here)) if here.starts_with(&to));
-            d.dirs.push(if linked || above { Dir::empty(&p) } else { scan_in(&p, true) });
-        } else if kind.is_ok_and(|k| k.is_dir()) {
-            d.dirs.push(scan_in(&p, linked));
-        } else {
-            d.files.push(p);
+        let p = crate::elf::normalize(&e.path);
+        match e.kind {
+            Kind::FolderLink if linked || files.leads_up(&p, root) => d.dirs.push(Dir::empty(&p)),
+            Kind::FolderLink => d.dirs.push(scan_in(files, &p, true)),
+            Kind::Folder => d.dirs.push(scan_in(files, &p, linked)),
+            Kind::File | Kind::FileLink => d.files.push(p),
         }
     }
     d.dirs.sort_by_cached_key(|x| x.name.to_lowercase());
@@ -123,11 +122,11 @@ pub struct Scanned {
 }
 
 impl Scan {
-    pub fn start(root: PathBuf, before: Arc<Dir>, done: impl FnOnce() + Send + 'static) -> Scan {
+    pub fn start(files: Workspace, root: PathBuf, before: Arc<Dir>, done: impl FnOnce() + Send + 'static) -> Scan {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let t = Instant::now();
-            let tree = scan(&root);
+            let tree = scan_in(&files, &root, false);
             let changed = (tree != *before).then(|| {
                 let sources = tree.sources();
                 (Arc::new(tree), sources)
