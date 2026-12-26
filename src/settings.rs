@@ -26,10 +26,13 @@ pub enum Action {
     DuplicateDown,
     QuickMenu,
     FindFile,
+    NewFile,
+    Find,
+    Replace,
 }
 
 impl Action {
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 19] = [
         Action::Build,
         Action::Program,
         Action::Debug,
@@ -46,6 +49,9 @@ impl Action {
         Action::DuplicateDown,
         Action::QuickMenu,
         Action::FindFile,
+        Action::NewFile,
+        Action::Find,
+        Action::Replace,
     ];
 
     pub fn id(self) -> &'static str {
@@ -66,6 +72,9 @@ impl Action {
             Action::DuplicateDown => "duplicate_down",
             Action::QuickMenu => "quick_menu",
             Action::FindFile => "find_file",
+            Action::NewFile => "new_file",
+            Action::Find => "find",
+            Action::Replace => "replace",
         }
     }
 
@@ -87,6 +96,9 @@ impl Action {
             Action::DuplicateDown => "Duplicate line down",
             Action::QuickMenu => "Quick menu",
             Action::FindFile => "Find file",
+            Action::NewFile => "New file",
+            Action::Find => "Find",
+            Action::Replace => "Find and replace",
         }
     }
 
@@ -105,6 +117,9 @@ impl Action {
             Action::DuplicateDown => "Ctrl+Shift+Down",
             Action::QuickMenu => "Cmd+Shift+P",
             Action::FindFile => "Cmd+P",
+            Action::NewFile => "Cmd+N",
+            Action::Find => "Cmd+F",
+            Action::Replace => "Cmd+H",
             Action::Program | Action::Reset | Action::RunToCursor => "",
         }
     }

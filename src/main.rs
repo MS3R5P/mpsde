@@ -8,7 +8,10 @@ mod dwarf;
 mod elf;
 mod family;
 mod files;
+mod find;
 mod git;
+#[cfg(target_os = "macos")]
+mod mac;
 mod mcp;
 mod mods;
 mod gui;
@@ -62,6 +65,8 @@ fn main() {
     };
     let result = eframe::run_native("mpsde", options, Box::new(|cc| {
         theme::install(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        mac::free_cmd_h();
         Ok(Box::new(gui::Gui::new(cc.egui_ctx.clone(), project)))
     }));
     if let Err(e) = result {

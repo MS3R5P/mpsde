@@ -242,6 +242,19 @@ pub const LEFT_W: f32 = 248.0;
 pub const RIGHT_W: f32 = 372.0;
 pub const BOTTOM_H: f32 = 284.0;
 pub const BREAKPOINTS_H: f32 = 186.0;
+// The lines of the commit graph. Only there colors tell things apart and mean nothing else.
+pub fn lanes() -> &'static [Color32; 8] {
+    const DARK_LANES: [Color32; 8] = [
+        Color32::from_rgb(0x6C, 0xA8, 0xFF), Color32::from_rgb(0xF2, 0x9E, 0x5C), Color32::from_rgb(0x55, 0xC9, 0xA6), Color32::from_rgb(0xC3, 0x8D, 0xF5),
+        Color32::from_rgb(0xF0, 0x7F, 0xB0), Color32::from_rgb(0xA6, 0xC9, 0x5B), Color32::from_rgb(0x5A, 0xC4, 0xE6), Color32::from_rgb(0xDB, 0xC1, 0x58),
+    ];
+    const LIGHT_LANES: [Color32; 8] = [
+        Color32::from_rgb(0x1F, 0x6F, 0xEB), Color32::from_rgb(0xC2, 0x5E, 0x08), Color32::from_rgb(0x0C, 0x8A, 0x68), Color32::from_rgb(0x85, 0x3D, 0xCE),
+        Color32::from_rgb(0xC0, 0x2F, 0x78), Color32::from_rgb(0x55, 0x86, 0x0E), Color32::from_rgb(0x0A, 0x7C, 0xA6), Color32::from_rgb(0x93, 0x76, 0x06),
+    ];
+    if IS_LIGHT.load(Ordering::Relaxed) { &LIGHT_LANES } else { &DARK_LANES }
+}
+
 pub const HEAD_H: f32 = 34.0;
 pub const TAB_H: f32 = 36.0;
 pub const ROW_H: f32 = 24.0;

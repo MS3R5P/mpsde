@@ -98,6 +98,8 @@ pub struct SourceView {
     pub buf: Buffer,
     // the text's lines, and their syntax colors
     pub lines: Vec<String>,
+    // goes up with every change of the text
+    pub version: u64,
     pub spans: Vec<Vec<Span>>,
     // the laid out text, kept until the text, the greyed lines or the theme change
     pub job: Option<(u64, crate::egui::text::LayoutJob)>,
@@ -130,6 +132,7 @@ impl Default for SourceView {
             path: None,
             buf: Buffer::default(),
             lines: Vec::new(),
+            version: 0,
             spans: Vec::new(),
             job: None,
             menu_line: 0,
@@ -236,6 +239,7 @@ impl SourceView {
     }
 
     fn text_changed(&mut self) {
+        self.version += 1;
         self.lines = self.buf.text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
         self.spans = syntax::highlight(&self.lines);
     }

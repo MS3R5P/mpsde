@@ -41,6 +41,9 @@ pub enum Icon {
     Trash,
     Branch,
     Worktree,
+    Stash,
+    ArrowUp,
+    ArrowDown,
 }
 
 enum P {
@@ -140,6 +143,15 @@ fn parts(icon: Icon) -> Vec<P> {
             Closed(vec![(7.5, 3.5), (13.5, 3.5), (13.5, 7.5), (7.5, 7.5)]),
             Closed(vec![(7.5, 10.0), (13.5, 10.0), (13.5, 14.0), (7.5, 14.0)]),
         ],
+        // a drawer with something put in it
+        Icon::Stash => vec![
+            Line(vec![(2.5, 8.5), (2.5, 13.5), (13.5, 13.5), (13.5, 8.5)]),
+            Line(vec![(2.5, 8.5), (5.5, 8.5), (6.5, 10.5), (9.5, 10.5), (10.5, 8.5), (13.5, 8.5)]),
+            Line(vec![(8.0, 2.0), (8.0, 7.5)]),
+            Line(vec![(5.8, 5.4), (8.0, 7.6), (10.2, 5.4)]),
+        ],
+        Icon::ArrowUp => vec![Line(vec![(8.0, 13.0), (8.0, 3.5)]), Line(vec![(4.0, 7.5), (8.0, 3.5), (12.0, 7.5)])],
+        Icon::ArrowDown => vec![Line(vec![(8.0, 3.0), (8.0, 12.5)]), Line(vec![(4.0, 8.5), (8.0, 12.5), (12.0, 8.5)])],
         Icon::Plus => vec![Line(vec![(8.0, 3.0), (8.0, 13.0)]), Line(vec![(3.0, 8.0), (13.0, 8.0)])],
     }
 }

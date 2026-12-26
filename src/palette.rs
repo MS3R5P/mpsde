@@ -2,8 +2,9 @@
 // turn it into another list: variables to watch, changed files to git add, branches, files. Commit
 // and the terminal have a window of their own in the same place.
 
-use crate::app::Target;
+use crate::app::{Creating, Target};
 use crate::egui::{self, Align2, Id, Key, Margin, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke as Line, StrokeKind, Ui, pos2, vec2};
+use crate::files::Dir;
 use crate::git::{Branch, Change, Kind, Staged, Worktree};
 use crate::gui::Gui;
 use crate::icons::{self, Icon};
@@ -13,8 +14,8 @@ use crate::syntax::{self, Span};
 use crate::terminal::Terminal;
 use crate::theme;
 use crate::widgets;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 const WIDTH: f32 = 620.0;
 const ROW: f32 = 30.0;
@@ -31,6 +32,12 @@ pub enum Mode {
     File,
     Commit,
     Terminal,
+    // where a new file goes, and its name
+    NewFile,
+    // a name is typed
+    NewBranch,
+    NewWorktree,
+    NewStash,
 }
 
 impl Mode {
@@ -42,6 +49,10 @@ impl Mode {
             Mode::Branch => "Branch to switch to",
             Mode::Worktree => "Worktree to open this project in",
             Mode::File => "File to open",
+            Mode::NewFile => "Name of the new file, like uart.c",
+            Mode::NewBranch => "Name of the new branch",
+            Mode::NewWorktree => "Branch for the new worktree, a new one or one that exists",
+            Mode::NewStash => "What are these changes? (can stay empty)",
             Mode::Commit | Mode::Terminal => "",
         }
     }
@@ -64,6 +75,8 @@ enum Act {
     Watch(String),
     Switch(Branch),
     Open(PathBuf),
+    // no file has this name: make it
+    NewFile(String),
     Tree(Worktree),
     // the row with Select all, Deselect all and the button that does it
     Top,
@@ -104,6 +117,24 @@ pub struct Menu {
     // opened with its own shortcut or button and not from the commands: Esc closes it
     direct: bool,
     preview: Option<Preview>,
+    // the folders that are open in the list for a new file
+    unfolded: HashSet<PathBuf>,
+}
+
+// A folder in the list for a new file.
+struct Folder<'a> {
+    dir: &'a Dir,
+    depth: usize,
+    open: bool,
+}
+
+// The folders to list: the project's own, and those in open ones.
+fn folders<'a>(dir: &'a Dir, depth: usize, unfolded: &HashSet<PathBuf>, out: &mut Vec<Folder<'a>>) {
+    let open = depth == 0 || unfolded.contains(&dir.path);
+    out.push(Folder { dir, depth, open });
+    if open {
+        dir.dirs.iter().for_each(|d| folders(d, depth + 1, unfolded, out));
+    }
 }
 
 // The picked file's text beside the list of files.
@@ -158,7 +189,7 @@ fn files(n: usize) -> String {
 
 impl Menu {
     fn new(mode: Mode, before: Option<Id>) -> Menu {
-        Menu { mode, query: String::new(), pick: 0, column: 0, ticks: HashMap::new(), items: Vec::new(), made: None, follow: true, before, direct: false, preview: None }
+        Menu { mode, query: String::new(), pick: 0, column: 0, ticks: HashMap::new(), items: Vec::new(), made: None, follow: true, before, direct: false, preview: None, unfolded: HashSet::new() }
     }
 
     fn go(&mut self, mode: Mode) {
@@ -168,7 +199,7 @@ impl Menu {
     // The shortcuts that work while it is open. In the terminal Ctrl+P is the shell's, where Ctrl is
     // also what stands for Cmd.
     pub fn takes(&self, a: Action) -> bool {
-        a == Action::QuickMenu || a == Action::FindFile && (self.mode != Mode::Terminal || cfg!(target_os = "macos"))
+        a == Action::QuickMenu || matches!(a, Action::FindFile | Action::NewFile) && (self.mode != Mode::Terminal || cfg!(target_os = "macos"))
     }
 
     // Move the pick with the arrow keys.
@@ -247,7 +278,13 @@ impl Gui {
     // The shortcut again closes it. The one of the files and the one of the commands change over.
     pub fn toggle_menu(&mut self, mode: Mode) {
         match self.menu.as_ref().map(|m| m.mode) {
-            Some(Mode::File) if mode != Mode::File => self.open_menu(mode),
+            // what was typed to find a file is the name of the new one
+            Some(Mode::File) if mode == Mode::NewFile => {
+                let typed = self.menu.as_ref().map_or(String::new(), |m| m.query.clone());
+                self.open_menu(mode);
+                self.start_new_file(&typed);
+            }
+            Some(Mode::File | Mode::NewFile) if !self.menu.as_ref().is_some_and(|m| m.mode == mode) => self.open_menu(mode),
             Some(m) if m == mode || mode == Mode::Commands => self.close_menu(),
             _ if self.app.is_some() || mode == Mode::Commands => self.open_menu(mode),
             _ => {}
@@ -266,6 +303,9 @@ impl Gui {
 
     // What a list needs before it is shown.
     fn menu_opened(&mut self, mode: Mode) {
+        if mode == Mode::NewFile {
+            self.start_new_file("");
+        }
         let Some(app) = self.app.as_mut().filter(|_| mode == Mode::Terminal) else { return };
         if self.terminal.as_ref().is_some_and(|t| t.alive() && t.dir == app.cfg.dir) {
             return;
@@ -275,6 +315,30 @@ impl Gui {
             Ok(t) => self.terminal = Some(t),
             Err(e) => app.status = format!("terminal: {e}"),
         }
+    }
+
+    // Pick the folder of the open file, or the one in what was typed: src/uart.c. The rest is the name.
+    fn start_new_file(&mut self, typed: &str) {
+        let (Some(app), Some(m)) = (&self.app, &mut self.menu) else { return };
+        let root = &app.tree.path;
+        let open = app.source.path.as_deref().and_then(|p| p.parent()).filter(|d| d.starts_with(root)).unwrap_or(root).to_path_buf();
+        let typed = typed.trim();
+        let (dir, name) = match typed.rsplit_once('/') {
+            Some((d, n)) if root.join(d).is_dir() => (root.join(d), n),
+            Some(_) => (root.clone(), typed),
+            None => (open, typed),
+        };
+        m.query = name.into();
+        m.unfolded = dir.ancestors().skip(1).take_while(|d| d.starts_with(root)).map(PathBuf::from).collect();
+        let mut list = Vec::new();
+        folders(&app.tree, 0, &m.unfolded, &mut list);
+        m.pick = list.iter().position(|f| f.dir.path == dir).unwrap_or(0);
+        m.follow = true;
+        // the cursor goes behind the name
+        let id = Id::unique("mpsde-menu").with("query");
+        let mut state = egui::TextEdit::load_state(&self.ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(m.query.chars().count()))));
+        state.store(&self.ctx, id);
     }
 
     fn close_menu(&mut self) {
@@ -306,6 +370,7 @@ impl Gui {
             Action::Halt if app.target != Target::Running => Some("target not running"),
             Action::Reset if app.mdb.is_none() => Some("not connected"),
             Action::Save if !app.source.buf.dirty() => Some("nothing to save"),
+            Action::Find | Action::Replace if app.source.path.is_none() || app.source.error.is_some() => Some("no file is open"),
             Action::RunToCursor | Action::DuplicateUp | Action::DuplicateDown if app.source.cursor.is_none() => Some("no cursor in the source"),
             _ => None,
         }
@@ -321,8 +386,12 @@ impl Gui {
             ("Git add…", Mode::GitAdd, git, "not in a git repository"),
             ("Git commit…", Mode::Commit, git, "not in a git repository"),
             ("Git switch branch…", Mode::Branch, git, "not in a git repository"),
+            ("Git new branch…", Mode::NewBranch, git, "not in a git repository"),
             ("Git switch worktree…", Mode::Worktree, git, "not in a git repository"),
+            ("Git new worktree…", Mode::NewWorktree, git, "not in a git repository"),
+            ("Git stash…", Mode::NewStash, repo.is_some_and(|r| !r.changes.is_empty()), if git { "nothing has changed" } else { "not in a git repository" }),
             ("Open file…", Mode::File, has, "no project is open"),
+            ("New file…", Mode::NewFile, has, "no project is open"),
             ("Terminal", Mode::Terminal, has, "no project is open"),
         ];
         for (name, mode, on, why) in lists {
@@ -331,7 +400,7 @@ impl Gui {
                 _ => 0,
             };
             let keys = |a: Action| self.table.iter().find(|(b, _)| *b == a).map_or(String::new(), |(_, s)| settings::symbols(s));
-            let note = if note > 0 { format!("{} added", files(note)) } else if mode == Mode::File { keys(Action::FindFile) } else { String::new() };
+            let note = if note > 0 { format!("{} added", files(note)) } else if mode == Mode::File { keys(Action::FindFile) } else if mode == Mode::NewFile { keys(Action::NewFile) } else { String::new() };
             v.push(Item { on, right: if on { note } else { why.into() }, ..Item::new(name, Act::Go(mode)) });
             if mode == Mode::Commit {
                 let commits = |n: u32| format!("{n} commit{}", if n == 1 { "" } else { "s" });
@@ -357,7 +426,7 @@ impl Gui {
             v.push(if app.mdb.is_none() { Item::new(format!("Connect to {}", app.cfg.tool), Act::Connect) } else { Item::new("Disconnect", Act::Disconnect) });
         }
         // the ones that can be used now come first
-        let (now, later): (Vec<Action>, Vec<Action>) = Action::ALL.into_iter().filter(|a| !matches!(a, Action::QuickMenu | Action::FindFile)).partition(|a| self.missing(*a).is_none());
+        let (now, later): (Vec<Action>, Vec<Action>) = Action::ALL.into_iter().filter(|a| !matches!(a, Action::QuickMenu | Action::FindFile | Action::NewFile)).partition(|a| self.missing(*a).is_none());
         for a in now.into_iter().chain(later) {
             let keys = self.table.iter().find(|(b, _)| *b == a).map_or(String::new(), |(_, s)| settings::symbols(s));
             let why = self.missing(a);
@@ -394,7 +463,7 @@ impl Gui {
             Item { more: r.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()), ..Item::new(name, act) }
         };
         match mode {
-            Mode::Commands | Mode::Commit | Mode::Terminal => Vec::new(),
+            Mode::Commands | Mode::Commit | Mode::Terminal | Mode::NewFile | Mode::NewBranch | Mode::NewWorktree | Mode::NewStash => Vec::new(),
             Mode::Watch => {
                 let func = app.frames.first().and_then(|f| f.text.split(" (").next()).map(str::trim);
                 let locals = func.map(|f| app.dwarf.locals_of(f)).unwrap_or_default();
@@ -427,13 +496,14 @@ impl Gui {
             }
             Mode::Branch => best(
                 repo.iter().flat_map(|r| &r.branches).map(|b| {
+                    let last = if b.tip.id.is_empty() { String::new() } else { format!("{}  {}  {}", b.tip.short, b.tip.author, b.tip.subject) };
                     let right = match &b.elsewhere {
                         _ if b.current => "current".into(),
                         Some(w) => format!("in the worktree {}", w.file_name().unwrap_or_default().to_string_lossy()),
                         None if b.remote => "remote".into(),
                         None => String::new(),
                     };
-                    Item { right, on: !b.current && b.elsewhere.is_none(), ..Item::new(&b.name, Act::Switch(b.clone())) }
+                    Item { right, more: last, on: !b.current && b.elsewhere.is_none(), ..Item::new(&b.name, Act::Switch(b.clone())) }
                 }).collect(),
                 query,
             ),
@@ -461,7 +531,16 @@ impl Gui {
                     Some((f, opened(p), r, p))
                 }).collect();
                 hits.sort_by(|a, b| (a.0, a.1, a.2.components().count(), &a.2).cmp(&(b.0, b.1, b.2.components().count(), &b.2)));
-                hits.into_iter().take(MOST).map(|(_, _, r, p)| Item { more: r.to_string_lossy().into_owned(), ..named(p, Act::Open(p.clone())) }).collect()
+                let good = hits.first().is_some_and(|h| h.0 % 20 < 10);
+                let q = query.trim();
+                let there = q.is_empty() || hits.iter().any(|(_, _, r, _)| r.as_os_str() == q || r.file_name().is_some_and(|n| n == q));
+                let mut v: Vec<Item> = hits.into_iter().take(MOST).map(|(_, _, r, p)| Item { more: r.to_string_lossy().into_owned(), ..named(p, Act::Open(p.clone())) }).collect();
+                if !there {
+                    // below what fits, and above what hardly does
+                    let new = Item { more: "No file has this name: pick a folder and make it".into(), ..Item::new(format!("New file {q}…"), Act::NewFile(q.into())) };
+                    v.insert(if good { v.len() } else { 0 }, new);
+                }
+                v
             }
         }
     }
@@ -489,6 +568,8 @@ impl Gui {
             Mode::Commit => return self.commit_window(ui, m),
             Mode::Terminal => return self.terminal_window(ui, m),
             Mode::File => return self.files_window(ui, m),
+            Mode::NewFile => return self.new_file_window(ui, m),
+            Mode::NewBranch | Mode::NewWorktree | Mode::NewStash => return self.name_window(ui, m),
             _ => {}
         }
         let c = theme::c();
@@ -790,6 +871,8 @@ impl Gui {
             if let Some(p) = &m.preview {
                 let name = m.items.get(m.pick).map_or("", |i| i.more.as_str());
                 preview(&mut right, p, name, page * (height - 60.0));
+            } else if m.items.get(m.pick).is_some_and(|i| matches!(i.act, Act::NewFile(_))) {
+                egui::Frame::new().inner_margin(Margin::same(16)).show(&mut right, |ui| ui.label(widgets::small("Enter goes on to the folders, to pick where it is made.")));
             }
             ui.painter().vline(middle, body.y_range(), Line::new(1.0, c.line));
             widgets::hline(ui);
@@ -803,11 +886,234 @@ impl Gui {
         let outside = shown.backdrop_response.clicked();
         let act = m.items.get(m.pick).filter(|_| open).map(|i| i.act.clone());
         self.menu = Some(m);
+        if let Some(Act::NewFile(name)) = act {
+            let direct = self.menu.as_ref().is_some_and(|m| m.direct);
+            self.open_menu(Mode::NewFile);
+            self.start_new_file(&name);
+            self.menu.iter_mut().for_each(|m| m.direct = direct);
+            return;
+        }
         if act.is_some() || leave || outside {
             self.close_menu();
         }
         if let Some(a) = act {
             self.act(a);
+        }
+    }
+
+    // A new file: its name at the top, the project's folders at the left, and at the right what is in
+    // the picked one. The arrow keys go through the folders, Space opens and closes one.
+    fn new_file_window(&mut self, ui: &mut Ui, mut m: Menu) {
+        const ROW: f32 = 28.0;
+        let c = theme::c();
+        let Some(app) = &mut self.app else { return };
+        let tree = app.tree.clone();
+        let (mut make, mut back, mut leave, mut flip) = (false, false, false, None);
+        let mut list = Vec::new();
+        folders(&tree, 0, &m.unfolded, &mut list);
+        m.pick = m.pick.min(list.len() - 1);
+        ui.input_mut(|i| {
+            let n = list.len();
+            for (key, by) in [(Key::ArrowDown, 1), (Key::ArrowUp, n - 1)] {
+                for _ in 0..i.count_and_consume_key(Modifiers::NONE, key) {
+                    m.pick = (m.pick + by) % n;
+                    m.follow = true;
+                }
+            }
+            let at = &list[m.pick];
+            if i.consume_key(Modifiers::NONE, Key::Space) {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == " "));
+                flip = Some(m.pick);
+            }
+            // with a name typed they move in it
+            if m.query.is_empty() {
+                if i.consume_key(Modifiers::NONE, Key::ArrowRight) && !at.open {
+                    flip = Some(m.pick);
+                }
+                if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                    if at.open && at.depth > 0 {
+                        flip = Some(m.pick);
+                    } else if let Some(up) = list[..m.pick].iter().rposition(|f| f.depth < at.depth) {
+                        m.pick = up;
+                        m.follow = true;
+                    }
+                }
+            }
+            make = i.consume_key(Modifiers::NONE, Key::Enter);
+            (back, leave) = m.leaves(i);
+        });
+        if back {
+            m.go(Mode::Commands);
+            self.menu = Some(m);
+            ui.ctx().request_repaint();
+            return;
+        }
+        let height = (ui.ctx().content_rect().height() - 88.0 - 46.0 - 32.0 - 40.0).clamp(200.0, 640.0);
+        let mut new = (list[m.pick].dir.path.clone(), Err(String::new()));
+        let shown = modal(ui, "new-file", 1160.0, |ui, width| {
+            m.field(ui, width);
+            let (body, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+            let middle = (body.left() + width / 2.0).round();
+            let side = |ui: &mut Ui, x: [f32; 2]| ui.new_child(egui::UiBuilder::new().id_salt(x[0] as i32).max_rect(Rect::from_x_y_ranges(x[0]..=x[1], body.y_range())));
+            let mut left = side(ui, [body.left(), middle]);
+            left.spacing_mut().item_spacing.y = 0.0;
+            left.add_space(4.0);
+            let mut area = ScrollArea::vertical().id_salt("menu-folders").max_height(height - 8.0).auto_shrink(false);
+            if std::mem::take(&mut m.follow) {
+                area = area.vertical_scroll_offset(((m.pick as f32 + 0.5) * ROW - height / 2.0).max(0.0));
+            }
+            area.show_rows(&mut left, ROW, list.len(), |ui, range| {
+                for n in range {
+                    let f = &list[n];
+                    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::TreeItem, true, m.pick == n, &f.dir.name));
+                    let body = row.shrink2(vec2(6.0, 0.0));
+                    if m.pick == n || r.hovered() {
+                        ui.painter().rect_filled(body, 6.0, if m.pick == n { c.sel } else { c.hover });
+                    }
+                    let (x, y) = (body.left() + 14.0 + f.depth as f32 * 16.0, row.center().y);
+                    let icon = |x: f32, size: f32| Rect::from_center_size(pos2(x, y), vec2(size, size));
+                    let fold = f.depth > 0 && !f.dir.dirs.is_empty();
+                    if fold {
+                        icons::paint(ui.painter(), icon(x, 11.0), if f.open { Icon::ChevronDown } else { Icon::ChevronRight }, c.tx2);
+                    }
+                    icons::paint(ui.painter(), icon(x + 17.0, 15.0), if f.open { Icon::FolderOpen } else { Icon::Folder }, c.folder);
+                    let name = widgets::elided(ui, &f.dir.name, &theme::medium(13.0), body.right() - x - 100.0);
+                    ui.painter().text(pos2(x + 31.0, y), Align2::LEFT_CENTER, name, theme::medium(13.0), c.tx);
+                    ui.painter().text(pos2(body.right() - 12.0, y), Align2::RIGHT_CENTER, files(f.dir.files.len()), theme::ui(11.0), c.tx3);
+                    let on_arrow = r.interact_pointer_pos().is_some_and(|p| p.x < x + 9.0);
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if (on_arrow || m.pick == n) && fold {
+                            flip = Some(n);
+                        }
+                        m.pick = n;
+                    }
+                }
+            });
+            // what the name means there
+            let dir = &list[m.pick].dir;
+            new = (dir.path.clone(), new_name(&dir.path, &m.query));
+            let mut right = side(ui, [middle, body.right()]);
+            right.painter().rect_filled(Rect::from_min_max(pos2(middle, body.top()), body.max), 0.0, c.code);
+            contents(&mut right, dir, &tree.path, height);
+            ui.painter().vline(middle, body.y_range(), Line::new(1.0, c.line));
+            widgets::hline(ui);
+            let rel = dir.path.strip_prefix(&tree.path).unwrap_or(&dir.path).join(m.query.trim());
+            let (hint, color) = match &new.1 {
+                Ok(folder) => (format!("Enter makes the {} {}", if *folder { "folder" } else { "file" }, rel.display()), c.tx),
+                Err(e) if e.is_empty() => ("Type a name. Up and Down pick a folder, Space opens it".into(), c.tx3),
+                Err(e) => (e.clone(), c.err),
+            };
+            widgets::bar(ui, 31.0, (16.0, 16.0), |ui| {
+                ui.add(egui::Label::new(RichText::new(hint).font(theme::ui(12.0)).color(color)).truncate());
+            }, |ui| {
+                ui.label(widgets::faint(format!("Space opens a folder, {}", m.esc())));
+            });
+        });
+        if let Some(d) = flip.and_then(|n| list.get(n)).filter(|f| f.depth > 0).map(|f| f.dir.path.clone())
+            && !m.unfolded.remove(&d)
+        {
+            m.unfolded.insert(d);
+        }
+        let outside = shown.backdrop_response.clicked();
+        let name = m.query.trim().trim_end_matches('/').to_string();
+        self.menu = Some(m);
+        if let (true, (dir, Ok(folder))) = (make, new) {
+            self.close_menu();
+            self.make_file(&dir, &name, folder);
+        } else if leave || outside {
+            self.close_menu();
+        }
+    }
+
+    // `name` can have folders in it that are not there yet: drivers/uart.c
+    fn make_file(&mut self, dir: &Path, name: &str, folder: bool) {
+        let Some(app) = &mut self.app else { return };
+        let mut dir = dir.to_path_buf();
+        let mut parts: Vec<&str> = name.split('/').collect();
+        let last = parts.pop().unwrap_or("");
+        for p in parts {
+            dir.push(p);
+            if !dir.is_dir()
+                && let Err(e) = crate::files::create(&dir, true)
+            {
+                app.status = format!("not created: {e}");
+                return;
+            }
+        }
+        let new = dir.join(last);
+        app.create(&Creating { dir, folder, name: last.into() });
+        if app.source.path.as_ref() == Some(&new) {
+            self.act(Act::Open(new));
+        }
+    }
+
+    // The name of a new branch, worktree or stash.
+    fn name_window(&mut self, ui: &mut Ui, mut m: Menu) {
+        let c = theme::c();
+        let Some(app) = &mut self.app else { return };
+        let repo = app.git.repo.clone();
+        let (enter, back, leave) = ui.input_mut(|i| {
+            let e = i.consume_key(Modifiers::NONE, Key::Enter);
+            let (b, l) = m.leaves(i);
+            (e, b, l)
+        });
+        let mut go = false;
+        let mut name = String::new();
+        let shown = modal(ui, "name", WIDTH, |ui, width| {
+            m.field(ui, width);
+            // a branch's name has no spaces
+            name = if m.mode == Mode::NewStash { m.query.trim().to_string() } else { m.query.trim().replace(' ', "-") };
+            let known = repo.iter().flat_map(|r| &r.branches).find(|b| !b.remote && b.name == name);
+            let changed = repo.as_ref().map_or(0, |r| r.changes.len());
+            let here = repo.as_ref().map_or(String::new(), |r| r.head());
+            // what will happen, or why it cannot
+            let (text, ok, button) = match m.mode {
+                Mode::NewStash if changed == 0 => ("Nothing has changed since the last commit.".to_string(), false, "Stash"),
+                Mode::NewStash => (format!("Puts away {} changed since the last commit, new ones too, and leaves the last commit's files. The menu beside the branch has it then.", files(changed)), true, "Stash"),
+                Mode::NewWorktree => {
+                    let to = app.worktree_path(&name).filter(|_| !name.is_empty());
+                    let at = to.as_ref().map_or("a folder beside this one".into(), |p| crate::gui::short_home(p));
+                    match known {
+                        Some(b) if b.current || b.elsewhere.is_some() => (format!("{name} is checked out already, and git allows that only once. Type another one."), false, "Make it"),
+                        _ if to.as_ref().is_some_and(|p| p.exists()) => (format!("{at} is there already."), false, "Make it"),
+                        Some(_) => (format!("Makes {at} with the branch {name} in it."), true, "Make it"),
+                        None => (format!("Makes {at} with the new branch {} from {here}.", if name.is_empty() { "in it" } else { &name }), !name.is_empty(), "Make it"),
+                    }
+                }
+                _ if known.is_some() => (format!("There is a branch {name} already."), false, "Make it"),
+                _ => {
+                    let from = app.branch_from.as_ref().map_or(here, |x| format!("{} {}", x.short(), x.subject()));
+                    let take = if app.branch_from.is_none() && changed > 0 { " Your changes come along." } else { "" };
+                    (format!("Makes the branch {name} from {from} and switches to it.{take}").replace("branch  from", "branch from"), !name.is_empty(), "Make it")
+                }
+            };
+            let ok = ok && !app.git.busy;
+            egui::Frame::new().inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).font(theme::ui(12.0)).color(c.tx2)).wrap()));
+            widgets::hline(ui);
+            widgets::bar(ui, 46.0, (18.0, 14.0), |ui| {
+                ui.label(widgets::faint(format!("Enter does it, {}", m.esc())));
+            }, |ui| {
+                go = ok && (widgets::Btn::new(button).ink().show(ui).clicked() || enter) || !ok && {
+                    widgets::Btn::new(button).ink().enabled(false).show(ui);
+                    false
+                };
+            });
+        });
+        let outside = shown.backdrop_response.clicked();
+        let mode = m.mode;
+        if back {
+            m.go(Mode::Commands);
+        }
+        self.menu = Some(m);
+        if go || leave || outside {
+            self.close_menu();
+        }
+        let Some(app) = self.app.as_mut().filter(|_| go) else { return };
+        match mode {
+            Mode::NewStash => app.new_stash(name),
+            Mode::NewWorktree => app.new_worktree(name),
+            _ => app.new_branch(name),
         }
     }
 
@@ -881,7 +1187,7 @@ impl Gui {
                 app.add_watch(e);
             }
             Act::Switch(b) => app.switch_branch(&b),
-            Act::Tree(w) => app.open_worktree(&w),
+            Act::Tree(w) => app.open_worktree(&w.path),
             Act::Open(p) => {
                 app.source.open(&p);
                 // ready to type in, at the top unless it was open before
@@ -916,7 +1222,8 @@ fn file_list(ui: &mut Ui, m: &mut Menu, height: f32) -> bool {
     list.show_rows(ui, ROW, m.items.len(), |ui, range| {
         for n in range {
             let item = &m.items[n];
-            let Act::Open(path) = &item.act else { continue };
+            let new = PathBuf::new();
+            let path = if let Act::Open(p) = &item.act { p } else { &new };
             let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &item.more));
             let body = row.shrink2(vec2(6.0, 0.0));
@@ -925,7 +1232,7 @@ fn file_list(ui: &mut Ui, m: &mut Menu, height: f32) -> bool {
             }
             let x = body.left() + 34.0;
             let width = body.right() - x - 10.0;
-            icons::paint(ui.painter(), Rect::from_center_size(pos2(body.left() + 18.0, row.top() + 14.0), vec2(15.0, 15.0)), file_icon(path), theme::file_color(path));
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(body.left() + 18.0, row.top() + 14.0), vec2(15.0, 15.0)), if path == &new { Icon::Plus } else { file_icon(path) }, if path == &new { c.tx } else { theme::file_color(path) });
             let (big, small) = (theme::medium(13.0), theme::ui(11.0));
             let (name, more) = (widgets::elided(ui, &item.text, &big, width), widgets::elided(ui, &item.more, &small, width));
             let whole = more == item.more;
@@ -940,6 +1247,59 @@ fn file_list(ui: &mut Ui, m: &mut Menu, height: f32) -> bool {
         }
     });
     open
+}
+
+// Can this be made in the folder? Ok(true) is a folder: its name ends with /. An empty error: nothing
+// is typed yet.
+fn new_name(dir: &Path, text: &str) -> Result<bool, String> {
+    let text = text.trim();
+    let folder = text.ends_with('/');
+    let name = text.trim_end_matches('/');
+    if name.is_empty() {
+        return Err(String::new());
+    }
+    for p in name.split('/') {
+        crate::files::check_name(p)?;
+    }
+    if dir.join(name).symlink_metadata().is_ok() {
+        return Err(format!("{name} is there already"));
+    }
+    Ok(folder)
+}
+
+// What is in the folder a new file would go to.
+fn contents(ui: &mut Ui, dir: &Dir, root: &Path, height: f32) {
+    let c = theme::c();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let rel = dir.path.strip_prefix(root).unwrap_or(&dir.path);
+    let name = if rel.as_os_str().is_empty() { dir.name.clone() } else { rel.to_string_lossy().into_owned() };
+    widgets::bar(ui, 30.0, (16.0, 16.0), |ui| {
+        ui.add(egui::Label::new(RichText::new(name).font(theme::mono(11.0)).color(c.tx2)).truncate());
+    }, |ui| {
+        ui.label(widgets::faint(files(dir.files.len())));
+    });
+    widgets::hline(ui);
+    ui.add_space(4.0);
+    if dir.files.is_empty() && dir.dirs.is_empty() {
+        egui::Frame::new().inner_margin(Margin::symmetric(16, 6)).show(ui, |ui| ui.label(widgets::small("An empty folder.")));
+        return;
+    }
+    let folders = dir.dirs.len();
+    ScrollArea::vertical().id_salt(("menu-contents", &dir.path)).max_height(height - 40.0).auto_shrink(false).show_rows(ui, 22.0, folders + dir.files.len(), |ui, range| {
+        for n in range {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            let y = row.center().y;
+            let (icon, color, name) = match dir.dirs.get(n) {
+                Some(d) => (Icon::Folder, c.folder, d.name.clone()),
+                None => {
+                    let f = &dir.files[n - folders];
+                    (file_icon(f), theme::file_color(f), f.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                }
+            };
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(row.left() + 23.0, y), vec2(14.0, 14.0)), icon, color);
+            ui.painter().text(pos2(row.left() + 37.0, y), Align2::LEFT_CENTER, name, theme::ui(12.0), c.tx2);
+        }
+    });
 }
 
 // `scroll`: how far the page keys move it.
@@ -1228,6 +1588,184 @@ mod tests {
         b.key(Key::P, Modifiers::COMMAND);
         b.key(Key::P, Modifiers::COMMAND);
         assert_eq!(mode(&b), None);
+    }
+
+    fn wait_for_files(b: &mut Bench, name: &str) {
+        let t = std::time::Instant::now();
+        while !b.app().tree.all_files().iter().any(|p| p.ends_with(name)) {
+            assert!(t.elapsed().as_secs() < 10);
+            b.app().poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_new_file_goes_into_the_folder_picked() {
+        let mut b = Bench::new("new-file");
+        std::fs::create_dir_all(b.dir.join("src/motor/deep")).unwrap();
+        std::fs::write(b.dir.join("src/motor/m.c"), "").unwrap();
+        b.app().scan_files();
+        wait_for_files(&mut b, "motor/m.c");
+        let mode = |b: &Bench| b.g.menu.as_ref().map(|m| m.mode);
+        let picked = |b: &Bench| {
+            let m = b.g.menu.as_ref().unwrap();
+            let mut v = Vec::new();
+            folders(&b.g.app.as_ref().unwrap().tree, 0, &m.unfolded, &mut v);
+            v[m.pick].dir.path.strip_prefix(&b.dir).unwrap().display().to_string()
+        };
+        // it starts in the project's folder: down to src (after old), open it, down into motor
+        b.key(Key::N, Modifiers::COMMAND);
+        assert_eq!((mode(&b), picked(&b).as_str()), (Some(Mode::NewFile), ""));
+        for _ in 0..2 {
+            b.key(Key::ArrowDown, Modifiers::NONE);
+        }
+        assert_eq!(picked(&b), "src");
+        b.space();
+        b.key(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(picked(&b), "src/motor");
+        // no name: Enter does nothing; one that is there neither
+        b.key(Key::Enter, Modifiers::NONE);
+        b.typed("m.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(mode(&b), Some(Mode::NewFile));
+        for _ in 0..3 {
+            b.key(Key::Backspace, Modifiers::NONE);
+        }
+        b.typed("pi.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        let made = b.dir.join("src/motor/pi.c");
+        assert_eq!((mode(&b), made.is_file(), b.app().source.path.clone()), (None, true, Some(made)));
+        b.typed("int x;");
+        assert_eq!(b.app().source.buf.text, "int x;");
+        // Cmd+P with a name that no file has goes on to the same window; the folder typed is picked
+        b.key(Key::P, Modifiers::COMMAND);
+        b.typed("src/motor/zq.h");
+        assert!(matches!(&b.g.menu.as_ref().unwrap().items[0].act, Act::NewFile(n) if n == "src/motor/zq.h"));
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((mode(&b), picked(&b).as_str(), b.g.menu.as_ref().unwrap().query.as_str()), (Some(Mode::NewFile), "src/motor", "zq.h"));
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.dir.join("src/motor/zq.h").is_file());
+        // a name that is there is not offered; Cmd+N takes along what was typed
+        b.key(Key::P, Modifiers::COMMAND);
+        b.typed("m.c");
+        assert!(b.g.menu.as_ref().unwrap().items.iter().all(|i| matches!(i.act, Act::Open(_))));
+        b.typed("xx");
+        b.key(Key::N, Modifiers::COMMAND);
+        assert_eq!((mode(&b), b.g.menu.as_ref().unwrap().query.as_str()), (Some(Mode::NewFile), "m.cxx"));
+        b.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(mode(&b), None);
+        // folders in the name are made too; a / at the end makes a folder
+        let main = b.dir.join("main.c");
+        b.app().source.open(&main);
+        b.key(Key::N, Modifiers::COMMAND);
+        b.typed("hal/spi/spi.c");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.dir.join("hal/spi/spi.c").is_file());
+        assert_eq!((new_name(&b.dir, "x/"), new_name(&b.dir, "../x").is_err(), new_name(&b.dir, "hal").is_err()), (Ok(true), true, true));
+    }
+
+    #[test]
+    fn new_branches_and_stashes_are_named_in_a_window() {
+        let mut b = Bench::new("names");
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t")] {
+            crate::git::tests::run(&b.dir, &["config", k, v]);
+        }
+        b.open("new branch");
+        assert_eq!(b.g.menu.as_ref().unwrap().mode, Mode::NewBranch);
+        // one that exists is not made
+        b.typed("main");
+        b.key(Key::Enter, Modifiers::NONE);
+        assert!(b.g.menu.is_some());
+        b.typed(" loop");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.git(|r| r.branch.as_deref() == Some("main-loop"));
+        std::fs::write(b.dir.join("main.c"), "x\n").unwrap();
+        b.git(|r| r.changes.len() == 1);
+        b.open("git stash");
+        b.typed("half done");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.git(|r| r.stashes.len() == 1 && r.changes.is_empty());
+        let s = b.app().git.repo.as_ref().unwrap().stashes[0].clone();
+        assert_eq!(s.parts(), ("half done".into(), "main-loop".into()));
+        // deleting asks first
+        b.app().drop_stash(&s);
+        assert!(b.app().message.as_ref().unwrap().text.contains("half done") && !b.app().git.busy);
+        b.app().unstash(&s, true);
+        b.git(|r| r.stashes.is_empty() && r.changes.len() == 1);
+        // a worktree beside this one, and then the offer to open it
+        let to = b.app().worktree_path("fix/a").unwrap();
+        assert_eq!(to, b.dir.with_file_name(format!("{}-fix-a", b.dir.file_name().unwrap().to_string_lossy())));
+        let _ = std::fs::remove_dir_all(&to);
+        b.open("new worktree");
+        b.typed("fix/a");
+        b.key(Key::Enter, Modifiers::NONE);
+        b.git(|r| r.worktrees.len() == 2);
+        assert!(to.join("main.c").is_file());
+        assert!(matches!(&b.app().message.as_ref().unwrap().offer, Some(crate::app::Offer::OpenWorktree(p)) if *p == to));
+        std::fs::remove_dir_all(to).unwrap();
+    }
+
+    #[test]
+    fn find_and_replace_in_the_file_and_in_a_part_of_it() {
+        let mut b = Bench::new("find-text");
+        let p = b.dir.join("main.c");
+        std::fs::write(&p, "int a;\nint b;\nint c;\nint d;\n").unwrap();
+        b.app().source.open(&p);
+        b.frame(vec![]);
+        let id = source_id(&p);
+        let select = |b: &mut Bench, x: usize, y: usize| {
+            let mut s = egui::TextEdit::load_state(&b.g.ctx, id).unwrap_or_default();
+            s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(x), egui::text::CCursor::new(y))));
+            s.store(&b.g.ctx, id);
+            b.g.ctx.memory_mut(|m| m.request_focus(id));
+            b.frame(vec![]);
+        };
+        select(&mut b, 0, 0);
+        b.key(Key::F, Modifiers::COMMAND);
+        assert!(b.app().find.open && !b.app().find.replace);
+        b.typed("INT");
+        assert_eq!((b.app().find.hits.len(), b.app().find.at), (4, 0));
+        b.key(Key::Enter, Modifiers::NONE);
+        b.key(Key::Enter, Modifiers::NONE);
+        b.key(Key::Enter, Modifiers::SHIFT);
+        assert_eq!(b.app().find.at, 1);
+        assert_eq!(b.app().source.buf.text, "int a;\nint b;\nint c;\nint d;\n", "nothing was typed into the source");
+        // Esc: back in the source, on what was found
+        b.key(Key::Escape, Modifiers::NONE);
+        assert!(!b.app().find.open);
+        b.typed("long");
+        assert_eq!(b.app().source.buf.text, "int a;\nlong b;\nint c;\nint d;\n");
+        // one word selected is what to look for
+        select(&mut b, 0, 3);
+        b.key(Key::H, Modifiers::COMMAND);
+        assert_eq!((b.app().find.query.clone(), b.app().find.scope, b.app().find.hits.len()), ("int".into(), None, 3));
+        b.app().find.with = "short".into();
+        b.g.ctx.memory_mut(|m| m.request_focus(Id::unique("mpsde-replace")));
+        b.frame(vec![]);
+        // Enter there replaces one and goes to the next
+        b.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((b.app().source.buf.text.clone(), b.app().find.at), ("short a;\nlong b;\nint c;\nint d;\n".into(), 0));
+        b.key(Key::Escape, Modifiers::NONE);
+        // lines selected: only in them. `long b; int c;`
+        select(&mut b, 9, 24);
+        b.key(Key::H, Modifiers::COMMAND);
+        assert_eq!((b.app().find.scope, b.app().find.hits.len()), (Some((9, 24)), 1));
+        b.key(Key::Enter, Modifiers::COMMAND);
+        assert_eq!(b.app().source.buf.text, "short a;\nlong b;\nshort c;\nint d;\n");
+        assert_eq!(b.app().find.scope, Some((9, 26)), "the part grows with what was put in");
+        assert!(b.app().status.contains("in the selected part"));
+        // one undo takes a replace all back
+        b.key(Key::Escape, Modifiers::NONE);
+        b.key(Key::H, Modifiers::COMMAND);
+        b.app().find.query = ";".into();
+        b.app().find.with = " = 0;".into();
+        b.app().find.scope = None;
+        b.frame(vec![]);
+        b.key(Key::Enter, Modifiers::COMMAND);
+        assert_eq!(b.app().source.buf.text, "short a = 0;\nlong b = 0;\nshort c = 0;\nint d = 0;\n");
+        b.key(Key::Escape, Modifiers::NONE);
+        b.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(b.app().source.buf.text, "short a;\nlong b;\nshort c;\nint d;\n");
     }
 
     #[test]

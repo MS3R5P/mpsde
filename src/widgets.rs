@@ -230,14 +230,31 @@ pub fn dropdown(ui: &mut Ui, icon: Icon, label: &str, width: f32, busy: bool) ->
         icons::paint(p, at, icon, c.tx2);
     }
     icons::paint(p, icon_rect(pos2(rect.right() - 12.0, y), 11.0), Icon::ChevronDown, c.tx2);
-    let text = elided(ui, label, &theme::medium(12.0), rect.width() - 46.0);
-    ui.painter().text(pos2(rect.left() + 25.0, y), Align2::LEFT_CENTER, text, theme::medium(12.0), c.tx);
+    let text = elided(ui, label, &theme::medium(11.0), rect.width() - 46.0);
+    ui.painter().text(pos2(rect.left() + 25.0, y), Align2::LEFT_CENTER, text, theme::medium(11.0), c.tx);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// The first row of a menu: + and what it makes.
+pub fn new_row(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    let c = theme::c();
+    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if r.hovered() && enabled {
+        ui.painter().rect_filled(row, 5.0, c.hover);
+    }
+    let color = if enabled { c.tx } else { c.tx3 };
+    icons::paint(ui.painter(), icon_rect(pos2(row.left() + 17.0, row.center().y), 13.0), Icon::Plus, color);
+    ui.painter().text(pos2(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, label, theme::medium(12.0), color);
+    if r.clicked() {
+        ui.close();
+    }
+    r.clicked()
 }
 
 // The width at which a dropdown shows all of its text.
 pub fn dropdown_w(ui: &Ui, label: &str) -> f32 {
-    text_w(ui, label, &theme::medium(12.0)) + 47.0
+    text_w(ui, label, &theme::medium(11.0)) + 47.0
 }
 
 // `text`, or as much of it as fits and …

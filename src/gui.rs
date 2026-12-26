@@ -171,6 +171,7 @@ impl Gui {
             }
             Action::QuickMenu => return self.toggle_menu(Mode::Commands),
             Action::FindFile => return self.toggle_menu(Mode::File),
+            Action::NewFile => return self.toggle_menu(Mode::NewFile),
             _ => {}
         }
         let Some(app) = &mut self.app else { return };
@@ -187,6 +188,11 @@ impl Gui {
                 if !other {
                     app.duplicate_lines(&self.ctx, a == Action::DuplicateUp);
                 }
+            }
+            Action::Find | Action::Replace => {
+                app.open_find(&self.ctx, a == Action::Replace);
+                // from the quick menu the keyboard is still on its way back
+                self.refocus = app.find.open.then(|| (crate::find::query_id(), 1));
             }
             Action::Run if halted => app.run(),
             Action::Halt if on && app.target == Target::Running => app.halt(),

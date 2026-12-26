@@ -210,11 +210,14 @@ warning, and blue is only focus, links and the selected row.
 | Step into / Step over | F11 / F10 |
 | Quick menu | Cmd+Shift+P |
 | Find file | Cmd+P |
+| New file | Cmd+N |
+| Find / Find and replace | Cmd+F / Cmd+H |
 | Duplicate line up / down | Ctrl+Shift+Up / Ctrl+Shift+Down |
 | Program, Reset, Run to cursor | none |
 
 macOS can keep Ctrl with an arrow key for Mission Control. If a line is not duplicated, switch that off
 in System Settings > Keyboard > Keyboard Shortcuts > Mission Control, or record other keys in MPSDE.
+Cmd+H is Replace here and does not hide MPSDE; *Hide mpsde* is still in the menu bar.
 
 Change them in **Settings > General**: type `Cmd+Shift+B` or `Cmd+K O`, or click
 *Record* and press the keys. They are saved with the look and the recent projects in `settings.toml` in
@@ -252,12 +255,35 @@ which tells two files of the same name apart. The arrow keys or a click pick a f
 or the mouse scroll the preview, Enter or a double click opens it. With nothing typed, the files you had
 open last come first, so Cmd+P and Enter goes back to the one before. Unsaved changes are in the preview.
 
+### Make a file
+
+**Cmd+N** opens the same kind of window with the project's folders at the left and what is in the picked one
+at the right. Type the name, pick the folder with Up and Down, open one with **Space**, and Enter makes
+the file and opens it. It starts in the open file's folder. A name can have folders in it that are not there
+yet (`hal/spi/spi.c`), and one that ends with `/` makes a folder. In Cmd+P a name that no file has offers
+to make it, and goes on to this window.
+
+### Find and replace
+
+**Cmd+F** finds in the open file, **Cmd+H** also replaces. Enter goes to the next one, Shift+Enter to the one
+before. *Replace next* (Enter in the lower field) replaces the marked one and goes on, *Replace all*
+(Cmd+Enter) takes all at once, and one Cmd+Z takes it back. With one word selected, that word is looked for.
+With more selected, only the selected part is searched and changed; a blue line marks it, and *In selection*
+turns that off. *Aa* minds capitals, *Word* takes whole words only.
+
 ### Git
 
 When the source root is in a git repository, two menus in the toolbar show the **worktree** and the
 **branch**. Another branch is checked out in place (`git switch`; a remote's branch gets one here that
 follows it). MPSDE does not do it with unsaved files or during a build, and git itself refuses when
-changes would be lost. Another worktree opens the same project file there; if it has none, because
+changes would be lost. The menu lists the local and the remote branches, each with its last commit's
+author, age, hash and message; the pointer on one shows all of it. A third menu is there when there are
+**stashes**: *Pop* puts the changes back and deletes the stash, *Apply* keeps it, and the bin deletes it after
+a question. The first row of each menu makes a new one. A new worktree goes into a folder beside the
+first one, named after the branch. The first stash is made from the branch menu or the quick menu; new files
+go into it too.
+
+Another worktree opens the same project file there; if it has none, because
 project files are often ignored, MPSDE offers to copy this one.
 
 The column at the left edge of the files is each file's state against the last commit:
@@ -274,6 +300,12 @@ A letter in a filled box is added for the next commit, in an outlined one added 
 Ignored files have none, and a dot marks a folder with a change in it. Right-click a file to add it or
 take it out. MPSDE runs your own `git` and reads the state every two seconds. It never fetches on its own,
 so how far a branch is behind is as of the last pull or fetch.
+
+The **Git** tab beside *Breakpoints* shows the commits of all branches as a graph, each line in its own color.
+The ring is where you are. The pointer on a commit shows its branch, author, date, hash and whole message.
+Right-click one to load it or a branch at it, to start a branch there, or to copy its hash. Loading a commit
+puts its files on disk and leaves you on no branch; load a branch to go back. Drag the panel wider for
+authors and ages.
 
 ### Panes
 

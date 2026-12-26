@@ -207,6 +207,9 @@ pub struct Creating {
 pub enum Offer {
     // copy the project file here (another worktree) and open it
     CopyProject(PathBuf),
+    // the project in this worktree
+    OpenWorktree(PathBuf),
+    DropStash(git::Stash),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -240,6 +243,10 @@ pub struct App {
     pub git: Git,
     // the message being written; kept until it is committed
     pub commit_text: String,
+    // the commit a new branch starts at; None: where we are
+    pub branch_from: Option<git::Commit>,
+    // the lower left panel shows the commits and not the breakpoints
+    pub git_tab: bool,
     // write the commit once the files are added
     pub commit_next: bool,
     // MDB refused a breakpoint. Nothing can be set or deleted from then on: its Delete reports
@@ -265,6 +272,7 @@ pub struct App {
     pub renaming: Option<(PathBuf, String)>,
     // the file or folder being made there, until it has its name
     pub creating: Option<Creating>,
+    pub find: crate::find::Find,
     pub breakpoints: Vec<Breakpoint>,
     pub new_bp: String,
     pub frames: Vec<Frame>,
@@ -337,6 +345,8 @@ impl App {
             message: None,
             git: Git::new(Path::new("")),
             commit_text: String::new(),
+            branch_from: None,
+            git_tab: false,
             commit_next: false,
             bp_stuck: false,
             bp_leaving: 0,
@@ -353,6 +363,7 @@ impl App {
             filtered: None,
             renaming: None,
             creating: None,
+            find: Default::default(),
             breakpoints: Vec::new(),
             new_bp: String::new(),
             frames: Vec::new(),
@@ -1107,8 +1118,12 @@ impl App {
         match result {
             Ok(done) => {
                 self.status = done;
-                match job {
+                match &job {
                     git::Job::Commit(_) => self.commit_text.clear(),
+                    git::Job::NewWorktree { path, branch } => {
+                        let text = format!("{} has the branch {branch} checked out. This window stays where it is until you open it.", path.display());
+                        self.message = Some(Message { title: "Worktree made".into(), text, offer: Some(Offer::OpenWorktree(path.clone())) });
+                    }
                     git::Job::Stage { .. } if commit_next => self.request = Some(Request::Menu(crate::palette::Mode::Commit)),
                     _ => {}
                 }
@@ -1160,6 +1175,50 @@ impl App {
         }
     }
 
+    pub fn new_branch(&mut self, name: String) {
+        let at = self.branch_from.take().map(|c| c.id);
+        // here and now it changes no file
+        if !self.git.busy && (at.is_none() || self.files_may_change("Branch not made")) {
+            self.git_job(git::Job::NewBranch { name, at });
+        }
+    }
+
+    pub fn checkout(&mut self, c: &git::Commit) {
+        if !self.git.busy && self.files_may_change("Commit not checked out") {
+            self.git_job(git::Job::Checkout(c.id.clone()));
+        }
+    }
+
+    // Where a new worktree goes: beside the first one, named after it and the branch.
+    pub fn worktree_path(&self, branch: &str) -> Option<PathBuf> {
+        let first = &self.git.repo.as_ref()?.worktrees.first()?.path;
+        Some(first.with_file_name(format!("{}-{}", name_of(first), branch.replace(['/', '\\', ':'], "-"))))
+    }
+
+    pub fn new_worktree(&mut self, branch: String) {
+        if let Some(path) = self.worktree_path(&branch).filter(|_| !self.git.busy) {
+            self.git_job(git::Job::NewWorktree { path, branch });
+        }
+    }
+
+    pub fn new_stash(&mut self, message: String) {
+        if !self.git.busy && self.files_may_change("Not stashed") {
+            self.git_job(git::Job::NewStash(message));
+        }
+    }
+
+    pub fn unstash(&mut self, s: &git::Stash, delete: bool) {
+        if !self.git.busy && self.files_may_change("Stash not put back") {
+            self.git_job(git::Job::Unstash(s.clone(), delete));
+        }
+    }
+
+    pub fn drop_stash(&mut self, s: &git::Stash) {
+        let (text, branch) = s.parts();
+        let text = format!("\"{text}\", made on {branch} {}. Its changes are nowhere else, and this cannot be undone.", git::since(s.time));
+        self.message = Some(Message { title: "Delete this stash?".into(), text, offer: Some(Offer::DropStash(s.clone())) });
+    }
+
     // Git is about to change files on disk: not under unsaved changes or a build.
     fn files_may_change(&mut self, title: &str) -> bool {
         let dirty = self.source.dirty_files().len();
@@ -1175,17 +1234,17 @@ impl App {
     }
 
     // Open this project's file in another worktree.
-    pub fn open_worktree(&mut self, w: &git::Worktree) {
-        let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()).filter(|_| !w.current) else { return };
+    pub fn open_worktree(&mut self, path: &Path) {
+        let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()).filter(|r| r != path) else { return };
         let Ok(rel) = self.cfg.path.strip_prefix(&root).map(Path::to_path_buf) else {
             self.cannot("Worktree not opened", format!("{} is not in the repository, so the other worktree has none of its own.", self.cfg.path.display()));
             return;
         };
-        let to = w.path.join(&rel);
+        let to = path.join(&rel);
         if to.is_file() {
             self.request = Some(Request::OpenPath(to));
         } else {
-            let text = format!("The worktree {} has no {}: project files are often left out of git. MPSDE can copy this one there. Paths in it that lead to this worktree will lead to that one.", w.name(), rel.display());
+            let text = format!("The worktree {} has no {}: project files are often left out of git. MPSDE can copy this one there. Paths in it that lead to this worktree will lead to that one.", name_of(path), rel.display());
             self.message = Some(Message { title: "No project in that worktree".into(), text, offer: Some(Offer::CopyProject(to)) });
         }
     }
@@ -1196,6 +1255,9 @@ impl App {
                 Ok(()) => self.request = Some(Request::OpenPath(to)),
                 Err(e) => self.cannot("Project not copied", e),
             },
+            Offer::OpenWorktree(path) => self.open_worktree(&path),
+            Offer::DropStash(s) if !self.git.busy => self.git_job(git::Job::DropStash(s)),
+            Offer::DropStash(_) => {}
         }
     }
 

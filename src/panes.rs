@@ -4,7 +4,7 @@
 
 use crate::app::{App, BottomTab, BpState, Chain, Creating, Notice, Offer, Request, Target, Watch, Where};
 use crate::files::{self, Dir};
-use crate::git::{Change, Kind, Repo, Staged};
+use crate::git::{self, Change, Kind, Repo, Staged};
 use crate::mods;
 use crate::source;
 use crate::dwarf::{self, Edit, EditKind, Fmt, Node, Val};
@@ -192,6 +192,8 @@ impl App {
         if let Some(m) = &self.message {
             let action = m.offer.as_ref().map(|o| match o {
                 Offer::CopyProject(_) => "Copy it and open",
+                Offer::OpenWorktree(_) => "Open it",
+                Offer::DropStash(_) => "Delete it",
             });
             let (act, close) = corner(ui, &m.title, &m.text, action, true);
             if let Some(o) = self.message.take_if(|_| act || close).and_then(|m| m.offer).filter(|_| act) {
@@ -364,7 +366,7 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::Panel::bottom("breakpoints").default_size(theme::BREAKPOINTS_H).min_size(110.0).resizable(true).frame(Frame::new()).show(ui, |ui| {
             fill(ui);
-            self.breakpoints_pane(ui)
+            self.lower_left(ui)
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.files_pane(ui));
     }
@@ -467,14 +469,18 @@ impl App {
         }
     }
 
-    // In the toolbar: the worktree and the branch, each with a menu of the others. They take at most
-    // `room`; with little of it the names are cut, with none only the icons stay.
+    // In the toolbar: the worktree, the branch and, when there are any, the stashes, each with a menu.
+    // They take at most `room`; with little of it the names are cut, with none they go.
     fn git_menus(&mut self, ui: &mut Ui, repo: &Repo, room: f32) {
+        use crate::palette::Mode;
+        const LEAST: f32 = 46.0;
+        const MENU: f32 = 400.0;
         let c = theme::c();
         let (tree_name, head) = (repo.worktree_name(), repo.head());
-        let room = room - 6.0;
+        let stashes = repo.stashes.len().to_string();
+        let stash_w = if repo.stashes.is_empty() { 0.0 } else { widgets::dropdown_w(ui, &stashes) + 6.0 };
+        let room = room - 6.0 - stash_w;
         let want = [widgets::dropdown_w(ui, &tree_name), widgets::dropdown_w(ui, &head)].map(|w| w.min(230.0));
-        const LEAST: f32 = 46.0;
         if room < LEAST * 2.0 {
             return;
         }
@@ -489,51 +495,263 @@ impl App {
             [room / 2.0; 2]
         }.map(f32::floor);
         ui.spacing_mut().item_spacing.x = 6.0;
-        let more = |ui: &mut Ui, text: &str| ui.button(RichText::new(text).color(c.tx2)).clicked();
         let mut go = None;
+        let free = !self.git.busy;
 
         let r = widgets::dropdown(ui, Icon::Worktree, &tree_name, tree_w, false).on_hover_text(format!("Worktree {}", repo.root.display()));
-        egui::Popup::menu(&r).width(260.0).show(|ui| {
-            ui.label(widgets::small("Open this project in another worktree"));
-            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        egui::Popup::menu(&r).width(MENU).show(|ui| {
+            ui.set_width(MENU);
+            if widgets::new_row(ui, "New worktree…", free) {
+                go = Some(Mode::NewWorktree);
+            }
+            section(ui, "Worktrees");
+            ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for w in &repo.worktrees {
-                    let on = w.branch.clone().unwrap_or_else(|| "no branch".into());
-                    let b = egui::Button::new(w.name()).right_text(RichText::new(on).font(theme::mono(11.0)).color(c.tx2)).selected(w.current).wrap_mode(egui::TextWrapMode::Extend);
-                    if ui.add(b).on_hover_text(w.path.to_string_lossy()).clicked() {
-                        self.open_worktree(w);
+                    let tip = w.branch.as_ref().and_then(|b| repo.branches.iter().find(|x| !x.remote && x.name == *b)).map(|b| b.tip.clone());
+                    let on = w.branch.clone().unwrap_or_else(|| format!("at {}", w.commit.chars().take(8).collect::<String>()));
+                    let second = tip.as_ref().map_or(String::new(), |t| format!("{}  {}", t.short, t.subject));
+                    let r = git_item(ui, w.current, true, &w.name(), &on, &second, 0.0);
+                    if r.on_hover_text(w.path.to_string_lossy()).clicked() {
+                        self.open_worktree(&w.path);
+                        ui.close();
                     }
                 }
             });
-            if repo.worktrees.len() == 1 {
-                ui.label(widgets::faint("This is the only one. git worktree add makes more."));
-            }
         });
 
         let r = widgets::dropdown(ui, Icon::Branch, &head, branch_w, self.git.busy).on_hover_text(repo.head_tip());
-        egui::Popup::menu(&r).width(280.0).show(|ui| {
-            ui.label(widgets::small("Switch branch"));
-            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                for (i, b) in repo.branches.iter().take(60).enumerate() {
-                    if b.remote && (i == 0 || !repo.branches[i - 1].remote) {
-                        ui.separator();
+        egui::Popup::menu(&r).width(MENU).show(|ui| {
+            ui.set_width(MENU);
+            if widgets::new_row(ui, "New branch…", free) {
+                go = Some(Mode::NewBranch);
+            }
+            if repo.stashes.is_empty() && !repo.changes.is_empty() && widgets::new_row(ui, "Stash the changes…", free) {
+                go = Some(Mode::NewStash);
+            }
+            const MOST: usize = 60;
+            ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+                for (title, remote) in [("Local", false), ("Remote", true)] {
+                    let all: Vec<_> = repo.branches.iter().filter(|b| b.remote == remote).collect();
+                    if all.is_empty() {
+                        continue;
                     }
-                    let r = ui.add_enabled(b.elsewhere.is_none(), egui::Button::new(&b.name).selected(b.current).truncate());
-                    let r = match &b.elsewhere {
-                        Some(w) => r.on_disabled_hover_text(format!("Checked out in the worktree {}: open that one instead", w.display())),
-                        None if b.remote => r.on_hover_text("Makes a branch here that follows it"),
-                        None => r,
-                    };
-                    if r.clicked() {
-                        self.switch_branch(b);
+                    section(ui, title);
+                    for b in all.iter().take(MOST) {
+                        let t = &b.tip;
+                        let who = if t.id.is_empty() { String::new() } else { format!("{}, {}", t.author, git::ago(t.time)) };
+                        let r = git_item(ui, b.current, b.elsewhere.is_none(), &b.name, &who, &format!("{}  {}", t.short, t.subject), 0.0);
+                        let r = r.on_hover_ui(|ui| branch_tip(ui, b));
+                        if r.clicked() {
+                            self.switch_branch(b);
+                            ui.close();
+                        }
+                    }
+                    if all.len() > MOST && ui.button(RichText::new(format!("Find one of {} more…", all.len() - MOST)).color(c.tx2)).clicked() {
+                        go = Some(Mode::Branch);
                     }
                 }
             });
-            if repo.branches.len() > 60 && more(ui, "Find another one…") {
-                go = Some(crate::palette::Mode::Branch);
+        });
+
+        if !repo.stashes.is_empty() {
+            let n = if repo.stashes.len() == 1 { "One stash".to_string() } else { format!("{stashes} stashes") };
+            let r = widgets::dropdown(ui, Icon::Stash, &stashes, stash_w - 6.0, false).on_hover_text(format!("{n}: changes put away for later"));
+            egui::Popup::menu(&r).width(MENU).show(|ui| {
+                ui.set_width(MENU);
+                if widgets::new_row(ui, "New stash…", free && !repo.changes.is_empty()) {
+                    go = Some(Mode::NewStash);
+                }
+                section(ui, "Stashes");
+                ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                    for s in &repo.stashes {
+                        self.stash_item(ui, s, free);
+                    }
+                });
+            });
+        }
+        if let Some(m) = go {
+            self.branch_from = None;
+            self.request = Some(Request::Menu(m));
+        }
+    }
+
+    // A stash, and at its right what can be done with it.
+    fn stash_item(&mut self, ui: &mut Ui, s: &git::Stash, free: bool) {
+        let (text, branch) = s.parts();
+        let r = git_item(ui, false, true, &text, "", &format!("on {branch}, {}", git::since(s.time)), 150.0);
+        let row = r.rect;
+        r.on_hover_text(&s.text);
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(row.right() - 160.0, row.top()), row.max - vec2(6.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if Btn::icon_only(Icon::Trash, "Delete the stash").small().quiet().enabled(free).show(&mut ui).on_hover_text("Delete it, after a question").clicked() {
+            self.drop_stash(s);
+            ui.close();
+        }
+        if Btn::new("Apply").small().line().enabled(free).show(&mut ui).on_hover_text("Put the changes back and keep the stash (git stash apply)").clicked() {
+            self.unstash(s, false);
+            ui.close();
+        }
+        if Btn::new("Pop").small().line().enabled(free).show(&mut ui).on_hover_text("Put the changes back and delete the stash (git stash pop)").clicked() {
+            self.unstash(s, true);
+            ui.close();
+        }
+    }
+
+    // The lower left panel: the breakpoints, or the commits.
+    fn lower_left(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if self.git.repo.is_none() || !self.git_tab {
+            return self.breakpoints_pane(ui);
+        }
+        self.git.want_log();
+        let mut commit = false;
+        widgets::bar(ui, theme::TAB_H, (2.0, 8.0), |ui| lower_tabs(ui, &mut self.git_tab), |ui| {
+            let r = Btn::new("Commit").small().quiet().show(ui).on_hover_text("Add files and write a commit");
+            commit = r.clicked();
+        });
+        widgets::hline(ui);
+        if commit {
+            let added = self.git.repo.as_ref().is_some_and(|r| r.changes.values().any(|c| c.staged != Staged::No));
+            self.request = Some(Request::Menu(if added { crate::palette::Mode::Commit } else { crate::palette::Mode::GitAdd }));
+        }
+        self.graph(ui);
+    }
+
+    // Every commit in a row: its dot on the line of its branch, the branches at it, and its message.
+    fn graph(&mut self, ui: &mut Ui) {
+        const ROW: f32 = 24.0;
+        const STEP: f32 = 11.0;
+        const LANES: usize = 9;
+        let c = theme::c();
+        let Some(repo) = self.git.repo.clone() else { return };
+        let log = repo.log.clone();
+        if log.commits.is_empty() {
+            let text = match &log.error {
+                Some(e) => e.clone(),
+                None if self.git.reading_log() => "Reading the commits…".into(),
+                None => "No commits yet.".into(),
+            };
+            return note(ui, &text);
+        }
+        let colors = theme::lanes();
+        let color = |n: usize| colors[n % colors.len()];
+        let mut act = None;
+        let more = log.commits.len() >= git::LOG_MOST;
+        ScrollArea::vertical().id_salt("git-graph").auto_shrink(false).show_rows(ui, ROW, log.commits.len() + more as usize, |ui, range| {
+            for n in range {
+                let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                let p = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
+                let Some(x) = log.commits.get(n) else {
+                    p.text(row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, format!("Only the last {} commits are listed", git::LOG_MOST), theme::ui(11.0), c.tx3);
+                    continue;
+                };
+                let text = format!("{} {}", x.short(), x.subject());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+                if r.hovered() || r.context_menu_opened() {
+                    p.rect_filled(row, 0.0, c.hover);
+                }
+                let y = row.center().y;
+                // columns that are too many lie on the last one
+                let at = |lane: usize| row.left() + 14.0 + lane.min(LANES - 1) as f32 * STEP;
+                let line = |from: egui::Pos2, to: egui::Pos2, k: usize| {
+                    let stroke = Stroke::new(1.75, color(k));
+                    if from.x == to.x {
+                        p.line_segment([from, to], stroke);
+                    } else {
+                        let bend = vec2(0.0, (to.y - from.y) * 0.55);
+                        p.add(egui::epaint::CubicBezierShape::from_points_stroke([from, from + bend, to - bend, to], false, Color32::TRANSPARENT, stroke));
+                    }
+                };
+                for (a, b, k) in n.checked_sub(1).and_then(|m| log.commits.get(m)).map_or(&[][..], |u| &u.down[..]) {
+                    line(pos2(at(*a), y - ROW), pos2(at(*b), y), *k);
+                }
+                for (a, b, k) in &x.down {
+                    line(pos2(at(*a), y), pos2(at(*b), y + ROW), *k);
+                }
+                let dot = pos2(at(x.lane), y);
+                let own = color(x.color);
+                p.circle_filled(dot, 6.0, if r.hovered() { c.hover } else { c.panel });
+                if x.head {
+                    // where we are
+                    p.circle_filled(dot, 5.5, own);
+                    p.circle_filled(dot, 3.0, c.panel);
+                    p.circle_filled(dot, 1.5, own);
+                } else if x.parents.len() > 1 {
+                    p.circle_stroke(dot, 3.25, Stroke::new(1.75, own));
+                } else {
+                    p.circle_filled(dot, 4.0, own);
+                }
+                let mut left = row.left() + 14.0 + log.lanes.min(LANES) as f32 * STEP + 2.0;
+                // who and when, when there is room for it
+                let mut right = row.right() - 12.0;
+                if row.width() > 460.0 {
+                    p.text(pos2(right, y), Align2::RIGHT_CENTER, git::ago(x.time), theme::ui(11.0), c.tx3);
+                    p.text(pos2(right - 64.0, y), Align2::RIGHT_CENTER, widgets::elided(ui, &x.author, &theme::ui(11.0), 110.0), theme::ui(11.0), c.tx3);
+                    right -= 186.0;
+                }
+                let font = theme::medium(10.5);
+                // in a narrow panel one name and how many more: the message needs the room
+                let wide = row.width() > 400.0;
+                let names = x.names(repo.branch.as_deref());
+                let shown_names = if wide { names.len() } else { 1 };
+                for name in names.iter().copied().take(shown_names) {
+                    let room = right - left - 40.0;
+                    if room < 30.0 {
+                        break;
+                    }
+                    let tag = name.strip_prefix("tag: ");
+                    let shown = widgets::elided(ui, tag.unwrap_or(name), &font, room.min(if wide { 170.0 } else { 100.0 }));
+                    let chip = Rect::from_min_size(pos2(left, y - 8.0), vec2(widgets::text_w(ui, &shown, &font) + 10.0, 16.0));
+                    let here = x.head && repo.branch.as_deref() == Some(name);
+                    if here {
+                        p.rect_filled(chip, 4.0, own);
+                    } else {
+                        p.rect(chip, 4.0, c.raised, Stroke::new(1.0, if tag.is_some() { c.line2 } else { own }), egui::StrokeKind::Inside);
+                    }
+                    p.text(chip.center(), Align2::CENTER_CENTER, shown, font.clone(), if here { c.panel } else { c.tx });
+                    left = chip.right() + 4.0;
+                }
+                if names.len() > shown_names {
+                    left = p.text(pos2(left, y), Align2::LEFT_CENTER, format!("+{}", names.len() - shown_names), theme::ui(10.5), c.tx3).right() + 3.0;
+                }
+                let font = theme::ui(12.0);
+                p.text(pos2(left + 2.0, y), Align2::LEFT_CENTER, widgets::elided(ui, x.subject(), &font, right - left - 2.0), font, if x.head { c.tx } else { c.tx2 });
+                r.context_menu(|ui| self.commit_menu(ui, &repo, x, &mut act));
+                r.on_hover_ui(|ui| commit_tip(ui, x));
             }
         });
-        if let Some(m) = go {
-            self.request = Some(Request::Menu(m));
+        match act {
+            Some(GraphAct::Switch(b)) => self.switch_branch(&b),
+            Some(GraphAct::Checkout(x)) => self.checkout(&x),
+            Some(GraphAct::Branch(x)) => {
+                self.branch_from = Some(x);
+                self.request = Some(Request::Menu(crate::palette::Mode::NewBranch));
+            }
+            None => {}
+        }
+    }
+
+    fn commit_menu(&self, ui: &mut Ui, repo: &Repo, x: &git::Commit, act: &mut Option<GraphAct>) {
+        let free = !self.git.busy;
+        for b in repo.branches.iter().filter(|b| b.tip.id == x.id && !b.current) {
+            let r = ui.add_enabled(free && b.elsewhere.is_none(), egui::Button::new(format!("Load the branch {}", b.name)));
+            if r.on_disabled_hover_text("It is checked out in another worktree").clicked() {
+                *act = Some(GraphAct::Switch(b.clone()));
+            }
+        }
+        let r = ui.add_enabled(free && !x.head, egui::Button::new("Load this commit"));
+        if r.on_hover_text("Its files are put on disk (git switch --detach). You are on no branch then: switch to one to go back, or make a new one here.").clicked() {
+            *act = Some(GraphAct::Checkout(x.clone()));
+        }
+        if ui.add_enabled(free, egui::Button::new("New branch here…")).clicked() {
+            *act = Some(GraphAct::Branch(x.clone()));
+        }
+        ui.separator();
+        if ui.button("Copy the hash").clicked() {
+            ui.ctx().copy_text(x.id.clone());
+        }
+        if ui.button("Copy the message").clicked() {
+            ui.ctx().copy_text(x.message.clone());
         }
     }
 
@@ -542,7 +760,17 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut add = None;
         let mut delete_all = false;
-        widgets::head(ui, "Breakpoints", |ui| {
+        let git = self.git.repo.is_some();
+        let mut tab = self.git_tab;
+        let (height, left) = if git { (theme::TAB_H, 2.0) } else { (theme::HEAD_H, 12.0) };
+        let title = |ui: &mut Ui| {
+            if git {
+                lower_tabs(ui, &mut tab);
+            } else {
+                ui.label(RichText::new("Breakpoints").font(theme::semibold(13.0)).color(c.tx));
+            }
+        };
+        widgets::bar(ui, height, (left, 8.0), title, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let n = self.breakpoints.len();
             let r = Btn::icon_only(Icon::Trash, "Delete all breakpoints").small().quiet().enabled(n > 0).show(ui).on_hover_text("Delete all");
@@ -566,6 +794,11 @@ impl App {
                 });
             });
         });
+        self.git_tab = tab;
+        if git {
+            widgets::hline(ui);
+            ui.add_space(8.0);
+        }
         if let Some(name) = add {
             self.add_breakpoint(Where::Function(name));
         }
@@ -1442,6 +1675,7 @@ impl App {
             Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| widgets::warning(ui, e));
             return;
         }
+        self.find_bar(ui);
         let font = FontId::monospace(13.0);
         let row_h = theme::LINE_H;
         // left to right: breakpoint, line number, then the code dot or the execution arrow
@@ -1519,6 +1753,50 @@ impl App {
             }
             if let Some(r) = current.and_then(|l| line_rect(l as usize - 1)) {
                 below.push(band(r, c.stop_line));
+            }
+            if self.find.open {
+                // what was found, and the part it is looked for in
+                let f = &self.find;
+                let spot = |i: usize| {
+                    let line = f.lines.partition_point(|l| *l <= i).saturating_sub(1);
+                    (line, i - f.lines.get(line).copied().unwrap_or(0))
+                };
+                let x = |(line, col): (usize, usize)| galley.rows.get(line).map_or(0.0, |r| r.pos.x + r.x_offset(col.into())) + at.x;
+                if let Some((a, b)) = f.scope {
+                    for l in spot(a).0..=spot(b.saturating_sub(1).max(a)).0 {
+                        if let Some(r) = line_rect(l).filter(|r| r.intersects(view)) {
+                            below.push(band(r, c.cursor));
+                            below.push(egui::Shape::rect_filled(Rect::from_min_max(pos2(left + text_left - 6.0, r.top()), pos2(left + text_left - 4.0, r.bottom())), 0.0, c.blue));
+                        }
+                    }
+                }
+                let top = ((view.top() - at.y) / row_h).max(0.0) as usize;
+                let end = ((view.bottom() - at.y) / row_h).max(0.0) as usize + 1;
+                let first = f.lines.get(top).map_or(f.hits.len(), |s| f.hits.partition_point(|h| h.1 <= *s));
+                for (n, (a, b)) in f.hits.iter().enumerate().skip(first) {
+                    let (from, to) = (spot(*a), spot(*b));
+                    if from.0 > end {
+                        break;
+                    }
+                    if let Some(r) = line_rect(from.0) {
+                        let right = if to.0 == from.0 { x(to) } else { r.right() };
+                        let r = Rect::from_min_max(pos2(x(from) - 1.0, r.top() + 1.0), pos2(right + 1.0, r.bottom() - 1.0));
+                        below.push(egui::Shape::rect_filled(r, 3.0, c.sel));
+                        if n == f.at {
+                            below.push(egui::Shape::rect_stroke(r.expand(1.0), 3.0, Stroke::new(1.5, c.blue), egui::StrokeKind::Inside));
+                        }
+                    }
+                }
+                if std::mem::take(&mut self.find.reveal)
+                    && let Some(h) = self.find.hits.get(self.find.at)
+                {
+                    let (line, col) = (self.find.lines.partition_point(|l| *l <= h.0).saturating_sub(1), h.0);
+                    let col = col - self.find.lines.get(line).copied().unwrap_or(0);
+                    if let Some(r) = line_rect(line) {
+                        let x = galley.rows.get(line).map_or(0.0, |r| r.pos.x + r.x_offset(col.into())) + at.x;
+                        ui.scroll_to_rect(Rect::from_min_max(pos2(x - text_left - 20.0, r.top() - 3.0 * row_h), pos2(x + 120.0, r.bottom() + 3.0 * row_h)), None);
+                    }
+                }
             }
             for i in 0..galley.rows.len() {
                 let Some(r) = line_rect(i) else { break };
@@ -1622,6 +1900,99 @@ impl App {
     }
 }
 
+enum GraphAct {
+    Switch(git::Branch),
+    Checkout(git::Commit),
+    Branch(git::Commit),
+}
+
+fn lower_tabs(ui: &mut Ui, tab: &mut bool) {
+    widgets::tabs(ui, "lower-left", tab, &[Tab::new(false, "Breakpoints"), Tab::new(true, "Git")], theme::TAB_H);
+}
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).font(theme::semibold(10.5)).color(theme::c().tx3));
+}
+
+// A row of a git menu: the name, who and when at the right, and below it the last commit as far as
+// it fits. It is small, so that names and messages have room. `taken`: what is at the right already.
+fn git_item(ui: &mut Ui, on: bool, enabled: bool, name: &str, right: &str, second: &str, taken: f32) -> egui::Response {
+    let c = theme::c();
+    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), if enabled { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name));
+    if on || r.hovered() && enabled {
+        ui.painter().rect_filled(row, 5.0, if on { c.sel } else { c.hover });
+    }
+    let (big, small) = (theme::medium(12.0), theme::ui(10.5));
+    let right_w = widgets::text_w(ui, right, &small).min(row.width() * 0.5);
+    let name = widgets::elided(ui, name, &big, row.width() - right_w - 28.0 - taken);
+    let right = widgets::elided(ui, right, &small, right_w + 1.0);
+    let second = widgets::elided(ui, second.trim(), &small, row.width() - 20.0 - taken);
+    let p = ui.painter();
+    p.text(pos2(row.left() + 10.0, row.top() + 12.0), Align2::LEFT_CENTER, name, big, if enabled { c.tx } else { c.tx3 });
+    p.text(pos2(row.right() - 10.0, row.top() + 12.0), Align2::RIGHT_CENTER, right, small.clone(), c.tx3);
+    p.text(pos2(row.left() + 10.0, row.top() + 26.0), Align2::LEFT_CENTER, second, small, if enabled { c.tx2 } else { c.tx3 });
+    if enabled { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
+}
+
+// Label and value, for the details of a commit.
+fn detail(ui: &mut Ui, name: &str, value: &str) {
+    if !value.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (r, _) = ui.allocate_exact_size(vec2(52.0, 15.0), Sense::hover());
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, name, theme::ui(11.0), theme::c().tx3);
+            ui.label(RichText::new(value).font(theme::ui(12.0)).color(theme::c().tx));
+        });
+    }
+}
+
+fn branch_tip(ui: &mut Ui, b: &git::Branch) {
+    let c = theme::c();
+    ui.set_max_width(420.0);
+    ui.label(RichText::new(&b.name).font(theme::semibold(12.0)).color(c.tx));
+    if !b.tip.id.is_empty() {
+        ui.label(RichText::new(&b.tip.subject).font(theme::ui(12.0)).color(c.tx));
+        ui.add_space(4.0);
+        detail(ui, "Author", &b.tip.author);
+        detail(ui, "When", &git::since(b.tip.time));
+        detail(ui, "Commit", &b.tip.id);
+    }
+    let note = match &b.elsewhere {
+        Some(w) => format!("Checked out in the worktree {}: open that one instead", w.display()),
+        None if b.current => "Checked out here".into(),
+        None if b.remote => "Click to make a branch here that follows it".into(),
+        None => return,
+    };
+    ui.add_space(4.0);
+    ui.label(RichText::new(note).font(theme::ui(11.0)).color(c.tx2));
+}
+
+fn commit_tip(ui: &mut Ui, x: &git::Commit) {
+    let c = theme::c();
+    ui.set_max_width(460.0);
+    let lines: Vec<&str> = x.message.lines().collect();
+    ui.label(RichText::new(x.subject()).font(theme::semibold(12.0)).color(c.tx));
+    const MOST: usize = 16;
+    let body = lines.iter().skip(1).take(MOST).copied().collect::<Vec<_>>().join("\n");
+    if !body.trim().is_empty() {
+        let more = if lines.len() > MOST + 1 { "\n…" } else { "" };
+        ui.label(RichText::new(format!("{}{more}", body.trim())).font(theme::ui(12.0)).color(c.tx2));
+    }
+    ui.add_space(6.0);
+    detail(ui, "Branch", x.on.as_deref().unwrap_or(""));
+    if x.refs.len() > 1 || x.refs.first() != x.on.as_ref() {
+        detail(ui, "At it", &x.refs.join(", "));
+    }
+    detail(ui, "Author", &format!("{} <{}>", x.author, x.email));
+    detail(ui, "Date", &format!("{}, {}", x.date, git::since(x.time)));
+    detail(ui, "Hash", &x.id);
+    if x.parents.len() > 1 {
+        detail(ui, "Merges", &x.parents.iter().map(|p| &p[..p.len().min(8)]).collect::<Vec<_>>().join(" and "));
+    }
+}
+
 // A message at the bottom right: was its button pressed, was it closed.
 fn corner(ui: &Ui, title: &str, text: &str, action: Option<&str>, enabled: bool) -> (bool, bool) {
     let c = theme::c();
@@ -1686,10 +2057,15 @@ fn type_help(ui: &Ui, id: Id, source: &mut source::SourceView) {
 }
 
 // A command changed the text: put it in the editor, with this selection.
-fn put_text(ctx: &egui::Context, id: Id, mut state: egui::text_edit::TextEditState, source: &mut source::SourceView, text: String, (a, b): (usize, usize)) {
-    source.buf.text = text;
+pub fn put_text(ctx: &egui::Context, id: Id, mut state: egui::text_edit::TextEditState, source: &mut source::SourceView, text: String, (a, b): (usize, usize)) {
+    // a step of its own to undo, whatever was typed just before
+    let mut undo = state.undoer();
+    let new = egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b));
+    let old = state.cursor.char_range().unwrap_or(new);
+    undo.add_undo(&(old, std::mem::replace(&mut source.buf.text, text)));
+    state.set_undoer(undo);
     source.on_edit();
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+    state.cursor.set_char_range(Some(new));
     state.store(ctx, id);
 }
 
@@ -2898,6 +3274,33 @@ mod tests {
         assert!(matches!(&b.app.request, Some(Request::OpenPath(p)) if *p == other.join("t.mpsde")));
         assert_eq!(std::fs::read_to_string(other.join("t.mpsde")).unwrap(), format!("name = \"t\"\n[build]\nelf = \"{}/a.elf\"\n", other.display()));
         std::fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn the_git_tab_shows_the_commits_and_loads_one() {
+        let mut b = git_bench("git-graph");
+        for (k, v) in [("user.name", "Ana"), ("user.email", "a@b")] {
+            crate::git::tests::run(&b.dir, &["config", k, v]);
+        }
+        std::fs::write(b.dir.join("main.c"), "int two;\n").unwrap();
+        crate::git::tests::run(&b.dir, &["commit", "-qam", "Second one"]);
+        assert!(b.app.git.repo.as_ref().unwrap().log.commits.is_empty(), "not read before it is looked at");
+        b.click("Git");
+        b.git(|a| a.git.repo.as_ref().unwrap().log.commits.len() == 2);
+        assert!(b.at("Second one").y < b.at("one").y);
+        // load the first commit: on no branch, its files on disk
+        b.app.source.open(&b.dir.join("main.c"));
+        b.menu("one", "Load this commit");
+        b.git(|a| a.git.repo.as_ref().unwrap().branch.is_none());
+        assert_eq!((b.disk("main.c").as_str(), b.app.source.buf.text.as_str()), ("int main;\n", "int main;\n"));
+        // and back, by the branch at the other one
+        b.menu("Second one", "Load the branch main");
+        b.git(|a| a.git.repo.as_ref().unwrap().branch.as_deref() == Some("main"));
+        assert_eq!(b.disk("main.c"), "int two;\n");
+        b.menu("one", "New branch here…");
+        assert!(matches!(b.app.request, Some(Request::Menu(crate::palette::Mode::NewBranch))) && b.app.branch_from.as_ref().unwrap().subject() == "one");
+        b.click("Breakpoints");
+        b.at("0 of ? hardware breakpoints used");
     }
 
     #[test]
