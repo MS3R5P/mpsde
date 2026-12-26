@@ -1,5 +1,6 @@
 use eframe::egui;
 mod app;
+mod autobuild;
 mod check;
 mod cond;
 mod device;
@@ -26,7 +27,6 @@ mod project;
 mod settings;
 mod settings_page;
 mod source;
-mod starter;
 mod syntax;
 mod syslog;
 mod terminal;

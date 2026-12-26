@@ -100,6 +100,7 @@ voltage = 3.3            # volts, only used when power_target = true
 # simple_breakpoints = 5   #   breakpoint counts ("Three Complex, Five Simple")
 
 [build]
+# leave command and elf out and MPSDE builds with the compiler for the chip (see below)
 command = "make debug"              # runs in the project file's folder; output in the Build tab
 # clean = "rm -rf build"            # what Clean and build runs first; found by itself for make and cmake
 elf = "build/debug/app.elf"
@@ -134,9 +135,13 @@ writes the unified hex MPLAB X puts next to the ELF (`*.production.unified.hex`)
 than the ELF, or the file you name as `image`. **Debug** always loads the ELF, since MDB has no symbols
 with a hex.
 
-**No build yet (experimental):** Settings > Project > Build > *Create a minimal build* writes a `main.c`
-and fills in one compiler command. That is all a chip needs: the startup code, the linker script and
-the registers come from the compiler and the device pack. It sets no clock, pins or configuration bits.
+**Automatic build:** a project with no `command` and no `elf` gets its build command from the chip: enter
+the chip, and MPSDE picks the compiler (XC8, XC-DSC, XC16 or XC32), the chip flags and the device pack, and
+builds every `.c` file next to the project file into `build/app.elf`. The startup code, the linker script
+and the registers come from the compiler and the pack. It sets no clock, pins or configuration bits. The
+command is shown in Settings > Project > Build and follows the chip; edit it there to use your own (for
+source files in other folders, or make), and *Use the automatic command* goes back. With an `elf` but no
+`command`, MPSDE builds nothing and programs that file as it is.
 
 **XC8 debug builds:** XC8 leaves no mark of a debug build in the ELF, so add
 `defines = ["__DEBUG"]` under `[build]` when you debug a debug build; otherwise MPSDE greys the
@@ -175,7 +180,7 @@ run controls: **Run** (it turns into **Halt** while the target runs), **Step ove
 connect; then the same place shows the target's state, with **Disconnect** and **Kill MDB** (ends a
 hung MDB at once; **Stop OPEN-ICSP at once** with that box) in its menu.
 
-**Debug** builds (if there is a build command), connects if needed, programs and runs; each
+**Debug** builds (unless the project only names an ELF), connects if needed, programs and runs; each
 step starts only when the one before succeeded.
 
 The arrow beside **Build**, **Program** and **Debug** does the same after a clean, so everything is built

@@ -522,7 +522,7 @@ impl App {
         if self.symbols.absolute.contains("__DEBUG") {
             args.push("-D__DEBUG".into());
         }
-        args.extend(self.cfg.file.build.defines.iter().map(|d| format!("-D{}", d.trim())));
+        args.extend(self.cfg.build.defines.iter().map(|d| format!("-D{}", d.trim())));
         args.extend(self.tree.include_dirs().iter().map(|d| format!("-I{}", d.display())));
         Some(cond::Flags { gcc: self.cfg.compiler(), args })
     }
@@ -578,7 +578,7 @@ impl App {
             self.lines = LineTable::default();
             self.dwarf = Dwarf::default();
             self.status = if self.cfg.elf.as_os_str().is_empty() {
-                "no ELF set: Settings > Project".into()
+                self.cfg.no_build().unwrap_or_else(|| "no ELF set: Settings > Project".into())
             } else {
                 format!("no ELF yet at {} (build first)", self.cfg.elf.display())
             };
@@ -1400,7 +1400,7 @@ impl App {
         if !self.can_program() || clean && !self.can_clean() {
             return;
         }
-        self.built_first = clean || self.cfg.file.build.builds_first();
+        self.built_first = clean || self.cfg.build.builds_first();
         if self.built_first {
             self.chain = Some(Chain::FlashBuild);
             self.start_build_with(clean);
@@ -1412,6 +1412,10 @@ impl App {
     fn flash(&mut self) {
         self.chain = None;
         let image = self.cfg.image();
+        if image.as_os_str().is_empty() {
+            self.status = self.cfg.no_build().unwrap_or_else(|| "no ELF set: Settings > Project".into());
+            return;
+        }
         if !image.is_file() {
             let why = if self.built_first { "the build did not make it" } else { "build first" };
             self.status = format!("no firmware to program: {} is missing, {why}", image.display());
@@ -1490,7 +1494,7 @@ impl App {
             self.status = why;
             return;
         }
-        if self.cfg.build_command.is_empty() {
+        if self.cfg.build.command.is_empty() {
             self.debug_next();
         } else {
             self.chain = Some(Chain::Build);
@@ -1522,7 +1526,7 @@ impl App {
     }
 
     pub fn can_clean(&self) -> bool {
-        !self.cfg.build_command.is_empty() && self.cfg.file.build.clean_command().is_some()
+        !self.cfg.build.command.is_empty() && self.cfg.build.clean_command().is_some()
     }
 
     pub fn start_build(&mut self) {
@@ -1530,7 +1534,12 @@ impl App {
     }
 
     pub fn start_build_with(&mut self, clean: bool) {
-        if self.build.running || self.cfg.build_command.is_empty() || self.chain.is_some_and(Chain::flashing) {
+        if self.build.running || self.cfg.build.command.is_empty() || self.chain.is_some_and(Chain::flashing) {
+            return;
+        }
+        if self.cfg.file.build.is_automatic() && !crate::autobuild::has_code(&self.cfg.dir) {
+            self.status = format!("nothing to build: no .c file in {}", self.cfg.dir.display());
+            self.chain = None;
             return;
         }
         // the compiler reads the files on disk: build what the editor shows
@@ -1542,8 +1551,8 @@ impl App {
         self.build.running = true;
         self.build.lines.lock().unwrap().clear();
         *self.build.result.lock().unwrap() = None;
-        let clean = self.cfg.file.build.clean_command().filter(|_| clean);
-        let commands: Vec<String> = clean.into_iter().chain([self.cfg.build_command.clone()]).collect();
+        let clean = self.cfg.build.clean_command().filter(|_| clean);
+        let commands: Vec<String> = clean.into_iter().chain([self.cfg.build.command.clone()]).collect();
         let dir = self.cfg.dir.clone();
         let lines = self.build.lines.clone();
         let done = self.build.result.clone();
@@ -2738,8 +2747,7 @@ done
     #[test]
     fn program_builds_first_and_stops_when_the_build_fails() {
         let mut f = Fake::new("build-program", 1);
-        f.app.cfg.file.build.command = "echo x > t.elf".into();
-        f.app.cfg.build_command = f.app.cfg.file.build.command.clone();
+        f.app.cfg.build.command = "echo x > t.elf".into();
         f.app.program();
         assert_eq!(f.app.chain, Some(Chain::FlashBuild));
         f.until("programming", |a| a.chain.is_none());
@@ -2748,14 +2756,14 @@ done
         // a failed build leaves the chip alone, and an open session too
         f.app.connect();
         f.until("connection", |a| a.target == Target::Halted);
-        f.app.cfg.build_command = "false".into();
+        f.app.cfg.build.command = "false".into();
         f.app.program();
         f.until("the build", |a| a.chain.is_none() && !a.build.running);
         assert_eq!(f.app.status, "build FAILED, nothing programmed");
         assert!(f.app.mdb.is_some());
         assert_eq!(f.log().matches("Program ").count(), 1);
         // switched off in the project: straight to the chip
-        f.app.cfg.file.build.build_before_program = Some(false);
+        f.app.cfg.build.build_before_program = Some(false);
         f.app.program();
         assert_eq!(f.app.chain, Some(Chain::FlashConnect));
         f.until("programming", |a| a.chain.is_none());
@@ -2766,9 +2774,8 @@ done
     fn clean_and_build_runs_both_and_stops_when_the_first_fails() {
         let mut f = Fake::new("clean", 1);
         let set = |a: &mut App, clean: &str| {
-            a.cfg.file.build.command = "cat old.o; echo built # really".into();
-            a.cfg.file.build.clean = Some(clean.into());
-            a.cfg.build_command = a.cfg.file.build.command.clone();
+            a.cfg.build.command = "cat old.o; echo built # really".into();
+            a.cfg.build.clean = Some(clean.into());
         };
         std::fs::write(f.dir.join("old.o"), "old\n").unwrap();
         let lines = |f: &mut Fake, clean: bool| {
@@ -2786,13 +2793,13 @@ done
         assert!(f.app.build.lines.lock().unwrap().is_empty() && f.app.build_result().is_none());
         // Program with a clean build builds even when the project says not to
         std::fs::write(f.dir.join("t.elf"), "").unwrap();
-        f.app.cfg.file.build.build_before_program = Some(false);
+        f.app.cfg.build.build_before_program = Some(false);
         f.app.program_with(true);
         assert_eq!(f.app.chain, Some(Chain::FlashBuild));
         f.until("programming", |a| a.chain.is_none());
         assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
         // no way to clean: nothing starts
-        f.app.cfg.file.build.clean = None;
+        f.app.cfg.build.clean = None;
         f.app.debug_with(true);
         assert!(!f.app.can_clean() && f.app.chain.is_none() && !f.app.build.running);
     }
@@ -2822,7 +2829,7 @@ done
         assert_eq!(f.app.setup_commands(), ["Device PIC16F18877", "set debugoptions.useswbreakpoints false"]);
         // a chip it can program but not debug: Debug says so and starts nothing
         f.app.cfg.device = "PIC18F47Q10".into();
-        f.app.cfg.build_command = "touch built".into();
+        f.app.cfg.build.command = "touch built".into();
         f.app.debug();
         assert!(f.app.status.contains("not debug it") && f.app.chain.is_none() && f.app.mdb.is_none(), "{}", f.app.status);
         f.app.connect();
@@ -2838,5 +2845,39 @@ done
         assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
         let log = f.log();
         assert!(log.find("set HoldInReset false").unwrap() < log.find("Hwtool pickit5 -p").unwrap(), "{log}");
+    }
+
+    #[test]
+    fn an_automatic_build_needs_a_c_file() {
+        let mut f = Fake::new("automatic", 1);
+        let mut file = f.app.cfg.file.clone();
+        file.build.elf.clear();
+        let set = |f: &mut Fake, file: &crate::project::ProjectFile| {
+            let path = f.dir.join("t.mpsde");
+            f.app.set_config(Config::resolve(file.clone(), &path));
+        };
+        // no compiler for it: says so instead of naming an empty path
+        file.pic = "PIC99X1".into();
+        set(&mut f, &file);
+        f.app.program();
+        assert!(f.app.status.contains("PIC99X1 is not a PIC") && f.app.chain.is_none(), "{}", f.app.status);
+        // a compiler that writes down how it was called
+        let bin = f.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("xc8-cc"), "#!/bin/sh\necho \"$@\" > build/app.elf\n").unwrap();
+        std::fs::set_permissions(bin.join("xc8-cc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        file.pic = "PIC16F18877".into();
+        file.paths.toolchain_bin = Some("bin".into());
+        file.paths.pack = Some("pack".into());
+        file.build.defines = vec!["RATE=5".into()];
+        set(&mut f, &file);
+        f.app.program();
+        assert!(f.app.status.starts_with("nothing to build: no .c file in") && f.app.chain.is_none(), "{}", f.app.status);
+        std::fs::write(f.dir.join("main.c"), "").unwrap();
+        f.app.program();
+        f.until("programming", |a| a.chain.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        let args = std::fs::read_to_string(f.dir.join("build/app.elf")).unwrap();
+        assert!(args.contains("-mcpu=16F18877") && args.contains("-DRATE=5") && args.contains("main.c -o build/app.elf"), "{args}");
     }
 }

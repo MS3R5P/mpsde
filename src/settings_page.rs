@@ -410,47 +410,59 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
     });
 
     section(ui, "Build", true);
+    let (automatic, compiler) = automatic(ui, draft, cfg);
+    let auto = automatic.as_deref().ok();
     row(ui, "Command", |ui| {
         let w = ui.available_width();
-        ui.add(widgets::mono_field(&mut draft.build.command, "./build.sh debug", w)).on_hover_text("Runs in the project's folder");
+        let mut text = draft.build.with_automatic(auto).command;
+        if ui.add(widgets::mono_field(&mut text, "./build.sh debug", w)).on_hover_text("Runs in the project's folder").changed() {
+            // an edited automatic command still makes the same ELF
+            draft.build = Build { command: text, ..draft.build.with_automatic(auto) };
+        }
+    });
+    row(ui, "", |ui| match &automatic {
+        Ok(_) if draft.build.is_automatic() => {
+            ui.label(widgets::small(format!("{compiler}, from the chip: builds the .c files next to the project file. You can edit it.")));
+        }
+        Ok(command) => {
+            if Btn::new("Use the automatic command").small().line().show(ui).on_hover_text(command).clicked() {
+                draft.build = Build { command: String::new(), elf: String::new(), clean: None, ..draft.build.clone() };
+            }
+        }
+        Err(why) if draft.build.is_automatic() => {
+            ui.label(widgets::small(if draft.pic.trim().is_empty() { "Filled in when you enter the chip".into() } else { format!("Not filled in: {why}") }));
+        }
+        Err(_) => {}
     });
     row(ui, "Clean command", |ui| {
-        let found = Build { clean: None, ..draft.build.clone() }.clean_command();
+        let found = Build { clean: None, ..draft.build.clone() }.with_automatic(auto).clean_command();
         let mut text = draft.build.clean.clone().unwrap_or_default();
         let w = ui.available_width();
-        ui.add(widgets::mono_field(&mut text, found.as_deref().unwrap_or("none, for example rm -rf build"), w)).on_hover_text("Runs before the build when you pick Clean and build. Empty: worked out from the command when that is make or cmake.");
+        ui.add(widgets::mono_field(&mut text, found.as_deref().unwrap_or("none, for example rm -rf build"), w)).on_hover_text("Runs before the build when you pick Clean and build. Empty: worked out from the command when that is automatic, make or cmake.");
         draft.build.clean = (!text.trim().is_empty()).then_some(text);
     });
-    // experimental: a main.c and a command that builds it, for a project without a build
-    if draft.build.command.trim().is_empty() && draft.pic == cfg.file.pic && cfg.family.is_some() && cfg.pack.is_some() {
-        row(ui, "", |ui| {
-            let id = egui::Id::unique("starter-error");
-            if Btn::new("Create a minimal build").line().show(ui).on_hover_text("Writes main.c next to the project file, if there is no C file yet, and fills in the command and the ELF. Then press Save and Build.").clicked() {
-                let made = crate::starter::create(cfg);
-                if let Ok(command) = &made {
-                    draft.build.command = command.clone();
-                    draft.build.elf = crate::starter::ELF.into();
-                    draft.build.clean = Some(crate::starter::CLEAN.into());
-                }
-                ui.data_mut(|m| m.insert_temp(id, made.err().unwrap_or_default()));
-            }
-            let error = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_default();
-            ui.label(widgets::small(if error.is_empty() { "main.c and one command, experimental".into() } else { error }));
-        });
-    }
-    row(ui, "ELF", |ui| path_field(ui, "elf", &mut draft.build.elf, &cfg.dir, false));
-    let by_default = draft.build.builds_by_default();
+    row(ui, "ELF", |ui| {
+        let shown = draft.build.with_automatic(auto).elf;
+        let mut text = shown.clone();
+        path_field(ui, "elf", &mut text, &cfg.dir, false);
+        // without a command of its own the project then programs that file as it is
+        if text != shown {
+            draft.build.elf = text;
+        }
+    });
+    let by_default = draft.build.with_automatic(auto).builds_by_default();
     row(ui, "Program with", |ui| opt_path_field(ui, "image", &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
-    if by_default && !draft.build.builds_by_default() {
+    if by_default && !draft.build.with_automatic(auto).builds_by_default() {
         // an ELF was just chosen to be programmed as it is
         draft.build.build_before_program = None;
     }
     hint(ui, "For firmware built from two projects (bootloader and application, secure and non-secure): the combined hex. Debug still loads the ELF.");
     row(ui, "", |ui| {
-        let command = !draft.build.command.trim().is_empty();
-        let mut on = draft.build.builds_first();
+        let build = draft.build.with_automatic(auto);
+        let command = !build.command.trim().is_empty();
+        let mut on = build.builds_first();
         if ui.add_enabled(command, egui::Checkbox::new(&mut on, "Always build on Program")).changed() {
-            draft.build.build_before_program = (on != draft.build.builds_by_default()).then_some(on);
+            draft.build.build_before_program = (on != build.builds_by_default()).then_some(on);
         }
         let note = match (command, on) {
             (false, _) => "there is no build command: Program writes the file as it is",
@@ -530,6 +542,25 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
         opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
     });
+}
+
+// The build command for the chip as typed (or what is missing for one) and its compiler's name.
+// Looking for compilers and packs reads folders, so only when something it depends on changed.
+fn automatic(ui: &Ui, draft: &ProjectFile, cfg: &Config) -> (Result<String, String>, String) {
+    let same = |a: &ProjectFile, b: &ProjectFile| a.pic == b.pic && a.paths == b.paths && a.build.defines == b.build.defines;
+    let found = |c: &Config| (c.automatic.clone(), c.toolchain_prefix.to_uppercase());
+    if same(draft, &cfg.file) {
+        return found(cfg);
+    }
+    let id = egui::Id::unique(("automatic-build", &cfg.path));
+    if let Some((of, r)) = ui.data(|m| m.get_temp::<(ProjectFile, (Result<String, String>, String))>(id))
+        && same(draft, &of)
+    {
+        return r;
+    }
+    let r = found(&Config::resolve(draft.clone(), &cfg.path));
+    ui.data_mut(|m| m.insert_temp(id, (draft.clone(), r.clone())));
+    r
 }
 
 // Is an OPEN-ICSP box on USB? Asked once a second while the page is open.

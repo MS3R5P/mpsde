@@ -12,7 +12,8 @@ voltage = 3.3                 # volts, only used when power_target = true
 # simple_breakpoints = 5
 
 [build]
-command = ""                  # e.g. "make debug" or "./build.sh debug"; runs in this file's folder
+# command and elf both empty: MPSDE builds the .c files in this folder with the chip's compiler
+command = ""                  # or your own: "make debug", "./build.sh debug"; runs in this file's folder
 # clean = "rm -rf build"      # what Clean and build runs first; found by itself for make and cmake
 elf = ""                      # e.g. "build/debug/app.elf"
 # image = "build/all.hex"     # what Program writes when the ELF is not everything (two projects)

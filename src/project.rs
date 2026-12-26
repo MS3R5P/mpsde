@@ -1,6 +1,7 @@
 // A project is one .mpsde file (TOML). Relative paths in it are relative to the file's folder.
 // What it leaves out is found automatically: MDB, the compiler and the device pack.
 
+use crate::autobuild;
 use crate::family::Family;
 use crate::icsp;
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,7 @@ impl Default for Tool {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Build {
+    // empty together with `elf`: worked out from the chip (autobuild.rs)
     pub command: String,
     // what Clean and build runs first. Unset: worked out from the command when that is make or cmake.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +112,22 @@ pub struct Build {
 }
 
 impl Build {
+    // Nothing of its own: MPSDE builds. With only an ELF set, that file is programmed as it is.
+    pub fn is_automatic(&self) -> bool {
+        self.command.trim().is_empty() && self.elf.trim().is_empty()
+    }
+
+    // What is really run and programmed: `command` is the chip's automatic one, if there is one.
+    pub fn with_automatic(&self, command: Option<&str>) -> Build {
+        let mut b = self.clone();
+        if let Some(c) = command.filter(|_| self.is_automatic()) {
+            b.command = c.into();
+            b.elf = autobuild::ELF.into();
+            b.clean.get_or_insert(autobuild::CLEAN.into());
+        }
+        b
+    }
+
     pub fn clean_command(&self) -> Option<String> {
         let own = self.clean.as_deref().map(str::trim).filter(|c| !c.is_empty());
         own.map(String::from).or_else(|| clean_for(&self.command))
@@ -261,7 +279,10 @@ pub struct Config {
     pub elf: PathBuf,
     // the file Program writes, when the project names one
     pub own_image: Option<PathBuf>,
-    pub build_command: String,
+    // the file's [build], or the automatic one
+    pub build: Build,
+    // the build command for this chip, or what is missing for one
+    pub automatic: Result<String, String>,
     pub source_root: PathBuf,
     pub mdb: Option<PathBuf>,
     pub toolchain_bin: Option<PathBuf>,
@@ -315,7 +336,7 @@ impl Config {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let name = if file.name.is_empty() { path.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned()) } else { file.name.clone() };
-        Config {
+        let mut cfg = Config {
             path: path.to_path_buf(),
             name,
             device,
@@ -326,9 +347,10 @@ impl Config {
             power_target: file.tool.power_target && file.tool.debugger == DebugWith::Mdb,
             voltage: file.tool.voltage,
             software_breakpoints: file.tool.software_breakpoints,
-            elf: if file.build.elf.is_empty() { PathBuf::new() } else { abs(&file.build.elf) },
+            elf: PathBuf::new(),
             own_image: opt(&file.build.image),
-            build_command: file.build.command.clone(),
+            build: Build::default(),
+            automatic: Err(String::new()),
             source_root: abs(&file.build.source_root),
             mdb,
             toolchain_bin,
@@ -344,7 +366,24 @@ impl Config {
             mods_dir: abs(if file.mods.trim().is_empty() { "mpsde-mods" } else { file.mods.trim() }),
             dir,
             file,
+        };
+        cfg.automatic = autobuild::command(&cfg);
+        cfg.build = cfg.file.build.with_automatic(cfg.automatic.as_deref().ok());
+        if !cfg.build.elf.is_empty() {
+            cfg.elf = crate::elf::normalize(&cfg.dir.join(&cfg.build.elf));
         }
+        cfg
+    }
+
+    // Why there is nothing to build with, for the places that need a build.
+    pub fn no_build(&self) -> Option<String> {
+        if !self.build.command.trim().is_empty() {
+            return None;
+        }
+        Some(match &self.automatic {
+            Err(why) => format!("No build command: {why} (Settings > Project)"),
+            Ok(_) => "No build command: the project only names an ELF (Settings > Project)".into(),
+        })
     }
 
     // What Program writes: the project's own image, else the unified hex MPLAB X makes from a project

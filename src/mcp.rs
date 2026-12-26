@@ -385,7 +385,7 @@ impl App {
                 let count = |s: &str| lines.iter().filter(|l| level(l) == s).count();
                 let state = if self.build.running { "running" } else { match self.build_result() { Some(true) => "ok", Some(false) => "failed", None => "not run" } };
                 Ok(json!({
-                    "command": self.cfg.build_command, "state": state, "total_lines": lines.len(), "next": lines.len(),
+                    "command": self.cfg.build.command, "state": state, "total_lines": lines.len(), "next": lines.len(),
                     "errors": count("error"), "warnings": count("warning"), "problems": problems, "lines": shown,
                 }))
             }
@@ -464,14 +464,17 @@ impl App {
                 Ok(json!({ "removed": before != self.watches.len() }))
             }
             "build" => {
-                if self.cfg.build_command.is_empty() {
-                    return Err("this project has no build command (Settings > Project)".into());
+                if let Some(why) = self.cfg.no_build() {
+                    return Err(why);
                 }
                 if self.build.running {
                     return Ok(json!({ "note": "a build is already running; follow it with build_log" }));
                 }
                 self.start_build();
-                Ok(json!({ "started": self.cfg.build_command }))
+                if !self.build.running {
+                    return Err(self.status.clone());
+                }
+                Ok(json!({ "started": self.cfg.build.command }))
             }
             "mods" => {
                 self.mods.check_reload();

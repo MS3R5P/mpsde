@@ -362,7 +362,7 @@ impl Gui {
         };
         let halted = app.target == Target::Halted;
         match a {
-            Action::Build if app.cfg.build_command.is_empty() => Some("no build command"),
+            Action::Build if app.cfg.build.command.is_empty() => Some("no build command"),
             Action::Build | Action::Debug if app.build.running || app.chain.is_some() => Some("busy"),
             Action::Program if app.cfg.tool == "sim" => Some("not with the simulator"),
             Action::Program if !app.can_program() => Some("busy"),

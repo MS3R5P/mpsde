@@ -116,8 +116,8 @@ impl App {
             });
             widgets::vsep(ui, 20.0);
             let flashing = self.chain.is_some_and(Chain::programs);
-            let can_build = !self.build.running && !flashing && !self.cfg.build_command.is_empty();
-            let tip = if self.cfg.build_command.is_empty() { "Set a build command in Settings > Project".to_string() } else { format!("Build{}", self.hint(Action::Build)) };
+            let can_build = !self.build.running && !flashing && !self.cfg.build.command.is_empty();
+            let tip = self.cfg.no_build().unwrap_or_else(|| format!("Build{}", self.hint(Action::Build)));
             let can_clean = self.can_clean();
             let (b, more) = Btn::new("Build").icon(Icon::Build).busy(self.build.running && self.chain.is_none()).enabled(can_build).split(ui, can_build, "More ways to build");
             if b.on_hover_text(tip).clicked() {
@@ -129,7 +129,7 @@ impl App {
             let tip = if self.cfg.tool == "sim" {
                 "The simulator has no chip to program: use Debug".to_string()
             } else {
-                let first = if self.cfg.file.build.builds_first() { "Build, then write" } else { "Write" };
+                let first = if self.cfg.build.builds_first() { "Build, then write" } else { "Write" };
                 format!("{first} the firmware to the chip to stay: it runs without the probe. No halting or stepping; for that use Debug{}", self.hint(Action::Program))
             };
             let can = self.can_program();
@@ -178,9 +178,9 @@ impl App {
     fn clean_menu(&mut self, r: &egui::Response, name: &str, can: bool) -> bool {
         let mut go = false;
         egui::Popup::menu(r).show(|ui| {
-            let clean = self.cfg.file.build.clean_command().unwrap_or_default();
+            let clean = self.cfg.build.clean_command().unwrap_or_default();
             go = ui.add_enabled(can, egui::Button::new(name)).on_hover_text(format!("Runs {clean} first")).clicked();
-            if !can && ui.button("Set the clean command…").on_hover_text("MPSDE knows it by itself only for make and cmake").clicked() {
+            if !can && ui.button("Set the clean command…").on_hover_text("MPSDE knows it by itself only for make, cmake and its own automatic command").clicked() {
                 self.request = Some(Request::ProjectSettings);
             }
         });
@@ -1588,7 +1588,7 @@ impl App {
         let lines = self.build.lines.lock().unwrap().clone();
         if lines.is_empty() {
             ui.add_space(8.0);
-            let text = if self.cfg.build_command.is_empty() { "Set a build command in Settings > Project.".to_string() } else { format!("Not built yet. Build runs: {}", self.cfg.build_command) };
+            let text = self.cfg.no_build().unwrap_or_else(|| format!("Not built yet. Build runs: {}", self.cfg.build.command));
             note(ui, &text);
             return;
         }
@@ -3545,7 +3545,7 @@ mod tests {
     #[test]
     fn build_saves_first_and_not_over_a_changed_file() {
         let mut b = Bench::new("build", &[("a.c", "one\n")]);
-        b.app.cfg.build_command = "cp a.c built.txt".into();
+        b.app.cfg.build.command = "cp a.c built.txt".into();
         b.click("a.c");
         b.press(b.in_text(0, 20), PointerButton::Primary);
         b.typed("!");

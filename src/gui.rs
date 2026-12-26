@@ -436,4 +436,76 @@ mod tests {
         assert!(dialog::picked(&ctx, open_id()).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn the_build_command_follows_the_chip_until_it_is_edited() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-autobuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mpsde");
+        // a compiler and a pack that are always there
+        let mut file = ProjectFile::new("t");
+        file.paths.toolchain_bin = Some("xc8/bin".into());
+        file.paths.toolchain_prefix = Some("xc8".into());
+        file.paths.pack = Some("pack".into());
+        file.save(&path).unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::sync(&ctx);
+        let mut g = Gui::bare(ctx.clone(), App::new(Config::load(&path).unwrap(), ctx));
+        g.page.open = true;
+        g.page.tab = crate::settings_page::Tab::Project;
+        fn draw(g: &mut Gui, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                    _ => {}
+                }
+            }
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 1600.0))), focused: true, events, ..Default::default() };
+            let out = g.ctx.clone().run_ui(input, |ui| g.show(ui));
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+            out.drop_without_applying_deltas();
+            texts
+        }
+        fn click(g: &mut Gui, text: &str) {
+            let texts = draw(g, vec![]);
+            let r = texts.iter().find(|(t, _)| t.starts_with(text)).unwrap_or_else(|| panic!("no `{text}`: {texts:?}")).1;
+            let pos = pos2(r.left() + 5.0, r.center().y);
+            draw(g, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(g, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            }
+        }
+        let shows = |g: &mut Gui, text: &str| draw(g, vec![]).iter().any(|(t, _)| t.contains(text));
+        draw(&mut g, vec![]);
+        assert!(shows(&mut g, "Filled in when you enter the chip") && !shows(&mut g, "minimal build"));
+        // the chip as typed, before Save
+        g.page.draft.as_mut().unwrap().pic = "PIC16F18877".into();
+        assert!(shows(&mut g, "bin/xc8-cc -mcpu=16F18877") && shows(&mut g, "build/app.elf"));
+        // the note fits on the 780 wide page
+        let note = draw(&mut g, vec![]).into_iter().find(|(t, _)| t.starts_with("XC8, from the chip")).unwrap().1;
+        assert!(note.right() < 1116.0 && note.height() < 20.0, "{note:?}");
+        g.page.draft.as_mut().unwrap().pic = "PIC18F47Q10".into();
+        assert!(shows(&mut g, "-mcpu=18F47Q10") && !shows(&mut g, "16F18877"));
+        // the file stays without a command, so the next chip gets its own too
+        click(&mut g, "Save");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("PIC18F47Q10") && text.contains("command = \"\"") && text.contains("elf = \"\""), "{text}");
+        let cfg = &g.app.as_ref().unwrap().cfg;
+        assert!(cfg.build.command.contains("-mcpu=18F47Q10") && cfg.build.builds_first() && cfg.elf == dir.join("build/app.elf"));
+        assert_eq!(cfg.build.clean_command().as_deref(), Some("rm -f build/app.elf"));
+        // edited: the project's own from now on, with the same ELF
+        click(&mut g, "mkdir -p build");
+        draw(&mut g, vec![egui::Event::Text("X".into())]);
+        let b = g.page.draft.as_ref().unwrap().build.clone();
+        assert!(b.command.contains('X') && b.command.contains("-mcpu=18F47Q10") && b.elf == "build/app.elf", "{b:?}");
+        g.page.draft.as_mut().unwrap().pic = "PIC16F18877".into();
+        assert!(shows(&mut g, "-mcpu=18F47Q10"));
+        click(&mut g, "Use the automatic command");
+        assert!(g.page.draft.as_ref().unwrap().build.is_automatic() && shows(&mut g, "-mcpu=16F18877"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -43,6 +43,7 @@ pub fn run(project: &Path) -> i32 {
     if let Some(flags) = cfg.chip_flags() {
         row("chip flags", flags.join(" "));
     }
+    row("build", cfg.no_build().unwrap_or_else(|| format!("{}{}", cfg.build.command, if cfg.file.build.is_automatic() { "  (automatic)" } else { "" })));
 
     let mut app = App::new(cfg, egui::Context::default());
     println!();
@@ -93,7 +94,7 @@ pub fn run(project: &Path) -> i32 {
         app.poll_cond();
         std::thread::sleep(Duration::from_millis(20));
     }
-    let debug_defined = app.cfg.file.build.defines.iter().any(|d| d.trim().split('=').next() == Some("__DEBUG"));
+    let debug_defined = app.cfg.build.defines.iter().any(|d| d.trim().split('=').next() == Some("__DEBUG"));
     if app.cfg.family == Some(crate::family::Family::Pic8) && !app.symbols.absolute.contains("__DEBUG") && !debug_defined {
         row("note", "XC8 leaves no mark of a debug build in the ELF: for one, add defines = [\"__DEBUG\"] under [build]");
     }
