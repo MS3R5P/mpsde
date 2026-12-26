@@ -6,6 +6,7 @@ use crate::app::{App, Request, Target};
 use crate::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
 use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile};
+use crate::remote::servers::Servers;
 use crate::settings::{self, Action, Matcher, Settings, Stroke};
 use crate::settings_page::Page;
 use crate::theme;
@@ -16,6 +17,7 @@ use std::time::Duration;
 pub struct Gui {
     pub ctx: egui::Context,
     pub settings: Settings,
+    pub servers: Servers,
     pub app: Option<App>,
     pub page: Page,
     pub menu: Option<crate::palette::Menu>,
@@ -42,7 +44,7 @@ fn new_id() -> egui::Id {
 impl Gui {
     pub fn new(ctx: egui::Context, project: Option<PathBuf>) -> Gui {
         let bridge = crate::mcp::listen(ctx.clone()).map_err(|e| eprintln!("MCP socket: {e}")).ok();
-        let mut g = Gui { ctx, settings: Settings::load(), app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
+        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
@@ -281,9 +283,25 @@ impl Gui {
                     }
                 }
             });
-            start_list(ui, remote, "Remote", |ui| {
-                Btn::new("Add server…").small().line().enabled(false).show(ui);
-            }, |ui| start_note(ui, "Projects on a server your team runs. No server is added yet."));
+            self.servers.refresh();
+            let (mut add, mut look) = (false, false);
+            start_list(ui, remote, "Remote", |ui| add = Btn::new("Add server…").small().line().show(ui).clicked(), |ui| {
+                if let Some(e) = &self.servers.error {
+                    start_note(ui, e);
+                } else if self.servers.list.is_empty() {
+                    start_note(ui, "Projects on a server your team runs. No server is added yet.");
+                }
+                for s in &self.servers.list {
+                    look |= start_row(ui, &s.address.to_string(), "MPSDE cannot connect to servers yet", "").on_hover_text("Show it in Settings").clicked();
+                }
+            });
+            if add || look {
+                self.page.open = true;
+                self.page.tab = crate::settings_page::Tab::Servers;
+            }
+            if add {
+                self.edit_server(None);
+            }
             if let Some(p) = open {
                 self.open_project(&p);
             }
@@ -385,7 +403,7 @@ impl Gui {
     // The window around one project, without the user's settings and without the MCP socket.
     #[cfg(test)]
     pub fn bare(ctx: egui::Context, app: App) -> Gui {
-        let mut g = Gui { ctx, settings: Settings::default(), app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
+        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
         g.shortcuts_changed();
         g
     }
@@ -555,6 +573,69 @@ mod tests {
         assert_eq!(g.app.take().unwrap().cfg.name, "last");
         g.start(Some(gone));
         assert!(g.app.is_none() && draw(&mut g, vec![]).iter().any(|(t, _)| t.contains("gone.mpsde: ")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn servers_are_added_edited_and_removed_and_no_pat_is_drawn() {
+        use crate::remote::servers::tests::{PAT, sample, server};
+        let (dir, servers) = sample("window");
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::sync(&ctx);
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("t.mpsde");
+        ProjectFile::new("t").save(&project).unwrap();
+        let mut g = Gui::bare(ctx.clone(), App::new(Config::load(&project).unwrap(), ctx));
+        let app = g.app.take();
+        g.servers = servers;
+        let shows = |g: &mut Gui, text: &str| {
+            let texts = draw(g, vec![]);
+            assert!(!texts.iter().any(|(t, _)| t.contains("S3cret")), "{texts:?}");
+            texts.iter().any(|(t, _)| t.contains(text))
+        };
+        let typed = |g: &mut Gui, field: &str, text: &str| {
+            click(g, field);
+            draw(g, vec![egui::Event::Text(text.into())]);
+        };
+        assert!(shows(&mut g, "No server is added yet"));
+        click(&mut g, "Add server…");
+        assert!(g.page.open && shows(&mut g, "Fingerprint"));
+        // nothing is saved while something is wrong
+        typed(&mut g, "10.0.0.5 or", "fw..example");
+        typed(&mut g, "mpsde_pat_…", PAT);
+        click(&mut g, "Save");
+        assert!(shows(&mut g, "not an IPv4 address or a DNS name") && shows(&mut g, "•••") && g.servers.list.is_empty());
+        click(&mut g, "Cancel");
+        g.page.open = false;
+        click(&mut g, "Add server…");
+        typed(&mut g, "10.0.0.5 or", "fw.example");
+        typed(&mut g, "mpsde_pat_…", PAT);
+        click(&mut g, "Save");
+        assert_eq!(g.servers.list, [server("fw.example:8420", PAT)]);
+        // changed, and the PAT stays when none is typed (the start page behind it has the address too)
+        g.app = app;
+        click(&mut g, "Edit");
+        typed(&mut g, "fw.example:8420", "x");
+        click(&mut g, "Save");
+        assert!(g.servers.list[0].address.to_string() != "fw.example:8420" && g.servers.list[0].pat == server("a", PAT).pat);
+        let address = g.servers.list[0].address.to_string();
+        g.page.open = false;
+        g.app = None;
+        assert!(shows(&mut g, &address));
+        // Remove asks once more
+        click(&mut g, &address);
+        click(&mut g, "Remove");
+        assert!(g.servers.list.len() == 1 && shows(&mut g, "Remove it?"));
+        click(&mut g, "Keep");
+        click(&mut g, "Remove");
+        // the question starts with the same word: the button is the last one
+        assert!(shows(&mut g, "Remove it?"));
+        let r = draw(&mut g, vec![]).into_iter().rfind(|(t, _)| t == "Remove").unwrap().1;
+        for pressed in [true, false] {
+            draw(&mut g, vec![egui::Event::PointerMoved(r.center()), egui::Event::PointerButton { pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert!(g.servers.list.is_empty() && !std::fs::read_to_string(g.servers.file.as_ref().unwrap()).unwrap().contains("S3cret"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

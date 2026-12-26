@@ -24,6 +24,7 @@ mod panes;
 mod parse;
 mod probe;
 mod project;
+mod remote;
 mod settings;
 mod settings_page;
 mod source;

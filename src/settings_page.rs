@@ -1,10 +1,11 @@
-// The settings page: the theme and keyboard shortcuts, and the open project's .mpsde file.
+// The settings page: the theme and keyboard shortcuts, the open project's .mpsde file, and the servers.
 
 use crate::dialog;
 use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use crate::gui::{Gui, short_home};
 use crate::icons::{self, Icon};
 use crate::project::{self, Build, Config, DebugWith, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
+use crate::remote::servers::{Fingerprint, Pat, Server};
 use crate::settings::{self, Action, Stroke};
 use crate::theme::{self, Appearance};
 use crate::widgets::{self, Btn, Tab as PageTab};
@@ -17,6 +18,7 @@ pub enum Tab {
     #[default]
     General,
     Project,
+    Servers,
 }
 
 #[derive(Default)]
@@ -29,6 +31,33 @@ pub struct Page {
     texts: HashMap<Action, String>,
     message: Option<String>,
     new_option: (String, String),
+    server: Option<ServerForm>,
+    // the server whose Remove was pressed: asked once more
+    removing: Option<Server>,
+    // why it was not removed
+    not_removed: Option<String>,
+}
+
+// A server being added or changed.
+struct ServerForm {
+    old: Option<Server>,
+    address: String,
+    // only what is typed now: the saved PAT is not shown again
+    pat: String,
+    fingerprint: String,
+    message: Option<String>,
+}
+
+impl ServerForm {
+    fn read(&self) -> Result<Server, String> {
+        let fingerprint = Some(self.fingerprint.clone()).filter(|f| !f.trim().is_empty()).map(Fingerprint::try_from).transpose()?;
+        let pat = match &self.old {
+            Some(o) if self.pat.trim().is_empty() => o.pat.clone(),
+            _ => Pat::try_from(self.pat.clone())?,
+        };
+        let projects = self.old.as_ref().map(|o| o.projects.clone()).unwrap_or_default();
+        Ok(Server { address: self.address.parse()?, pat, fingerprint, projects })
+    }
 }
 
 struct Recording {
@@ -63,6 +92,9 @@ impl Gui {
     pub fn settings_window(&mut self, ui: &mut Ui) {
         if !self.page.open {
             self.page.recording = None;
+            // a typed PAT does not wait here
+            self.page.server = None;
+            self.page.removing = None;
             return;
         }
         let c = theme::c();
@@ -86,7 +118,7 @@ impl Gui {
                     |ui| {
                         ui.label(RichText::new("Settings").font(theme::semibold(15.0)));
                         ui.add_space(12.0);
-                        let tabs = [PageTab::new(Tab::General, "General"), PageTab::new(Tab::Project, "Project")];
+                        let tabs = [PageTab::new(Tab::General, "General"), PageTab::new(Tab::Project, "Project"), PageTab::new(Tab::Servers, "Servers")];
                         widgets::tabs(ui, "settings-tabs", &mut self.page.tab, &tabs, 52.0);
                     },
                     |ui| close = Btn::icon_only(Icon::Close, "Close settings").quiet().show(ui).clicked(),
@@ -95,6 +127,7 @@ impl Gui {
                 match self.page.tab {
                     Tab::General => self.general_tab(ui),
                     Tab::Project => self.project_tab(ui),
+                    Tab::Servers => self.servers_tab(ui),
                 }
                 if close {
                     self.page.open = false;
@@ -235,6 +268,136 @@ impl Gui {
             Err(_) => {
                 self.page.texts.insert(a, text.to_string());
             }
+        }
+    }
+
+    // The form for a new server, or for one in the list.
+    pub fn edit_server(&mut self, old: Option<&Server>) {
+        // the field's undo has what was typed there before
+        egui::text_edit::TextEditState::default().store(&self.ctx, pat_id());
+        self.page.removing = None;
+        self.page.not_removed = None;
+        self.page.server = Some(ServerForm {
+            address: old.map_or(String::new(), |s| s.address.to_string()),
+            pat: String::new(),
+            fingerprint: old.and_then(|s| s.fingerprint.clone()).map_or(String::new(), String::from),
+            old: old.cloned(),
+            message: None,
+        });
+    }
+
+    fn servers_tab(&mut self, ui: &mut Ui) {
+        let c = theme::c();
+        self.servers.refresh();
+        egui::ScrollArea::vertical().id_salt("servers").auto_shrink(false).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::same(SIDE as i8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut add = false;
+                let changing = self.page.server.is_some();
+                widgets::bar(ui, 28.0, (0.0, 0.0), |ui| title(ui, "Servers"), |ui| add = Btn::new("Add server…").small().line().enabled(!changing).show(ui).clicked());
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new("Servers with projects your team shares. MPSDE keeps their addresses and your PATs, but cannot connect to them yet.").color(c.tx2)).wrap());
+                ui.add_space(10.0);
+                if let Some(e) = &self.servers.error {
+                    widgets::warning(ui, e);
+                    ui.add_space(10.0);
+                }
+                // a new one, or one that another window has changed or removed meanwhile
+                if self.page.server.as_ref().is_some_and(|f| f.old.as_ref().is_none_or(|o| !self.servers.list.contains(o))) {
+                    self.server_form(ui);
+                }
+                let mut edit = None;
+                for s in self.servers.list.clone() {
+                    if self.page.server.as_ref().is_some_and(|f| f.old.as_ref() == Some(&s)) {
+                        self.server_form(ui);
+                        continue;
+                    }
+                    let asked = self.page.removing.as_ref() == Some(&s);
+                    let note = match (asked, &s.fingerprint) {
+                        (true, _) => "Remove it? Its PAT is then gone from this PC.",
+                        (_, Some(_)) => "PAT ••••••••, one certificate only",
+                        (_, None) => "PAT ••••••••",
+                    };
+                    let (mut yes, mut no) = (false, false);
+                    widgets::bar(ui, 52.0, (0.0, 0.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(9.0);
+                            ui.add(egui::Label::new(RichText::new(s.address.to_string()).font(theme::mono(13.0))).truncate());
+                            ui.add_space(3.0);
+                            ui.label(widgets::small(note));
+                        });
+                    }, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        yes = Btn::new("Remove").small().quiet().enabled(!changing).show(ui).clicked();
+                        no = Btn::new(if asked { "Keep" } else { "Edit" }).small().enabled(!changing).show(ui).clicked();
+                    });
+                    widgets::hline(ui);
+                    match (asked, yes, no) {
+                        (true, true, _) => {
+                            self.page.removing = None;
+                            self.page.not_removed = self.servers.remove(&s).err();
+                        }
+                        (true, _, true) => self.page.removing = None,
+                        (false, true, _) => self.page.removing = Some(s),
+                        (false, _, true) => edit = Some(s),
+                        _ => {}
+                    }
+                }
+                if let Some(e) = &self.page.not_removed {
+                    ui.add_space(8.0);
+                    widgets::warning(ui, e);
+                }
+                if let Some(f) = &self.servers.file {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(short_home(f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("The servers and PATs are saved here, readable only by you");
+                }
+                if add || edit.is_some() {
+                    self.edit_server(edit.as_ref());
+                }
+            });
+        });
+    }
+
+    fn server_form(&mut self, ui: &mut Ui) {
+        let Some(f) = &mut self.page.server else { return };
+        let (mut save, mut cancel) = (false, false);
+        let mut enter = |ui: &Ui, r: egui::Response| save |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        row(ui, "Address", |ui| {
+            let r = ui.add(widgets::mono_field(&mut f.address, "10.0.0.5 or fw.example.com", 260.0));
+            enter(ui, r);
+            ui.label(widgets::small(format!("port {} when none is given", crate::remote::servers::PORT)));
+        });
+        row(ui, "PAT", |ui| {
+            let hint = if f.old.is_some() { "••••••••  empty: stays as it is" } else { "mpsde_pat_…" };
+            let w = ui.available_width();
+            let r = ui.add(widgets::mono_field(&mut f.pat, hint, w).id(pat_id()).password(true)).on_hover_text("The access token you got for this server");
+            enter(ui, r);
+        });
+        row(ui, "Fingerprint", |ui| {
+            let w = ui.available_width();
+            let r = ui.add(widgets::mono_field(&mut f.fingerprint, "may stay empty", w)).on_hover_text("The SHA-256 of the server's certificate, when it made that itself. No other certificate is accepted then.");
+            enter(ui, r);
+        });
+        if let Some(e) = &f.message {
+            row(ui, "", |ui| {
+                widgets::warning(ui, e);
+            });
+        }
+        row(ui, "", |ui| {
+            save |= Btn::new("Save").ink().show(ui).clicked();
+            cancel = Btn::new("Cancel").show(ui).clicked();
+        });
+        ui.add_space(8.0);
+        widgets::hline(ui);
+        if save {
+            match f.read().and_then(|new| self.servers.put(f.old.as_ref(), new)) {
+                Ok(()) => cancel = true,
+                Err(e) => f.message = Some(e),
+            }
+        }
+        if cancel {
+            self.page.server = None;
+            egui::text_edit::TextEditState::default().store(&self.ctx, pat_id());
         }
     }
 
@@ -587,6 +750,10 @@ fn box_state(ui: &mut Ui) {
             widgets::warning(ui, "No OPEN-ICSP box on USB");
         }
     }
+}
+
+fn pat_id() -> egui::Id {
+    egui::Id::unique("server-pat")
 }
 
 fn combo(id: &str) -> egui::ComboBox<'_> {
