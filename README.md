@@ -68,6 +68,8 @@ cargo build --release
 ```
 
 Without an argument it shows the start page with your projects, the last one on top: press Enter to open it.
+Once MPSDE is installed (below), a double click on a `.mpsde` file opens it too, in a new window
+if another project is open.
 
 Install it like any other app:
 

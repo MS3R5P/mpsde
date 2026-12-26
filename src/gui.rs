@@ -48,7 +48,11 @@ impl Gui {
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
+        #[cfg(target_os = "macos")]
+        crate::mac::wake(&g.ctx);
         g.start(project);
+        // the file that started MPSDE: before the first frame, so the start page does not show
+        g.take_opened();
         g
     }
 
@@ -57,6 +61,31 @@ impl Gui {
         match project {
             Some(p) => self.open_project(&p),
             None => self.set_title(),
+        }
+    }
+
+    // Files double-clicked in Finder come to the MPSDE that runs. A Linux file manager starts another
+    // one with the file as its argument.
+    fn take_opened(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.open_files(crate::mac::opened_files(), |p| new_window(Some(p)));
+    }
+
+    // Open projects without disturbing the one that is open here: others get windows of their own.
+    #[cfg(any(target_os = "macos", test))]
+    fn open_files(&mut self, files: Vec<PathBuf>, window: impl Fn(&Path) -> Result<(), String>) {
+        for p in files {
+            match &mut self.app {
+                None => self.open_project(&p),
+                Some(app) if p.canonicalize().is_ok_and(|p| p == app.cfg.path) => {}
+                Some(app) => match Config::load(&p).and_then(|c| window(&c.path)) {
+                    // that window comes to the front, not this one
+                    Ok(()) => continue,
+                    Err(e) => app.message = Some(crate::app::Message { title: "Project not opened".into(), text: e, offer: None }),
+                },
+            }
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 
@@ -346,14 +375,16 @@ fn start_row(ui: &mut Ui, name: &str, place: &str, hint: &str) -> egui::Response
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-// Another MPSDE, on its own: it goes on when this one is closed.
-pub fn new_window() -> Result<(), String> {
-    start_alone(&std::env::current_exe().map_err(|e| e.to_string())?)
+// Another MPSDE, on its own: it goes on when this one is closed. Without a project it shows the start
+// page.
+pub fn new_window(project: Option<&Path>) -> Result<(), String> {
+    start_alone(&std::env::current_exe().map_err(|e| e.to_string())?, project)
 }
 
-fn start_alone(exe: &Path) -> Result<(), String> {
+fn start_alone(exe: &Path, project: Option<&Path>) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut c = Command::new(exe);
+    c.args(project);
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut c, 0);
@@ -373,6 +404,7 @@ pub fn short_home(p: &Path) -> String {
 
 impl eframe::App for Gui {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_opened();
         // mods keep the colors their script asked for, so they run again in the new theme
         if theme::sync(ctx)
             && let Some(app) = &mut self.app
@@ -585,6 +617,61 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_finder_opens_without_disturbing_the_open_project() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-finder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("moj č projekt")).unwrap();
+        let [a, b, wrong, gone] = ["moj č projekt/a.mpsde", "b.mpsde", "wrong.mpsde", "gone.mpsde"].map(|n| dir.join(n));
+        ProjectFile::new("a").save(&a).unwrap();
+        ProjectFile::new("b").save(&b).unwrap();
+        std::fs::write(&wrong, "not a project").unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::sync(&ctx);
+        let mut g = Gui::bare(ctx.clone(), App::new(Config::load(&b).unwrap(), ctx));
+        g.app = None;
+        // the windows that were started, and whether this one came to the front
+        let open = |g: &mut Gui, files: &[&PathBuf]| {
+            let started = std::cell::RefCell::new(Vec::new());
+            g.open_files(files.iter().map(|p| p.to_path_buf()).collect(), |p| {
+                started.borrow_mut().push(p.to_path_buf());
+                Ok(())
+            });
+            let mut out = g.ctx.clone().run_ui(egui::RawInput::default(), |_| {});
+            let front = out.viewport_output.values_mut().flat_map(|v| std::mem::take(&mut v.commands)).any(|c| c == egui::ViewportCommand::Focus);
+            out.drop_without_applying_deltas();
+            (started.into_inner(), front)
+        };
+        let here = (Vec::new(), true);
+        // the start page, also of an MPSDE that this file started: a project opens there, and what is
+        // no project is said there
+        for p in [&wrong, &gone] {
+            assert_eq!(open(&mut g, &[p]), here);
+            assert!(g.app.is_none() && g.error.take().unwrap().contains(p.to_str().unwrap()));
+        }
+        assert_eq!(open(&mut g, &[&a]), here);
+        assert_eq!((&g.app.as_ref().unwrap().cfg.path, &g.settings.recent), (&a, &vec![a.clone()]));
+        // the same project, however its path is written: only to the front, with what was typed
+        g.app.as_mut().unwrap().commit_text = "typed".into();
+        assert_eq!(open(&mut g, &[&dir.join("moj č projekt/../moj č projekt/a.mpsde")]), here);
+        // another one: a window of its own, which comes to the front itself
+        assert_eq!(open(&mut g, &[&b]), (vec![b.clone()], false));
+        // no project: said here, and no window for it
+        for p in [&wrong, &gone] {
+            assert_eq!(open(&mut g, &[p]), here);
+            let m = g.app.as_mut().unwrap().message.take().unwrap();
+            assert!(m.title == "Project not opened" && m.text.contains(p.to_str().unwrap()));
+        }
+        let app = g.app.as_ref().unwrap();
+        assert!(app.cfg.path == a && app.commit_text == "typed" && app.message.is_none() && g.settings.recent == [a.clone()]);
+        // several at once on the start page: the first one opens there
+        g.app = None;
+        assert_eq!(open(&mut g, &[&b, &a]), (vec![a], true));
+        assert_eq!(g.app.as_ref().unwrap().cfg.path, b);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn servers_are_added_edited_and_removed_and_no_pat_is_drawn() {
         use crate::remote::servers::tests::{PAT, sample, server};
         let (dir, servers) = sample("window");
@@ -655,19 +742,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (exe, out) = (dir.join("mpsde"), dir.join("out"));
-        // no arguments, and the leader of its own process group: Ctrl+C in a terminal ends only the first
-        std::fs::write(&exe, format!("#!/bin/sh\necho $# $$ $(ps -o pgid= -p $$) > '{0}.part'\nmv '{0}.part' '{0}'\n", out.display())).unwrap();
+        // only the project as argument, and the leader of its own process group: Ctrl+C in a terminal ends only the first
+        std::fs::write(&exe, format!("#!/bin/sh\necho $# $$ $(ps -o pgid= -p $$) \"$1\" > '{0}.part'\nmv '{0}.part' '{0}'\n", out.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        start_alone(&exe).unwrap();
-        let t = std::time::Instant::now();
-        while !out.exists() {
-            assert!(t.elapsed().as_secs() < 10);
-            std::thread::sleep(Duration::from_millis(10));
+        for project in [None, Some(Path::new("/p/moj č projekt.mpsde"))] {
+            start_alone(&exe, project).unwrap();
+            let t = std::time::Instant::now();
+            while !out.exists() {
+                assert!(t.elapsed().as_secs() < 10);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let text = std::fs::read_to_string(&out).unwrap();
+            std::fs::remove_file(&out).unwrap();
+            let [args, pid, group, path] = text.trim_end_matches('\n').splitn(4, ' ').collect::<Vec<_>>()[..] else { panic!("{text}") };
+            assert!(args == project.iter().len().to_string() && pid == group && Path::new(path) == project.unwrap_or(Path::new("")), "{text}");
         }
-        let text = std::fs::read_to_string(&out).unwrap();
-        let [args, pid, group] = text.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{text}") };
-        assert!(args == "0" && pid == group, "{text}");
-        assert!(start_alone(&dir.join("gone")).is_err());
+        assert!(start_alone(&dir.join("gone"), None).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

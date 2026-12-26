@@ -110,7 +110,7 @@ impl App {
                     self.request = Some(Request::Open);
                 }
                 if ui.button("New window").on_hover_text("Starts another MPSDE beside this one").clicked()
-                    && let Err(e) = crate::gui::new_window()
+                    && let Err(e) = crate::gui::new_window(None)
                 {
                     self.status = format!("no new window: {e}");
                 }

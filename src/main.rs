@@ -68,12 +68,16 @@ fn main() {
             .with_title_shown(false),
         ..Default::default()
     };
-    let result = eframe::run_native("mpsde", options, Box::new(|cc| {
+    let create: eframe::AppCreator = Box::new(|cc| {
         theme::install(&cc.egui_ctx);
         #[cfg(target_os = "macos")]
         mac::free_cmd_h();
         Ok(Box::new(gui::Gui::new(cc.egui_ctx.clone(), project)))
-    }));
+    });
+    #[cfg(target_os = "macos")]
+    let result = mac::run("mpsde", options, create);
+    #[cfg(not(target_os = "macos"))]
+    let result = eframe::run_native("mpsde", options, create);
     if let Err(e) = result {
         eprintln!("{e}");
         std::process::exit(1);
