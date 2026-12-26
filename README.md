@@ -431,7 +431,7 @@ MDB is the default, and projects made before this choice keep using it. OPEN-ICS
 - **Step** finishes a delay or a loop that is all on one line at full speed. If the line never ends, press **Halt**.
 - MPLAB X is still needed for the device packs (register names), and the XC compiler to build.
 
-Only the PIC16F18877 has been tested on a real chip through MPSDE. OPEN-ICSP itself has tested most
+Tested on real chips through MPSDE: the PIC16F18877 (Program and Debug) and the dsPIC33CK1024MP710 (Program). OPEN-ICSP itself has tested most
 of the other chips only in simulation.
 
 ## How it works around MDB

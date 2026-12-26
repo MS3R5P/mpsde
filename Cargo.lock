@@ -2543,8 +2543,8 @@ dependencies = [
 
 [[package]]
 name = "openicsp"
-version = "0.2.1"
-source = "git+https://github.com/MS3R5P/OPEN-ICSP?tag=rust-v0.2.1#5a04b36b69b35e6b582ef312cdc12ddc9bd95c69"
+version = "0.3.0"
+source = "git+https://github.com/MS3R5P/OPEN-ICSP?tag=rust-v0.3.0#0d9a1f8f869ea8e2d064e1b39f84cdb7e14fc45a"
 dependencies = [
  "crc32fast",
  "flate2",
