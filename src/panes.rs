@@ -109,6 +109,11 @@ impl App {
                 if ui.add(egui::Button::new("Open project…").shortcut_text(self.hints.get(&Action::OpenProject).cloned().unwrap_or_default())).clicked() {
                     self.request = Some(Request::Open);
                 }
+                if ui.button("New window").on_hover_text("Starts another MPSDE beside this one").clicked()
+                    && let Err(e) = crate::gui::new_window()
+                {
+                    self.status = format!("no new window: {e}");
+                }
                 ui.separator();
                 if ui.button(if cfg!(target_os = "macos") { "Reveal project file in Finder" } else { "Show project folder" }).clicked() {
                     crate::files::open_external(self.cfg.path.as_os_str(), true);

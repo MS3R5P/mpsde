@@ -1,4 +1,4 @@
-// The window: the open project (if any), the welcome page, the settings page and the shortcuts.
+// The window: the open project (if any), the start page, the settings page and the shortcuts.
 
 use crate::dialog;
 use crate::palette::Mode;
@@ -46,12 +46,16 @@ impl Gui {
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
-        // the project on the command line, else the last one opened
-        match project.or_else(|| g.settings.recent.iter().find(|p| p.exists()).cloned()) {
-            Some(p) => g.open_project(&p),
-            None => g.set_title(),
-        }
+        g.start(project);
         g
+    }
+
+    // The project on the command line opens at once; without one there is the start page.
+    fn start(&mut self, project: Option<PathBuf>) {
+        match project {
+            Some(p) => self.open_project(&p),
+            None => self.set_title(),
+        }
     }
 
     pub fn shortcuts_changed(&mut self) {
@@ -213,13 +217,13 @@ impl Gui {
         }
     }
 
-    fn welcome(&mut self, ui: &mut Ui) {
+    fn start_page(&mut self, ui: &mut Ui) {
         let c = theme::c();
         let open_keys = self.table.iter().find(|(a, _)| *a == Action::OpenProject).map_or(String::new(), |(_, s)| settings::symbols(s));
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(c.code)).show(ui, |ui| {
             let area = ui.max_rect();
-            let width = 468.0_f32.min(area.width() - 48.0);
-            let top = (area.height() * 0.2).max(56.0);
+            let width = 920.0_f32.min(area.width() - 48.0);
+            let top = (area.height() * 0.14).max(56.0);
             let column = Rect::from_min_max(pos2(area.center().x - width / 2.0, area.top() + top), pos2(area.center().x + width / 2.0, area.bottom() - 16.0));
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(column));
             let ui = &mut ui;
@@ -256,38 +260,80 @@ impl Gui {
                     ui.add(egui::Label::new(RichText::new(e).color(c.err)).wrap());
                 });
             }
-            let recent: Vec<PathBuf> = self.settings.recent.iter().filter(|p| p.exists()).cloned().collect();
-            if recent.is_empty() {
-                return;
-            }
             ui.add_space(36.0);
-            ui.label(RichText::new("Recent").font(theme::semibold(13.0)));
-            ui.add_space(8.0);
             // the rows reach 12 past the text on both sides, so their names line up with the title
-            let rows = Rect::from_min_max(ui.cursor().min - vec2(12.0, 0.0), column.max + vec2(12.0, 0.0));
-            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rows));
-            let mut open = None;
-            egui::ScrollArea::vertical().auto_shrink(false).show(&mut ui, |ui| {
-                for p in recent {
-                    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+            let lists = Rect::from_min_max(ui.cursor().min - vec2(12.0, 0.0), column.max + vec2(12.0, 0.0));
+            let (local, remote) = lists.split_left_right_at_fraction(0.5);
+            let recent: Vec<PathBuf> = self.settings.recent.iter().filter(|p| p.exists()).cloned().collect();
+            // Enter opens the last project, unless the keyboard is somewhere else
+            let free = !self.page.open && self.menu.is_none() && ui.memory(|m| m.focused()).is_none();
+            let enter = free && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())));
+            let mut open = recent.first().filter(|_| enter).cloned();
+            start_list(ui, local, "Local", |_| {}, |ui| {
+                if recent.is_empty() {
+                    start_note(ui, "The projects you open are listed here.");
+                }
+                for (i, p) in recent.iter().enumerate() {
                     let name = p.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned());
-                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {name}")));
-                    let paint = ui.painter().with_clip_rect(row.shrink2(vec2(12.0, 0.0)).intersect(ui.clip_rect()));
-                    if r.hovered() || r.has_focus() {
-                        ui.painter().rect_filled(row, 6.0, c.hover);
-                    }
-                    paint.text(row.left_top() + vec2(12.0, 19.0), Align2::LEFT_CENTER, &name, theme::semibold(13.0), c.tx);
-                    paint.text(row.left_top() + vec2(12.0, 38.0), Align2::LEFT_CENTER, short_home(p.parent().unwrap_or(&p)), theme::mono(12.0), c.tx2);
-                    if r.on_hover_text(p.to_string_lossy()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    let r = start_row(ui, &name, &short_home(p.parent().unwrap_or(p)), if i == 0 { "Enter" } else { "" });
+                    if r.on_hover_text(p.to_string_lossy()).clicked() {
                         open = Some(p.clone());
                     }
                 }
             });
+            start_list(ui, remote, "Remote", |ui| {
+                Btn::new("Add server…").small().line().enabled(false).show(ui);
+            }, |ui| start_note(ui, "Projects on a server your team runs. No server is added yet."));
             if let Some(p) = open {
                 self.open_project(&p);
             }
         });
     }
+}
+
+// One of the start page's two lists: its title with a button at the right, and its rows.
+fn start_list(ui: &mut Ui, area: Rect, title: &str, button: impl FnOnce(&mut Ui), rows: impl FnOnce(&mut Ui)) {
+    let mut ui = ui.new_child(egui::UiBuilder::new().id_salt(title).max_rect(area));
+    widgets::bar(&mut ui, 28.0, (12.0, 12.0), |ui| ui.label(RichText::new(title).font(theme::semibold(13.0))), button);
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().auto_shrink(false).show(&mut ui, rows);
+}
+
+fn start_note(ui: &mut Ui, text: &str) {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| ui.add(egui::Label::new(widgets::small(text)).wrap()));
+}
+
+// `hint`: the key that opens it.
+fn start_row(ui: &mut Ui, name: &str, place: &str, hint: &str) -> egui::Response {
+    let c = theme::c();
+    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Open {name}")));
+    if r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(row, 6.0, c.hover);
+    }
+    let paint = ui.painter().with_clip_rect(row.shrink2(vec2(12.0, 0.0)).intersect(ui.clip_rect()));
+    let key = paint.text(row.right_top() + vec2(-12.0, 19.0), Align2::RIGHT_CENTER, hint, theme::ui(12.0), c.tx3);
+    let (big, small) = (theme::semibold(13.0), theme::mono(12.0));
+    let width = row.width() - 24.0;
+    paint.text(row.left_top() + vec2(12.0, 19.0), Align2::LEFT_CENTER, widgets::elided(ui, name, &big, width - key.width() - 8.0), big, c.tx);
+    paint.text(row.left_top() + vec2(12.0, 38.0), Align2::LEFT_CENTER, widgets::elided(ui, place, &small, width), small, c.tx2);
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// Another MPSDE, on its own: it goes on when this one is closed.
+pub fn new_window() -> Result<(), String> {
+    start_alone(&std::env::current_exe().map_err(|e| e.to_string())?)
+}
+
+fn start_alone(exe: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(exe);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 // The path with the home folder as ~.
@@ -362,7 +408,7 @@ impl Gui {
         self.handle_keys(ui);
         match &mut self.app {
             Some(app) => app.draw(ui),
-            None => self.welcome(ui),
+            None => self.start_page(ui),
         }
         self.settings_window(ui);
         self.quick_menu(ui);
@@ -439,6 +485,100 @@ mod tests {
         frame(&mut g);
         assert_eq!(g.app.as_ref().unwrap().cfg.name, "first");
         assert!(dialog::picked(&ctx, open_id()).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // One frame, and the texts in it.
+    fn draw(g: &mut Gui, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+        fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1500.0, 1600.0))), focused: true, events, ..Default::default() };
+        let out = g.ctx.clone().run_ui(input, |ui| g.show(ui));
+        let mut texts = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+        out.drop_without_applying_deltas();
+        texts
+    }
+
+    // The first text that starts like this.
+    fn click(g: &mut Gui, text: &str) {
+        let texts = draw(g, vec![]);
+        let r = texts.iter().find(|(t, _)| t.starts_with(text)).unwrap_or_else(|| panic!("no `{text}`: {texts:?}")).1;
+        let pos = pos2(r.left() + 5.0, r.center().y);
+        draw(g, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw(g, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    }
+
+    #[test]
+    fn the_start_page_opens_the_last_project_with_enter() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let [last, before, gone] = ["last", "before", "gone"].map(|n| dir.join(n).with_extension("mpsde"));
+        ProjectFile::new("last").save(&last).unwrap();
+        ProjectFile::new("before").save(&before).unwrap();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::sync(&ctx);
+        let mut g = Gui::bare(ctx.clone(), App::new(Config::load(&last).unwrap(), ctx.clone()));
+        g.app = None;
+        g.settings.recent = vec![gone.clone(), last.clone(), before.clone()];
+        // nothing opens on its own
+        g.start(None);
+        let texts = draw(&mut g, vec![]);
+        let at = |t: &str| texts.iter().find(|(s, _)| s == t).unwrap_or_else(|| panic!("no `{t}`: {texts:?}")).1;
+        assert!(g.app.is_none() && at("last").top() < at("before").top() && at("Local").right() < at("Remote").left());
+        assert!((at("Enter").center().y - at("last").center().y).abs() < 2.0 && at("Add server…").left() > at("Remote").right());
+        assert!(!texts.iter().any(|(t, _)| t == "gone"));
+        let enter = || [true, false].map(|pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }).to_vec();
+        // the keyboard belongs to the Settings window while that is open
+        g.page.open = true;
+        draw(&mut g, enter());
+        assert!(g.app.is_none());
+        g.page.open = false;
+        draw(&mut g, enter());
+        assert_eq!(g.app.as_ref().unwrap().cfg.name, "last");
+        // a click opens the other one, which is the last one from then on
+        g.app = None;
+        click(&mut g, "before");
+        assert_eq!((g.app.as_ref().unwrap().cfg.name.as_str(), &g.settings.recent[0]), ("before", &before));
+        // the command line opens at once, or says why not
+        g.app = None;
+        g.start(Some(last));
+        assert_eq!(g.app.take().unwrap().cfg.name, "last");
+        g.start(Some(gone));
+        assert!(g.app.is_none() && draw(&mut g, vec![]).iter().any(|(t, _)| t.contains("gone.mpsde: ")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_window_is_a_process_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, out) = (dir.join("mpsde"), dir.join("out"));
+        // no arguments, and the leader of its own process group: Ctrl+C in a terminal ends only the first
+        std::fs::write(&exe, format!("#!/bin/sh\necho $# $$ $(ps -o pgid= -p $$) > '{0}.part'\nmv '{0}.part' '{0}'\n", out.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        start_alone(&exe).unwrap();
+        let t = std::time::Instant::now();
+        while !out.exists() {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = std::fs::read_to_string(&out).unwrap();
+        let [args, pid, group] = text.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{text}") };
+        assert!(args == "0" && pid == group, "{text}");
+        assert!(start_alone(&dir.join("gone")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

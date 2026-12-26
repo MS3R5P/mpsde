@@ -67,7 +67,7 @@ cargo build --release
 ./target/release/mpsde path/to/your.mpsde
 ```
 
-Without an argument it opens the last project, or a welcome page with Open / New / Recent.
+Without an argument it shows the start page with your projects, the last one on top: press Enter to open it.
 
 Install it like any other app:
 

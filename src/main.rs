@@ -36,7 +36,7 @@ mod workspace;
 
 use std::path::PathBuf;
 
-// mpsde [project.mpsde]   (without one it opens the last project)
+// mpsde [project.mpsde]   (without one it shows the start page)
 // mpsde mcp                (the MCP server for AI sessions; talks to the open window)
 // mpsde check p.mpsde      (what MPSDE finds for a project: compiler, pack, SFRs, ELF)
 // mpsde check p.mpsde --sim  (the same project debugged on MDB's simulator)
