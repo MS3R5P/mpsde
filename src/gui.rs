@@ -68,6 +68,15 @@ impl Gui {
         }
     }
 
+    // Change and save the settings. Another window may have changed others: they apply here too.
+    pub fn change_settings(&mut self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let r = self.settings.change(f);
+        theme::apply(&self.ctx, self.settings.appearance);
+        self.page.settings_changed();
+        self.shortcuts_changed();
+        r
+    }
+
     fn set_title(&self) {
         let title = match &self.app {
             Some(a) => format!("MPSDE - {}", a.cfg.name),
@@ -91,12 +100,11 @@ impl Gui {
         self.terminal = None;
         self.error = None;
         self.page.draft = None;
-        self.settings.add_recent(&cfg.path);
+        let path = cfg.path.clone();
         let mut app = App::new(cfg, self.ctx.clone());
         app.restore_unsaved();
         self.app = Some(app);
-        let _ = self.settings.save();
-        self.shortcuts_changed();
+        let _ = self.change_settings(|s| s.add_recent(&path));
         self.set_title();
     }
 

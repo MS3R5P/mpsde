@@ -67,6 +67,11 @@ struct Recording {
 }
 
 impl Page {
+    // The shortcut fields show the settings again, except for a text that is no shortcut yet.
+    pub fn settings_changed(&mut self) {
+        self.texts.retain(|_, t| settings::parse(t).is_err());
+    }
+
     pub fn recording(&self) -> bool {
         self.recording.is_some()
     }
@@ -163,12 +168,10 @@ impl Gui {
             ui.spacing_mut().item_spacing.x = 12.0;
             let (dark, light) = (&theme::DARK, &theme::LIGHT);
             for (a, name, l, r) in [(Appearance::System, "Same as system", light, dark), (Appearance::Light, "Light", light, light), (Appearance::Dark, "Dark", dark, dark)] {
-                if widgets::theme_card(ui, name, l, r, self.settings.appearance == a).clicked() {
-                    self.settings.appearance = a;
-                    theme::apply(ui.ctx(), a);
-                    if let Err(e) = self.settings.save() {
-                        self.page.message = Some(e);
-                    }
+                if widgets::theme_card(ui, name, l, r, self.settings.appearance == a).clicked()
+                    && let Err(e) = self.change_settings(|s| s.appearance = a)
+                {
+                    self.page.message = Some(e);
                 }
             }
         });
@@ -209,7 +212,8 @@ impl Gui {
                 }
                 let text = self.page.texts.entry(a).or_insert_with(|| self.settings.keys_text(a));
                 let r = ui.add(widgets::mono_field(text, "None", 160.0).id_salt(("keys", a.id())));
-                if r.lost_focus() {
+                // only what was typed: another window may have changed the shortcut meanwhile
+                if r.lost_focus() && *text != self.settings.keys_text(a) {
                     apply = Some((a, text.clone()));
                 }
                 ui.add_space(8.0);
@@ -248,9 +252,9 @@ impl Gui {
         if let Some((a, text)) = apply {
             self.apply_keys(a, &text);
         }
-        if let Some(f) = settings::Settings::file() {
+        if let Some(f) = &self.settings.file {
             ui.add_space(8.0);
-            ui.label(RichText::new(short_home(&f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("These settings are saved here");
+            ui.label(RichText::new(short_home(f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("These settings are saved here");
         }
     }
 
@@ -258,12 +262,10 @@ impl Gui {
         match settings::parse(text) {
             Ok(s) => {
                 let text = settings::format(&s);
-                self.settings.set_keys(a, &text);
-                self.page.texts.insert(a, text);
-                if let Err(e) = self.settings.save() {
+                if let Err(e) = self.change_settings(|s| s.set_keys(a, &text)) {
                     self.page.message = Some(e);
                 }
-                self.shortcuts_changed();
+                self.page.texts.insert(a, text);
             }
             Err(_) => {
                 self.page.texts.insert(a, text.to_string());

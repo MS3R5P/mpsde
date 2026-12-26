@@ -133,6 +133,9 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     // action id -> keys, e.g. "Cmd+K O"; missing ids use the default
     pub shortcuts: BTreeMap<String, String>,
+    // None in tests: they never touch the user's file
+    #[serde(skip)]
+    pub file: Option<PathBuf>,
 }
 
 // MPSDE's own folder: ~/Library/Application Support/mpsde on macOS,
@@ -179,25 +182,31 @@ pub fn write_whole(file: &Path, bytes: &[u8], mode: u32, flush: bool) -> std::io
 }
 
 impl Settings {
-    pub fn file() -> Option<PathBuf> {
-        Some(config_dir()?.join("settings.toml"))
-    }
-
     pub fn load() -> Settings {
-        let mut s: Settings = Self::file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| toml::from_str(&t).ok()).unwrap_or_default();
-        s.recent.retain(|p| p.is_absolute());
-        s
+        Settings::at(config_dir().map(|d| d.join("settings.toml")))
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        if cfg!(test) {
-            return Ok(()); // a test must not write the user's settings
+    fn at(file: Option<PathBuf>) -> Settings {
+        let s = file.as_deref().and_then(Settings::read).unwrap_or_default();
+        Settings { file, ..s }
+    }
+
+    fn read(file: &Path) -> Option<Settings> {
+        let mut s: Settings = toml::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+        s.recent.retain(|p| p.is_absolute());
+        Some(s)
+    }
+
+    // Change something and save it. The file is read again first: what another MPSDE window changed
+    // in it meanwhile stays, and counts here too from now on.
+    pub fn change(&mut self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        if let Some(now) = self.file.as_deref().and_then(Settings::read) {
+            *self = Settings { file: self.file.take(), ..now };
         }
-        let f = Self::file().ok_or("HOME is not set")?;
-        if let Some(d) = f.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&f, toml::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        f(self);
+        let file = self.file.as_deref().ok_or("not saved: HOME is not set")?;
+        let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_whole(file, text.as_bytes(), 0o644, true).map_err(|e| e.to_string())
     }
 
     pub fn keys_text(&self, a: Action) -> String {
@@ -381,6 +390,47 @@ mod tests {
         for (a, k) in &table {
             assert!(table.iter().all(|(b, l)| a == b || k[0].here(false) != l[0].here(false)), "{a:?}");
         }
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_settings() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let file = d.join("new/settings.toml");
+        let open = || Settings::at(Some(file.clone()));
+        let (mut one, mut two) = (open(), open());
+        let (a, b) = (Path::new("/p/a.mpsde"), Path::new("/p/b.mpsde"));
+        one.change(|s| s.add_recent(a)).unwrap();
+        one.change(|s| s.set_keys(Action::Run, "F6")).unwrap();
+        two.change(|s| s.add_recent(b)).unwrap();
+        two.change(|s| s.appearance = Appearance::Light).unwrap();
+        one.change(|s| s.set_keys(Action::Halt, "F7")).unwrap();
+        for s in [&one, &open()] {
+            assert_eq!((s.recent.as_slice(), s.appearance), (&[b.to_path_buf(), a.to_path_buf()][..], Appearance::Light));
+            assert_eq!((s.keys_text(Action::Run).as_str(), s.keys_text(Action::Halt).as_str()), ("F6", "F7"));
+        }
+        // back to the default in one window, and another change in the other one
+        one.change(|s| s.set_keys(Action::Run, Action::Run.default_keys())).unwrap();
+        two.change(|s| s.add_recent(a)).unwrap();
+        assert!(!open().shortcuts.contains_key("run") && open().recent == [a, b]);
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "no other file is left");
+
+        // deleted, or not readable any more: this window's settings are written, not empty ones
+        for broken in [None, Some("recent = [")] {
+            match broken {
+                None => std::fs::remove_file(&file).unwrap(),
+                Some(t) => std::fs::write(&file, t).unwrap(),
+            }
+            two.change(|_| {}).unwrap();
+            assert_eq!((open().recent, open().appearance), (vec![a.to_path_buf(), b.to_path_buf()], Appearance::Light));
+        }
+        // a link to a file kept elsewhere stays a link
+        let real = d.join("real.toml");
+        std::fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        two.change(|s| s.appearance = Appearance::Dark).unwrap();
+        assert!(file.is_symlink() && std::fs::read_to_string(&real).unwrap().contains("dark"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
