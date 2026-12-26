@@ -286,7 +286,11 @@ impl App {
             if ui.button("Disconnect").clicked() {
                 self.disconnect();
             }
-            if ui.button("Kill MDB").on_hover_text("Stop the MDB process at once (if it hangs)").clicked() {
+            let (kill, tip) = match self.is_icsp() {
+                true => ("Stop OPEN-ICSP at once", "End the session in the middle of what it does (if it hangs). A chip that is being written is then only partly written."),
+                false => ("Kill MDB", "Stop the MDB process at once (if it hangs)"),
+            };
+            if ui.button(kill).on_hover_text(tip).clicked() {
                 self.kill_mdb();
             }
         });
@@ -810,9 +814,13 @@ impl App {
             let leaving_sw = self.software_bps() && !self.cfg.software_breakpoints;
             let wanted = self.breakpoints.iter().filter(|b| b.enabled).count();
             let used = if leaving_sw { self.hw_bps.map_or(wanted, |n| wanted.min(n as usize)) } else { self.hw_in_use() };
-            const SKID: &str = "The chip halts after the breakpoint's instruction has run: on a function call you stop at the first line of that function.";
-            let (text, tip) = if self.software_bps() && !leaving_sw {
-                (format!("{used} software breakpoints, no limit"), format!("Each set or clear rewrites a flash page: slower, and it wears the flash. {SKID}"))
+            const MDB_SKID: &str = "The chip halts after the breakpoint's instruction has run: on a function call you stop at the first line of that function.";
+            let icsp = self.cfg.debugger == crate::project::DebugWith::OpenIcsp;
+            let skid = if icsp { "The program stops before the breakpoint's instruction runs." } else { MDB_SKID };
+            let (text, tip) = if self.software_bps() && !leaving_sw && icsp {
+                (format!("{used} breakpoints, no limit"), format!("One is in the chip, the others in flash. Flash is written only when the program runs on and one of those has changed. {skid}"))
+            } else if self.software_bps() && !leaving_sw {
+                (format!("{used} software breakpoints, no limit"), format!("Each set or clear rewrites a flash page: slower, and it wears the flash. {skid}"))
             } else {
                 if let Some(n) = self.hw_bps.filter(|n| (1..=32).contains(n)) {
                     widgets::meter(ui, used, n as usize);
@@ -825,7 +833,7 @@ impl App {
                     None if self.cfg.tool == "sim" => format!("{used} breakpoints, no limit in the simulator"),
                     None => format!("{used} of ? hardware breakpoints used"),
                 };
-                (text, format!("{split}{more}{SKID}"))
+                (text, format!("{split}{more}{skid}"))
             };
             ui.label(widgets::small(text)).on_hover_text(tip);
             let note = if leaving_sw {
@@ -1354,9 +1362,12 @@ impl App {
             if Btn::new("Clear").small().quiet().show(&mut ui).clicked() {
                 clear = true;
             }
-            ui.checkbox(&mut self.show_noise, widgets::small("JVM log lines"));
+            let icsp = self.cfg.debugger == crate::project::DebugWith::OpenIcsp;
+            if !icsp {
+                ui.checkbox(&mut self.show_noise, widgets::small("JVM log lines"));
+            }
             let w = ui.available_width();
-            let r = ui.add(widgets::mono_field(&mut self.console_input, "MDB command", w));
+            let r = ui.add(widgets::mono_field(&mut self.console_input, if icsp { "OPEN-ICSP command" } else { "MDB command" }, w));
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 self.console_command();
                 r.request_focus();
@@ -3148,7 +3159,7 @@ mod tests {
         b.click("1200");
         assert!(b.app.editing.is_none() && b.app.status.contains("Halt"), "{}", b.app.status);
         // stopped, with no MDB to answer: `shown_target` needs one, so the session is a `cat`
-        b.app.mdb = Some(crate::mdb::Session::start(Path::new("/bin/cat"), || {}).unwrap());
+        b.app.mdb = Some(crate::probe::Probe::Mdb(crate::mdb::Session::start(Path::new("/bin/cat"), || {}).unwrap()));
         b.app.target = Target::Halted;
         b.click("1200");
         assert_eq!(b.app.editing, Some(("/speed".into(), "1200".into())));

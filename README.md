@@ -7,6 +7,9 @@ MPSDE does not replace Microchip's debug engine: it drives **MDB** (`mdb.sh`), t
 debugger that ships with MPLAB X, and shows its state in a quick UI built for stepping through
 C, watching variables and reading registers. You can edit the code in it, or keep using your own editor.
 
+A project can use [OPEN-ICSP](https://github.com/MS3R5P/OPEN-ICSP), an open programmer and debugger box,
+instead of MDB. See [MDB or OPEN-ICSP](#mdb-or-open-icsp).
+
 One MDB process stays open for the whole session (starting its JVM and connecting to the debug
 probe is the slow part). MPSDE writes commands to MDB's stdin and parses its text replies. After
 every command it sends `echo MDBG<n>`; MDB prints `/*MDBG<n>*/` when the command is done, which
@@ -35,7 +38,7 @@ MPSDE picks the compiler from the chip name in the project (`pic = "PIC16F18877"
   them, `nm` and `readelf`. XC8 has neither: MPSDE then uses GNU binutils (`readelf`, `nm`) from
   your PATH, or XC32's if it is installed.
 - **Rust** (stable, edition 2024) to build MPSDE.
-- A debug probe MDB supports (PICkit 4/5, ICD 4/5, Snap, ...) or MDB's simulator.
+- A debug probe MDB supports (PICkit 4/5, ICD 4/5, Snap, ...), MDB's simulator, or an OPEN-ICSP box.
 
 **Close the MPLAB X IDE while you debug with MPSDE**: a probe works with one program at a time.
 
@@ -89,6 +92,7 @@ name = "my-board"
 pic = "dsPIC33CK256MP508"
 
 [tool]
+# debugger = "openicsp"  # use an OPEN-ICSP box; without this line MPSDE uses MDB
 hwtool = "pickit5"       # pickit5, pickit4, icd5, snap, sim, ... (anything MDB's Hwtool takes)
 power_target = false     # true: the probe powers the board
 voltage = 3.3            # volts, only used when power_target = true
@@ -169,7 +173,7 @@ Toolbar: the project menu (New, Open, Show folder), **Build**, **Program**, **De
 run controls: **Run** (it turns into **Halt** while the target runs), **Step over**, **Step into**,
 **Run to cursor**, **Reset**. At the right are the target and **Settings**: click **Connect** to
 connect; then the same place shows the target's state, with **Disconnect** and **Kill MDB** (ends a
-hung MDB at once) in its menu.
+hung MDB at once; **Stop OPEN-ICSP at once** with that box) in its menu.
 
 **Debug** builds (if there is a build command), connects if needed, programs and runs; each
 step starts only when the one before succeeded.
@@ -405,6 +409,30 @@ claude mcp add --scope user mpsde -- /path/to/mpsde mcp
 ```
 
 or copy the exact command from **Mods > Copy MCP setup command**. Details: [docs/MCP.md](docs/MCP.md).
+
+## MDB or OPEN-ICSP
+
+Choose it per project: **Settings > Project > Debug tool > Debugger**, *MDB (official)* or *OPEN-ICSP*.
+MDB is the default, and projects made before this choice keep using it. OPEN-ICSP is built into MPSDE
+(the Rust `openicsp` library), so nothing else has to be installed or started for it.
+
+| | MDB (official) | OPEN-ICSP |
+|---|---|---|
+| Probe | PICkit, ICD, Snap, simulator | the OPEN-ICSP box |
+| Program | the chips MDB supports | the PIC chips in OPEN-ICSP's list (about 1,900) |
+| Debug | the chips MDB supports | **PIC16F18877 only**, for now |
+| Powers the board | if the probe can | no |
+
+- Settings says whether the box is found and whether it can debug or only program your chip. **Debug** and
+  **Connect** are refused for a chip it can only program.
+- It writes HEX files: the `.hex` the compiler left beside the ELF, or one made from the ELF with the
+  compiler's `bin2hex`.
+- The PIC16F18877 has one hardware breakpoint. With software breakpoints on, the others go into flash.
+- **Step** finishes a delay or a loop that is all on one line at full speed. If the line never ends, press **Halt**.
+- MPLAB X is still needed for the device packs (register names), and the XC compiler to build.
+
+Only the PIC16F18877 has been tested on a real chip through MPSDE. OPEN-ICSP itself has tested most
+of the other chips only in simulation.
 
 ## How it works around MDB
 

@@ -61,6 +61,8 @@ pub struct Dwarf {
     globals: HashMap<String, Var>,
     // function -> its parameters and local variables
     locals: HashMap<String, HashMap<String, Var>>,
+    // first address, last or end address, name; sorted
+    functions: Vec<(u32, u32, String)>,
 }
 
 struct Die {
@@ -258,6 +260,10 @@ impl Dwarf {
                 "DW_TAG_subprogram" => {
                     let name = d.name().or_else(|| d.reference("DW_AT_specification").or(d.reference("DW_AT_abstract_origin")).and_then(|o| names.get(&o).cloned()));
                     if let Some(n) = name {
+                        if let (Some(low), Some(high)) = (d.number("DW_AT_low_pc"), d.number("DW_AT_high_pc")) {
+                            // DWARF 4 and later can give the length instead
+                            dw.functions.push((low as u32, if high < low { low + high } else { high } as u32, n.clone()));
+                        }
                         func.push((d.depth, n, d.place("DW_AT_frame_base")));
                     }
                 }
@@ -289,7 +295,15 @@ impl Dwarf {
                 _ => {}
             }
         }
+        dw.functions.sort();
         dw
+    }
+
+    // The function whose code is at this address.
+    pub fn function_at(&self, address: u32) -> Option<&str> {
+        let i = self.functions.partition_point(|f| f.0 <= address);
+        let (_, end, name) = self.functions.get(i.checked_sub(1)?)?;
+        (address <= *end).then_some(name.as_str())
     }
 
     fn strip(&self, mut id: TypeId) -> Option<&Ty> {

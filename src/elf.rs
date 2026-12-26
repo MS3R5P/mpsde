@@ -153,6 +153,16 @@ impl LineTable {
         Some((r.1.clone(), r.2))
     }
 
+    // For stepping: where each line starts, and a number that is the same for the same file and line.
+    pub fn starts(&self) -> std::collections::BTreeMap<u32, u64> {
+        let id = |f: &PathBuf, l: u32| {
+            let mut h = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&(f, l), &mut h);
+            std::hash::Hasher::finish(&h)
+        };
+        self.by_addr.iter().map(|(a, f, l)| (*a, id(f, *l))).collect()
+    }
+
     pub fn code_lines(&self, file: &Path) -> Option<&BTreeMap<u32, u32>> {
         self.by_file.get(file)
     }

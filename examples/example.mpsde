@@ -4,6 +4,7 @@ name = "my-board"
 pic = ""                      # your chip, e.g. "PIC16F18877", "PIC18F47Q10", "dsPIC33CK256MP508", "PIC32MX795F512L"
 
 [tool]
+# debugger = "openicsp"       # use an OPEN-ICSP box; without this line MPSDE uses MDB
 hwtool = "pickit5"            # pickit5, pickit4, icd5, snap, sim, ... (anything MDB's Hwtool takes)
 power_target = false          # true: the debug probe powers the board
 voltage = 3.3                 # volts, only used when power_target = true

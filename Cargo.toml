@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 eframe = "0.37.0"
+openicsp = { git = "https://github.com/MS3R5P/OPEN-ICSP", tag = "rust-v0.2.1", version = "0.2.1", default-features = false }
 portable-pty = "0.9"
 rfd = "0.18.0"
 rhai = "1.27.0"

@@ -117,9 +117,14 @@ pub fn sim(project: &Path) -> i32 {
             return 1;
         }
     };
+    cfg.debugger = crate::project::DebugWith::Mdb;
     cfg.tool = "sim".into();
-    let mut app = App::new(cfg, egui::Context::default());
-    println!("{} on the simulator  (MDB {})", app.cfg.device, path(&app.cfg.mdb));
+    println!("{} on the simulator  (MDB {})", cfg.device, path(&cfg.mdb));
+    walk(App::new(cfg, egui::Context::default()))
+}
+
+// A debug session from Debug to disconnect.
+fn walk(mut app: App) -> i32 {
     let fail = |app: &mut App, what: &str| {
         row("failed", format!("{what}: {}", app.status));
         let tail: Vec<&str> = app.console.iter().map(|(l, _)| l.as_str()).filter(|l| !l.trim().is_empty()).collect();
@@ -168,7 +173,8 @@ pub fn sim(project: &Path) -> i32 {
         ("100", 100.0, |e| e.bits.is_none() && e.size == 1),
     ];
     for (text, want, fits) in kinds {
-        let found = app.watches.iter().find_map(|w| {
+        // not a register: some of its bits may not exist
+        let found = app.watches.iter().filter(|w| !app.sfrs.iter().any(|r| r.name == w.expr)).find_map(|w| {
             let mut hit = None;
             if let Some(Ok(n)) = &w.value {
                 n.visit(&w.expr, &mut |p, n| {
@@ -247,6 +253,156 @@ pub fn sim(project: &Path) -> i32 {
     row("reset", app.stop.as_ref().map_or("halted at the reset vector".to_string(), |s| format!("PC 0x{:x}", s.address)));
     app.disconnect();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{BpState, Target, Where};
+    use crate::parse::Stop;
+
+    // With an OPEN-ICSP box and a PIC16F18877, which it ERASES. The project needs functions main,
+    // update(uint8_t step) and square(uint8_t x), called one from the other in a loop.
+    // MPSDE_ICSP_PROJECT=x.mpsde cargo test --release real_chip -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn open_icsp_debugs_a_real_chip() {
+        let project = std::env::var("MPSDE_ICSP_PROJECT").expect("MPSDE_ICSP_PROJECT");
+        let load = || {
+            let mut cfg = Config::load(Path::new(&project)).unwrap();
+            assert_eq!(cfg.debugger, crate::project::DebugWith::OpenIcsp);
+            cfg.software_breakpoints = true;
+            App::new(cfg, egui::Context::default())
+        };
+        assert_eq!(walk(load()), 0);
+
+        let mut app = load();
+        let func = |a: &App| a.frames.first().map(|f| f.text.split(" (").next().unwrap_or("").to_string()).unwrap_or_default();
+        let timed = |app: &mut App, what: &str, go: &dyn Fn(&mut App)| -> Stop {
+            app.stop = None;
+            let t = Instant::now();
+            go(app);
+            assert!(wait(app, 30, |a| a.stop.is_some() && a.target == Target::Halted), "{what}: {}", app.status);
+            let took = t.elapsed();
+            idle(app);
+            row(what, format!("{}  in {} ms, frames {}", stop_text(app), took.as_millis(), app.frames.iter().map(|f| f.text.split(" at ").next().unwrap_or("")).collect::<Vec<_>>().join(" < ")));
+            app.stop.clone().unwrap()
+        };
+        // three breakpoints on a chip that has one, all hit in the order of the calls
+        for f in ["main", "update", "square"] {
+            app.add_breakpoint(Where::Function(f.into()));
+        }
+        timed(&mut app, "debug", &|a| a.debug());
+        assert!(app.breakpoints.iter().all(|b| matches!(b.state, BpState::Set(_))));
+        assert_eq!(func(&app), "main");
+        for f in ["update", "square", "update", "square"] {
+            timed(&mut app, "run", &|a| a.run());
+            assert_eq!(func(&app), f);
+        }
+        let names: Vec<&str> = app.frames.iter().map(|f| f.text.split(" (").next().unwrap()).collect();
+        assert_eq!(names[..3], ["square", "update", "main"]);
+        // locals of every frame, with addresses
+        let (level, twice) = (7.0, 14.0);
+        let value = |a: &App, frame: usize, name: &str| a.locals[frame].iter().find(|n| n.name == name).and_then(|n| n.val.num());
+        assert_eq!((value(&app, 1, "step"), value(&app, 1, "twice")), (Some(level), Some(twice)));
+
+        // over a call with a breakpoint in it: stops there; without it: the next line
+        let ids: Vec<u64> = app.breakpoints.iter().map(|b| b.id).collect();
+        timed(&mut app, "run", &|a| a.run());
+        assert_eq!(func(&app), "update");
+        app.set_enabled(ids[2], false);
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            timed(&mut app, "step over", &|a| a.step_over());
+            lines.push(app.stop.as_ref().unwrap().line.unwrap());
+            assert!(matches!(func(&app).as_str(), "update" | "main"), "{}", func(&app));
+        }
+        assert!(lines.windows(2).all(|w| w[0] != w[1]), "{lines:?}");
+        app.set_enabled(ids[2], true);
+        timed(&mut app, "run", &|a| a.run());
+        // up to the call of square, and over it
+        while func(&app) == "update" {
+            timed(&mut app, "over into a bp", &|a| a.step_over());
+        }
+        assert_eq!(func(&app), "square", "a breakpoint in the function stops a step over it");
+        // r = 0; for (...); r += x; the loop is one line in XC8's ELF
+        let r: Vec<Option<f64>> = (0..4)
+            .map(|_| {
+                timed(&mut app, "through a loop", &|a| a.step_over());
+                value(&app, 0, "r")
+            })
+            .collect();
+        assert_eq!(r[1..], [Some(0.0), Some(0.0), Some(twice * twice)], "the whole loop has run");
+        app.set_enabled(ids[2], false);
+        app.set_enabled(ids[1], false);
+        app.set_enabled(ids[0], false);
+        // into both functions
+        let mut into = std::collections::HashSet::new();
+        for _ in 0..24 {
+            timed(&mut app, "step into", &|a| a.step());
+            into.insert(func(&app));
+        }
+        assert!(["main", "update", "square"].iter().all(|f| into.contains(*f)), "{into:?}");
+
+        // running: a breakpoint set and deleted on the way, live values, halt
+        app.run();
+        assert!(wait(&mut app, 5, |a| a.target == Target::Running));
+        app.stop = None;
+        app.set_enabled(ids[1], true);
+        assert!(wait(&mut app, 5, |a| a.stop.is_some()), "breakpoint set while running");
+        app.set_enabled(ids[1], false);
+        app.add_watch_live("counter".into(), true);
+        app.sample.on = true;
+        app.run();
+        let count = |a: &App| a.watches.iter().find(|w| w.expr == "counter").and_then(|w| w.value.as_ref()?.as_ref().ok()?.val.num());
+        assert!(wait(&mut app, 5, |a| a.target == Target::Running));
+        idle(&mut app);
+        let first = count(&app);
+        assert!(wait(&mut app, 5, |a| count(a).is_some() && count(a) != first), "live values");
+        app.sample.on = false;
+        idle(&mut app);
+        timed(&mut app, "halt", &|a| a.halt());
+
+        // with the chip's own breakpoint only
+        let mut cfg = app.cfg.clone();
+        cfg.software_breakpoints = false;
+        app.set_config(cfg);
+        app.set_enabled(ids[1], true);
+        timed(&mut app, "debug", &|a| a.debug());
+        assert_eq!(func(&app), "update");
+        for _ in 0..4 {
+            timed(&mut app, "over, 1 breakpoint", &|a| a.step_over());
+            assert!(matches!(func(&app).as_str(), "update" | "main"));
+        }
+        timed(&mut app, "run", &|a| a.run());
+        assert_eq!(func(&app), "update", "the breakpoint is back after the steps");
+        // Halt ends a step that never would
+        app.set_enabled(ids[1], false);
+        if let Some(s) = app.symbols.get("forever").map(|s| s.address) {
+            app.set_enabled(ids[0], false);
+            let stay = app.dwarf.resolve("stay").unwrap();
+            app.write_value(&crate::dwarf::Edit { addr: stay.0, size: 1, bits: None, kind: crate::dwarf::EditKind::Int { signed: false } }, "1");
+            idle(&mut app);
+            app.add_breakpoint(Where::Function("forever".into()));
+            timed(&mut app, "run", &|a| a.run());
+            assert_eq!(app.stop.as_ref().unwrap().address, s);
+            app.stop = None;
+            app.step_over();
+            assert!(!wait(&mut app, 1, |a| a.stop.is_some()), "an endless line");
+            timed(&mut app, "halt in a step", &|a| a.halt());
+            assert_eq!(func(&app), "forever");
+        }
+
+        // program to stay, then a new session right after
+        app.program();
+        assert!(wait(&mut app, 60, |a| a.chain.is_none() && !a.build.running));
+        row("program", &app.status);
+        assert!(app.status.starts_with("programmed"));
+        app.debug();
+        assert!(wait(&mut app, 60, |a| a.chain.is_none() && a.target != Target::Connecting), "{}", app.status);
+        app.kill_mdb();
+        assert_eq!(app.target, Target::Off);
+    }
 }
 
 fn stop_text(app: &App) -> String {

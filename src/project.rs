@@ -2,6 +2,7 @@
 // What it leaves out is found automatically: MDB, the compiler and the device pack.
 
 use crate::family::Family;
+use crate::icsp;
 use serde::{Deserialize, Serialize};
 use crate::device::{self, Breakpoints};
 use std::collections::BTreeMap;
@@ -32,9 +33,38 @@ pub struct ProjectFile {
     pub paths: Paths,
 }
 
+// What programs and debugs the chip.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum DebugWith {
+    // Microchip's, with its probes and simulator
+    #[default]
+    Mdb,
+    // the OPEN-ICSP box, without MDB
+    OpenIcsp,
+}
+
+impl DebugWith {
+    pub const ALL: [DebugWith; 2] = [DebugWith::Mdb, DebugWith::OpenIcsp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DebugWith::Mdb => "MDB (official)",
+            DebugWith::OpenIcsp => icsp::NAME,
+        }
+    }
+
+    fn is_mdb(&self) -> bool {
+        *self == DebugWith::Mdb
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Tool {
+    #[serde(skip_serializing_if = "DebugWith::is_mdb")]
+    pub debugger: DebugWith,
+    // MDB's probe; kept while OPEN-ICSP is chosen
     pub hwtool: String,
     pub power_target: bool,
     pub voltage: f64,
@@ -51,7 +81,7 @@ pub struct Tool {
 
 impl Default for Tool {
     fn default() -> Tool {
-        Tool { hwtool: "pickit5".into(), power_target: false, voltage: 3.3, software_breakpoints: false, complex_breakpoints: None, simple_breakpoints: None }
+        Tool { debugger: DebugWith::Mdb, hwtool: "pickit5".into(), power_target: false, voltage: 3.3, software_breakpoints: false, complex_breakpoints: None, simple_breakpoints: None }
     }
 }
 
@@ -222,6 +252,8 @@ pub struct Config {
     pub device: String,
     // from the chip name; None when it is empty or not a PIC MDB knows
     pub family: Option<Family>,
+    pub debugger: DebugWith,
+    // MDB's name of the probe, or OPEN-ICSP
     pub tool: String,
     pub power_target: bool,
     pub voltage: f64,
@@ -288,8 +320,10 @@ impl Config {
             name,
             device,
             family,
-            tool: file.tool.hwtool.trim().to_string(),
-            power_target: file.tool.power_target,
+            debugger: file.tool.debugger,
+            tool: if file.tool.debugger == DebugWith::OpenIcsp { icsp::NAME.into() } else { file.tool.hwtool.trim().to_string() },
+            // the box does not power the target
+            power_target: file.tool.power_target && file.tool.debugger == DebugWith::Mdb,
             voltage: file.tool.voltage,
             software_breakpoints: file.tool.software_breakpoints,
             elf: if file.build.elf.is_empty() { PathBuf::new() } else { abs(&file.build.elf) },
@@ -371,6 +405,9 @@ impl Config {
     // The device's EDC file: <pack>/edc/<DEVICE>.PIC
     // The chip's breakpoints with this tool, when Microchip's files tell.
     pub fn breakpoints(&self) -> Option<Breakpoints> {
+        if self.debugger == DebugWith::OpenIcsp {
+            return icsp::can_debug(&self.device).then_some(icsp::BREAKPOINTS);
+        }
         let table = self.mdb.as_deref().and_then(|m| device::breakpoints(m, &self.device, &self.tool));
         // the device file lists all of them only for 8-bit chips
         let listed = || device::hw_breakpoints(&self.edc_path()?).filter(|_| self.family == Some(Family::Pic8));

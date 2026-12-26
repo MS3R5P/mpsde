@@ -4,13 +4,15 @@ use crate::egui;
 use crate::cond;
 use crate::files;
 use crate::git::{self, Git};
-use crate::project::{Config, VOLTAGE_RANGE};
+use crate::project::{Config, DebugWith, VOLTAGE_RANGE};
 use crate::settings::Action;
 use crate::device::{self, Breakpoints, Sfr};
 use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, Place, TypeId};
 use crate::elf::{LineTable, Symbols};
 use crate::family::Family;
 use crate::mdb::{LineKind, Out, Session};
+use crate::probe::Probe;
+use crate::icsp;
 use crate::parse::{self, Event, Frame, Stop};
 use crate::mods::{self, Mods, Sample};
 use crate::source::{self, SourceView};
@@ -38,6 +40,8 @@ pub enum Tag {
     // the core registers, then the stack around the top frame's locals (from this address)
     CoreRegs,
     Stack(u32),
+    // locals with a fixed address: frame, name, address, type
+    Locals(Vec<(usize, String, u32, TypeId)>),
     Watch(u64),
     // a watch read straight from memory: id, its address and type, first address read
     WatchMem(u64, u32, TypeId, u32),
@@ -225,7 +229,8 @@ pub enum BottomTab {
 
 pub struct App {
     pub cfg: Config,
-    pub mdb: Option<Session<Tag>>,
+    // MDB or the OPEN-ICSP box
+    pub mdb: Option<Probe<Tag>>,
     pub target: Target,
     pub busy: Option<String>,
     pub stop: Option<Stop>,
@@ -593,13 +598,27 @@ impl App {
             Ok(t) => self.lines = t,
             Err(e) => self.status = format!("readelf: {e}"),
         }
+        self.tell_lines();
     }
 
     pub fn elf_time(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(&self.cfg.elf).and_then(|m| m.modified()).ok()
     }
 
-    // ---- MDB plumbing
+    // OPEN-ICSP steps by the ELF's lines; MDB reads the ELF itself.
+    fn tell_lines(&self) {
+        if let Some(s) = self.mdb.as_ref().and_then(Probe::icsp) {
+            s.set_lines(self.lines.starts());
+        }
+    }
+
+    // ---- MDB plumbing. The OPEN-ICSP box takes the same commands (icsp.rs).
+
+    // Why this chip cannot be debugged with what the project uses.
+    pub fn no_debug(&self) -> Option<String> {
+        let icsp = self.cfg.debugger == DebugWith::OpenIcsp && !self.cfg.device.is_empty();
+        (icsp && !icsp::can_debug(&self.cfg.device)).then(|| format!("{} can only program the {}, not debug it: use Program, or choose MDB in Settings > Project", icsp::NAME, self.cfg.device))
+    }
 
     fn send(&self, cmd: impl Into<String>, tag: Tag) {
         if let Some(m) = &self.mdb {
@@ -621,6 +640,10 @@ impl App {
     // What a session starts with. MDB reads these when the tool connects, not later.
     fn setup_commands(&self) -> Vec<String> {
         let mut v = vec![format!("Device {}", self.cfg.device)];
+        if self.cfg.debugger == DebugWith::OpenIcsp {
+            v.push(format!("set debugoptions.useswbreakpoints {}", self.cfg.software_breakpoints));
+            return v;
+        }
         // Power is always set explicitly, so the tool never keeps a setting from an earlier session.
         if self.cfg.power_target {
             v.push(format!("set voltagevalue {}", self.cfg.voltage));
@@ -646,20 +669,36 @@ impl App {
             self.status = "set the PIC in Settings > Project".into();
             return;
         }
-        let Some(mdb) = self.cfg.mdb.clone() else {
+        let icsp = self.cfg.debugger == DebugWith::OpenIcsp;
+        if let Some(why) = self.no_debug().filter(|_| !programmer) {
+            self.status = why;
+            return;
+        }
+        if let Some(why) = icsp::unsupported(&self.cfg.device).filter(|_| icsp) {
+            self.status = format!("{}: {why}", icsp::NAME);
+            return;
+        }
+        if !icsp && self.cfg.mdb.is_none() {
             self.status = "MDB not found: install MPLAB X or set paths.mdb in the project".into();
             return;
-        };
+        }
         if self.cfg.power_target && !VOLTAGE_RANGE.contains(&self.cfg.voltage) {
             self.status = format!("target voltage {} V is outside {:?} V", self.cfg.voltage, VOLTAGE_RANGE);
             return;
         }
         let ctx = self.ctx.clone();
-        match Session::start(&mdb, move || ctx.request_repaint()) {
-            Ok(s) => self.mdb = Some(s),
-            Err(e) => {
-                self.status = format!("cannot start MDB: {e}");
-                return;
+        let wake = move || ctx.request_repaint();
+        match &self.cfg.mdb {
+            Some(mdb) if !icsp => match Session::start(mdb, wake) {
+                Ok(s) => self.mdb = Some(Probe::Mdb(s)),
+                Err(e) => {
+                    self.status = format!("cannot start MDB: {e}");
+                    return;
+                }
+            },
+            _ => {
+                self.mdb = Some(Probe::Icsp(icsp::Session::start(&self.cfg.device, self.cfg.compiler(), wake)));
+                self.tell_lines();
             }
         }
         self.target = Target::Connecting;
@@ -673,6 +712,10 @@ impl App {
         self.session_tool = self.cfg.tool.clone();
         for cmd in self.setup.clone() {
             self.send(cmd, Tag::Setup);
+        }
+        if icsp {
+            self.send("Connect", Tag::Connected);
+            return;
         }
         if programmer {
             // else MDB leaves the chip in reset after programming, and the firmware never starts
@@ -708,7 +751,7 @@ impl App {
     pub fn poll(&mut self) {
         let mut outs = Vec::new();
         if let Some(m) = &self.mdb {
-            while let Ok(o) = m.from_worker.try_recv() {
+            while let Ok(o) = m.replies().try_recv() {
                 outs.push(o);
             }
         }
@@ -739,10 +782,10 @@ impl App {
                 }
             }
             Out::Busy(b) => self.busy = b,
-            Out::Exited => {
+            Out::Exited(why) => {
                 self.mdb = None;
                 self.after_exit();
-                self.status = "MDB exited".into();
+                self.status = why;
             }
             Out::Event(Event::Running) => {
                 self.target = Target::Running;
@@ -780,11 +823,13 @@ impl App {
                         !l.contains("....") && (l.contains("failed") || l.contains("unable") || l.contains("error") || l.contains("not found") || l.contains("device must be set") || l.contains("invalid device id"))
                     });
                 if failed {
-                    self.status = format!("{cmd} failed, see the console");
+                    let why = lines.iter().find(|l| self.is_icsp() && l.starts_with("Connection failed"));
+                    self.status = why.cloned().unwrap_or_else(|| format!("{cmd} failed, see the console"));
                     self.kill_mdb();
                 } else if self.chain == Some(Chain::FlashConnect) {
                     self.chain = Some(Chain::Flash);
-                    self.send(format!("Program {}", self.cfg.image().display()), Tag::Flashed);
+                    let cmd = if self.is_icsp() { "Flash" } else { "Program" };
+                    self.send(format!("{cmd} {}", self.cfg.image().display()), Tag::Flashed);
                 } else {
                     self.target = Target::Halted;
                     self.status = format!("connected to {}", self.cfg.tool);
@@ -809,7 +854,7 @@ impl App {
                     }
                 } else {
                     self.chain = None;
-                    self.status = "programming failed, see the console".into();
+                    self.status = program_failed(lines);
                 }
             }
             Tag::Flashed => {
@@ -820,12 +865,16 @@ impl App {
                     let what = image.file_name().filter(|_| image != self.cfg.elf).map_or(String::new(), |n| format!(" {}", n.to_string_lossy()));
                     format!("programmed{what}: the firmware stays on the chip and runs without {}", self.cfg.tool)
                 } else {
-                    "programming failed, see the console".into()
+                    program_failed(lines)
                 };
             }
             Tag::Reset => self.send("Print /x PC", Tag::Pc),
             Tag::Pc => match parse::parse_print(lines).ok().and_then(|v| parse::parse_hex(&v)) {
-                Some(pc) => self.on_stop(Stop { address: pc, file: None, line: None }),
+                Some(pc) => {
+                    self.on_stop(Stop { address: pc, file: None, line: None });
+                    // on_stop takes a stop at 0 for a reset nobody asked for
+                    self.status = "reset".into();
+                }
                 // MDB has no PC symbol for PIC32: the chip waits at its reset vector, which has no
                 // source line
                 None => {
@@ -834,6 +883,17 @@ impl App {
                 }
             },
             Tag::BreakSet(id) => self.on_break_set(id, lines),
+            Tag::Backtrace if self.is_icsp() => self.on_addresses(&icsp::parse_backtrace(lines)),
+            Tag::Locals(vars) => {
+                let mut locals = vec![Vec::new(); self.frames.len()];
+                for ((frame, name, addr, ty), line) in vars.into_iter().zip(lines) {
+                    let bytes: Option<Vec<u8>> = line.split_whitespace().map(|b| u8::from_str_radix(b, 16).ok()).collect();
+                    if let (Some(b), Some(f)) = (bytes, locals.get_mut(frame)) {
+                        f.push(self.dwarf.decode(&name, ty, &b, addr));
+                    }
+                }
+                self.show_locals(locals);
+            }
             Tag::Backtrace => {
                 self.frames = parse::parse_backtrace(lines);
                 self.build_locals();
@@ -1347,7 +1407,7 @@ impl App {
 
     pub fn halt(&mut self) {
         if let Some(m) = &self.mdb {
-            m.urgent("Halt", true);
+            m.halt(true);
         }
     }
 
@@ -1385,6 +1445,10 @@ impl App {
 
     pub fn debug_with(&mut self, clean: bool) {
         if self.chain.is_some() || self.build.running || clean && !self.can_clean() {
+            return;
+        }
+        if let Some(why) = self.no_debug() {
+            self.status = why;
             return;
         }
         if self.cfg.build_command.is_empty() {
@@ -1789,15 +1853,40 @@ impl App {
         self.mods.dirty = true;
     }
 
+    pub fn is_icsp(&self) -> bool {
+        self.mdb.as_ref().is_some_and(|m| m.icsp().is_some())
+    }
+
+    // The call stack from OPEN-ICSP: addresses, the ELF knows what is there. XC8 gives every local
+    // a fixed address, so they are read from memory.
+    fn on_addresses(&mut self, at: &[u32]) {
+        let mut vars = Vec::new();
+        self.frames.clear();
+        for (i, a) in at.iter().enumerate() {
+            // a return address is the instruction after the call
+            let a = if i == 0 { *a } else { a.saturating_sub(1) };
+            let func = self.dwarf.function_at(a);
+            let place = func.and_then(|_| self.lines.location(a));
+            for (name, ty) in func.map(|f| self.dwarf.locals_of(f)).unwrap_or_default() {
+                if let Some(addr) = self.dwarf.variable(func, name).and_then(|v| v.address) {
+                    vars.push((i, name.to_string(), addr, ty));
+                }
+            }
+            let (file, line) = place.map_or((None, None), |(f, l)| (Some(f.to_string_lossy().into_owned()), Some(l)));
+            let at = file.as_ref().zip(line).map_or(String::new(), |(f, l)| format!(" at {f}:{l}"));
+            self.frames.push(Frame { text: format!("{} (){at}", func.map_or(format!("0x{a:x}"), String::from)), file, line, locals: Vec::new() });
+        }
+        if vars.is_empty() {
+            self.show_locals(vec![Vec::new(); at.len()]);
+        } else {
+            let list: Vec<String> = vars.iter().map(|(.., a, ty)| format!("0x{a:x},{}", self.dwarf.size_of(*ty).clamp(1, MAX_WATCH_BYTES))).collect();
+            self.send_quiet(format!("read {}", list.join(" ")), Tag::Locals(vars));
+        }
+    }
+
     // Locals as trees: MDB's values with the names from the function's types.
     fn build_locals(&mut self) {
-        let mut old = HashMap::new();
-        for (i, f) in self.locals.iter().enumerate() {
-            for n in f {
-                n.flatten(&format!("#{i}"), &mut old);
-            }
-        }
-        self.locals = self
+        let locals = self
             .frames
             .iter()
             .map(|f| {
@@ -1811,6 +1900,17 @@ impl App {
                     .collect()
             })
             .collect();
+        self.show_locals(locals);
+    }
+
+    fn show_locals(&mut self, locals: Vec<Vec<Node>>) {
+        let mut old = HashMap::new();
+        for (i, f) in self.locals.iter().enumerate() {
+            for n in f {
+                n.flatten(&format!("#{i}"), &mut old);
+            }
+        }
+        self.locals = locals;
         let mut new = HashMap::new();
         for (i, f) in self.locals.iter().enumerate() {
             for n in f {
@@ -2093,7 +2193,7 @@ impl App {
             self.sample.last = Instant::now();
             self.sample.active = Some(Instant::now());
             if let Some(m) = &self.mdb {
-                m.urgent("Halt", false);
+                m.halt(false);
             }
         }
     }
@@ -2290,6 +2390,12 @@ fn changed_paths(old: &Node, new: &Node, prefix: &str) -> HashSet<String> {
     old.flatten(prefix, &mut a);
     new.flatten(prefix, &mut b);
     b.into_iter().filter(|(k, v)| a.get(k).is_some_and(|o| o != v)).map(|(k, _)| k).collect()
+}
+
+// The reason, when the tool gives one in a line of its own (OPEN-ICSP does).
+fn program_failed(lines: &[String]) -> String {
+    let why = lines.iter().find_map(|l| l.strip_prefix("Program failed: "));
+    why.map_or("programming failed, see the console".into(), |w| format!("programming failed: {w}"))
 }
 
 fn first_word(lines: &[String]) -> u32 {
@@ -2650,6 +2756,38 @@ done
         f.app.cfg.file.build.clean = None;
         f.app.debug_with(true);
         assert!(!f.app.can_clean() && f.app.chain.is_none() && !f.app.build.running);
+    }
+
+    #[test]
+    fn open_icsp_is_a_choice_in_the_project() {
+        let mut f = Fake::new("icsp", 1);
+        let path = f.dir.join("t.mpsde");
+        // MDB unless the project says otherwise, and then nothing about it is in the file
+        assert_eq!((f.app.cfg.debugger, f.app.cfg.tool.as_str()), (DebugWith::Mdb, "pickit5"));
+        let mut file = f.app.cfg.file.clone();
+        file.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("debugger"));
+        file.tool.debugger = DebugWith::OpenIcsp;
+        (file.tool.power_target, file.tool.hwtool) = (true, "snap".into());
+        file.save(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("debugger = \"openicsp\""));
+        // a running MDB session needs a new one; the box never powers the target
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!((cfg.tool.as_str(), cfg.power_target, cfg.file.tool.hwtool.as_str()), ("OPEN-ICSP", false, "snap"));
+        f.app.set_config(cfg);
+        assert!(f.app.session_outdated() && !f.app.is_icsp());
+        assert_eq!((f.app.hw_bps, f.app.sw_support), (Some(1), Some(true)));
+        f.app.disconnect();
+        assert_eq!(f.app.setup_commands(), ["Device PIC16F18877", "set debugoptions.useswbreakpoints false"]);
+        // a chip it can program but not debug: Debug says so and starts nothing
+        f.app.cfg.device = "PIC18F47Q10".into();
+        f.app.cfg.build_command = "touch built".into();
+        f.app.debug();
+        assert!(f.app.status.contains("not debug it") && f.app.chain.is_none() && f.app.mdb.is_none(), "{}", f.app.status);
+        f.app.connect();
+        assert!(f.app.mdb.is_none() && f.app.can_program() && !f.dir.join("built").exists());
     }
 
     #[test]

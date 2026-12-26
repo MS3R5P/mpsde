@@ -4,7 +4,7 @@ use crate::dialog;
 use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use crate::gui::{Gui, short_home};
 use crate::icons::{self, Icon};
-use crate::project::{self, Build, Config, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
+use crate::project::{self, Build, Config, DebugWith, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
 use crate::settings::{self, Action, Stroke};
 use crate::theme::{self, Appearance};
 use crate::widgets::{self, Btn, Tab as PageTab};
@@ -311,6 +311,7 @@ impl Gui {
 
 fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String)) {
     let c = theme::c();
+    let icsp = draft.tool.debugger == DebugWith::OpenIcsp;
     section(ui, "Device", false);
     row(ui, "Name", |ui| {
         ui.add(widgets::field(&mut draft.name, &cfg.name, 260.0));
@@ -333,39 +334,65 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
     });
 
     section(ui, "Debug tool", true);
-    row(ui, "Tool", |ui| {
-        egui::ComboBox::from_id_salt("hwtool").width(160.0).icon(|ui, r, _, _| {
-            icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), Icon::ChevronDown, theme::c().tx2);
-        }).selected_text(RichText::new(&draft.tool.hwtool).font(theme::mono(12.0))).show_ui(ui, |ui| {
-            for t in TOOLS {
-                ui.selectable_value(&mut draft.tool.hwtool, t.to_string(), RichText::new(t).font(theme::mono(12.0)));
+    row(ui, "Debugger", |ui| {
+        combo("debugger").selected_text(draft.tool.debugger.label()).show_ui(ui, |ui| {
+            for d in DebugWith::ALL {
+                ui.selectable_value(&mut draft.tool.debugger, d, d.label());
             }
         });
+        if icsp {
+            box_state(ui);
+        }
     });
-    row(ui, "Power", |ui| {
-        ui.checkbox(&mut draft.tool.power_target, "The tool powers the target at");
-        ui.add_enabled(draft.tool.power_target, egui::DragValue::new(&mut draft.tool.voltage).range(VOLTAGE_RANGE).speed(0.05).fixed_decimals(2).suffix(" V"));
-    });
-    if draft.tool.power_target {
-        row(ui, "", |ui| {
-            widgets::warning(ui, "Only for a board without a supply of its own. Leave it off when the board is powered.");
+    if icsp {
+        let pic = draft.pic.trim();
+        if let Some(why) = crate::icsp::unsupported(pic).filter(|_| !pic.is_empty()) {
+            row(ui, "", |ui| {
+                widgets::warning(ui, &why);
+            });
+        } else if !pic.is_empty() && !crate::icsp::can_debug(pic) {
+            row(ui, "", |ui| {
+                widgets::warning(ui, "OPEN-ICSP can program this chip, but not debug it. For Debug, choose MDB.");
+            });
+        }
+    } else {
+        row(ui, "Tool", |ui| {
+            combo("hwtool").selected_text(RichText::new(&draft.tool.hwtool).font(theme::mono(12.0))).show_ui(ui, |ui| {
+                for t in TOOLS {
+                    ui.selectable_value(&mut draft.tool.hwtool, t.to_string(), RichText::new(t).font(theme::mono(12.0)));
+                }
+            });
         });
+        row(ui, "Power", |ui| {
+            ui.checkbox(&mut draft.tool.power_target, "The tool powers the target at");
+            ui.add_enabled(draft.tool.power_target, egui::DragValue::new(&mut draft.tool.voltage).range(VOLTAGE_RANGE).speed(0.05).fixed_decimals(2).suffix(" V"));
+        });
+        if draft.tool.power_target {
+            row(ui, "", |ui| {
+                widgets::warning(ui, "Only for a board without a supply of its own. Leave it off when the board is powered.");
+            });
+        }
     }
     let mut support = None;
     row(ui, "Breakpoints", |ui| {
         // filled in from Microchip's files; the fields are for what those do not cover
-        let known = if draft.pic == cfg.file.pic && draft.tool.hwtool == cfg.file.tool.hwtool {
+        let known = if icsp {
+            crate::icsp::can_debug(draft.pic.trim()).then_some(crate::icsp::BREAKPOINTS)
+        } else if draft.pic == cfg.file.pic && draft.tool.debugger == cfg.file.tool.debugger && draft.tool.hwtool == cfg.file.tool.hwtool {
             cfg.breakpoints()
         } else {
             cfg.mdb.as_deref().and_then(|m| crate::device::breakpoints(m, draft.pic.trim(), draft.tool.hwtool.trim()))
         };
         support = known.and_then(|b| b.software);
         match known {
-            _ if draft.tool.hwtool == "sim" => {
+            None if icsp => {
+                ui.label(RichText::new("Not for this chip").color(c.tx2));
+            }
+            _ if draft.tool.hwtool == "sim" && !icsp => {
                 ui.label(RichText::new("No limit in the simulator").color(c.tx2));
             }
             Some(b) if b.total() > 0 => {
-                ui.label(format!("{} hardware", b.text())).on_hover_text("From Microchip's files for this chip and debug tool.");
+                ui.label(format!("{} hardware", b.text())).on_hover_text(if icsp { "The chip has one. More go into flash, with software breakpoints." } else { "From Microchip's files for this chip and debug tool." });
             }
             _ => {
                 ui.label(RichText::new("Complex").color(c.tx2));
@@ -435,38 +462,40 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
     row(ui, "Source root", |ui| path_field(ui, "source-root", &mut draft.build.source_root, &cfg.dir, true));
     hint(ui, "The source root is the folder the compiler ran in. The Files list shows it.");
 
-    section(ui, "More MDB options", true);
-    let mut remove = None;
-    for (k, v) in &mut draft.mdb_options {
+    if !icsp {
+        section(ui, "More MDB options", true);
+        let mut remove = None;
+        for (k, v) in &mut draft.mdb_options {
+            option_row(ui, |ui| {
+                if Btn::new("Remove").small().quiet().width(76.0).show(ui).clicked() {
+                    remove = Some(k.clone());
+                }
+                ui.add(widgets::mono_field(v, "", 148.0));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(k).font(theme::mono(12.0))));
+            });
+        }
+        if let Some(k) = remove {
+            draft.mdb_options.remove(&k);
+        }
         option_row(ui, |ui| {
-            if Btn::new("Remove").small().quiet().width(76.0).show(ui).clicked() {
-                remove = Some(k.clone());
+            let (k, v) = new_option;
+            let key = k.trim().to_string();
+            let own = project::OWN_OPTIONS.contains(&key.as_str());
+            let mut r = Btn::new("Add").small().line().width(76.0).enabled(!key.is_empty() && !own).show(ui);
+            if own {
+                r = r.on_hover_text("Power, voltage and breakpoints are set above");
             }
-            ui.add(widgets::mono_field(v, "", 148.0));
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(k).font(theme::mono(12.0))));
+            ui.add(widgets::mono_field(v, "Med", 148.0));
+            let w = ui.available_width();
+            ui.add(widgets::mono_field(k, "programoptions.pgmspeed", w));
+            if r.clicked() {
+                draft.mdb_options.insert(key, v.trim().to_string());
+                k.clear();
+                v.clear();
+            }
         });
+        hint(ui, "Sent as `set <option> <value>` before connecting. MDB does not check option names, so a typo is ignored silently.");
     }
-    if let Some(k) = remove {
-        draft.mdb_options.remove(&k);
-    }
-    option_row(ui, |ui| {
-        let (k, v) = new_option;
-        let key = k.trim().to_string();
-        let own = project::OWN_OPTIONS.contains(&key.as_str());
-        let mut r = Btn::new("Add").small().line().width(76.0).enabled(!key.is_empty() && !own).show(ui);
-        if own {
-            r = r.on_hover_text("Power, voltage and breakpoints are set above");
-        }
-        ui.add(widgets::mono_field(v, "Med", 148.0));
-        let w = ui.available_width();
-        ui.add(widgets::mono_field(k, "programoptions.pgmspeed", w));
-        if r.clicked() {
-            draft.mdb_options.insert(key, v.trim().to_string());
-            k.clear();
-            v.clear();
-        }
-    });
-    hint(ui, "Sent as `set <option> <value>` before connecting. MDB does not check option names, so a typo is ignored silently.");
 
     ui.add_space(10.0);
     widgets::hline(ui);
@@ -487,7 +516,7 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         }
     });
     let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
-    let missing = [("MDB", cfg.mdb.is_none()), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
+    let missing = [("MDB", cfg.mdb.is_none() && cfg.debugger == DebugWith::Mdb), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
     let missing: Vec<&str> = missing.into_iter().filter(|(_, m)| *m).map(|(n, _)| n).collect();
     let note = if missing.is_empty() { "All found".to_string() } else { format!("Not found: {}", missing.join(", ")) };
     fold(ui, "Paths", &note, |ui| {
@@ -501,6 +530,38 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
         opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
         opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
     });
+}
+
+// Is an OPEN-ICSP box on USB? Asked once a second while the page is open.
+fn box_state(ui: &mut Ui) {
+    let id = egui::Id::unique("icsp-ports");
+    let now = std::time::Instant::now();
+    let known = ui.data(|m| m.get_temp::<(std::time::Instant, Vec<String>)>(id));
+    let ports = match known {
+        Some((at, p)) if now.duration_since(at).as_secs() < 1 => p,
+        _ => {
+            let p = openicsp::link::ports();
+            ui.data_mut(|m| m.insert_temp(id, (now, p.clone())));
+            p
+        }
+    };
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    match ports.first() {
+        Some(p) => {
+            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::paint(ui.painter(), r, Icon::Check, theme::c().run);
+            ui.label(widgets::small("Box found")).on_hover_text(p);
+        }
+        None => {
+            widgets::warning(ui, "No OPEN-ICSP box on USB");
+        }
+    }
+}
+
+fn combo(id: &str) -> egui::ComboBox<'_> {
+    egui::ComboBox::from_id_salt(id).width(160.0).icon(|ui, r, _, _| {
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), Icon::ChevronDown, theme::c().tx2);
+    })
 }
 
 fn title(ui: &mut Ui, text: &str) {
