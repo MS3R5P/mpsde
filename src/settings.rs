@@ -136,14 +136,46 @@ pub struct Settings {
 }
 
 // MPSDE's own folder: ~/Library/Application Support/mpsde on macOS,
-// $XDG_CONFIG_HOME/mpsde (default ~/.config/mpsde) elsewhere.
+// $XDG_CONFIG_HOME/mpsde (default ~/.config/mpsde) elsewhere. None in tests: they must not touch
+// what the user has there.
 pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
     if cfg!(target_os = "macos") {
         return Some(home?.join("Library/Application Support/mpsde"));
     }
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| Some(home?.join(".config")))?;
     Some(base.join("mpsde"))
+}
+
+// Write a file whole or not at all: a crash halfway leaves the one before, and another window never
+// reads half of it. `mode` is there from the start, so a private file is never open to others.
+// `flush` waits until the disk has it, for when the power fails: too slow for something written
+// between two key presses.
+pub fn write_whole(file: &Path, bytes: &[u8], mode: u32, flush: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    // a link stays one
+    let file = &file.canonicalize().unwrap_or(file.to_path_buf());
+    let part = file.with_extension(format!("{}.part", std::process::id()));
+    // left over from a crash
+    let _ = std::fs::remove_file(&part);
+    let write = || {
+        let mut f = std::fs::File::options().write(true).create_new(true).mode(mode).open(&part)?;
+        f.write_all(bytes)?;
+        if flush {
+            f.sync_all()?;
+        }
+        std::fs::rename(&part, file)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
 }
 
 impl Settings {

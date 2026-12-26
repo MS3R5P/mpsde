@@ -3,13 +3,13 @@
 // was typed or read is never quoted back.
 
 use crate::project::Paths;
+use crate::settings::write_whole;
 use crate::workspace::{Stamp, disk_stamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Write;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -151,8 +151,7 @@ pub struct Servers {
 
 impl Servers {
     pub fn load() -> Servers {
-        let dir = if cfg!(test) { None } else { crate::settings::config_dir() };
-        Servers::at(dir.map(|d| d.join("servers.toml")))
+        Servers::at(crate::settings::config_dir().map(|d| d.join("servers.toml")))
     }
 
     fn at(file: Option<PathBuf>) -> Servers {
@@ -235,26 +234,11 @@ fn read(file: &Path) -> Result<Vec<Server>, String> {
     })
 }
 
-// Whole or not at all, and never readable by others, not even for a moment.
+// Never readable by others, not even for a moment.
 fn write(file: &Path, list: &[Server]) -> Result<(), String> {
     let text = toml::to_string_pretty(&File { server: list.to_vec() }).map_err(|_| "a value cannot be written")?;
-    let part = file.with_extension(format!("{}.part", std::process::id()));
-    let save = || -> std::io::Result<()> {
-        if let Some(d) = file.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        // left over from a crash
-        let _ = std::fs::remove_file(&part);
-        let mut f = std::fs::File::options().write(true).create_new(true).mode(0o600).open(&part)?;
-        f.write_all(b"# The servers MPSDE knows, with your access tokens (PATs). Do not share this file.\n\n")?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&part, file)
-    };
-    save().map_err(|e| {
-        let _ = std::fs::remove_file(&part);
-        e.to_string()
-    })
+    let text = format!("# The servers MPSDE knows, with your access tokens (PATs). Do not share this file.\n\n{text}");
+    write_whole(file, text.as_bytes(), 0o600, true).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

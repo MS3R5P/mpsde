@@ -4,6 +4,7 @@
 // MPSDE's settings folder, so that quitting or a crash does not lose them.
 
 use crate::syntax::{self, Span};
+use crate::unsaved::{self, Slot};
 use crate::workspace::{Stamp, Workspace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -126,8 +127,9 @@ pub struct SourceView {
     pub opened: Vec<PathBuf>,
     // other files with unsaved changes
     others: BTreeMap<PathBuf, Buffer>,
-    // where the copy of unsaved changes goes
+    // where the copy of unsaved changes goes, and the lock that says it is this window's
     backup: Option<PathBuf>,
+    slot: Option<Slot>,
     edited: Option<Instant>,
     checked: Instant,
 }
@@ -155,6 +157,7 @@ impl Default for SourceView {
             opened: Vec::new(),
             others: BTreeMap::new(),
             backup: None,
+            slot: None,
             edited: None,
             checked: Instant::now(),
         }
@@ -346,12 +349,66 @@ impl SourceView {
 
     // ---- the copy of unsaved changes
 
+    // Take back what windows that are gone left of this project in `dir`, and keep a copy of our own
+    // there from now on. The copies of windows that are still open are left alone.
+    pub fn restore_left(&mut self, dir: &Path, project: &str) -> Result<Restored, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut left = Vec::new();
+        for s in unsaved::left_over(dir, project)? {
+            match read_copy(&s.file) {
+                Ok(c) => left.push((s, c)),
+                // it stays: it may be from a newer MPSDE
+                Err(e) => eprintln!("copy of unsaved changes: {}: {e}", s.file.display()),
+            }
+        }
+        // the last written one goes on as ours, so that its texts are the ones in the editor
+        let own = if left.first().is_some_and(|(s, _)| s.can_stay()) { left.remove(0).0 } else { unsaved::free(dir, project)? };
+        let mut out = Restored { back: self.restore(own.file.clone()), other: Vec::new() };
+        self.slot = Some(own);
+        let mut rest = Vec::new();
+        for (s, c) in left {
+            let all = c.len();
+            let (n, other) = self.take_back(c);
+            out.back += n;
+            out.other.extend(other.keys().cloned());
+            rest.push((s, all, other));
+        }
+        out.other.sort();
+        out.other.dedup();
+        // first into our copy, and only then out of the others: a crash in between loses nothing
+        self.write_copy().map_err(|e| e.to_string())?;
+        for (s, all, other) in rest {
+            let written = s.written();
+            let r = match other.len() {
+                0 => std::fs::remove_file(&s.file),
+                n if n == all => Ok(()),
+                // it keeps its age, which says whose texts are the newer ones
+                _ => write_json(&s.file, &other).and_then(|_| std::fs::File::options().write(true).open(&s.file)?.set_modified(written)),
+            };
+            r.map_err(|e| format!("{}: {e}", s.file.display()))?;
+        }
+        Ok(out)
+    }
+
     // Use `file` for the copy, and take back what an earlier session left in it.
     pub fn restore(&mut self, file: PathBuf) -> usize {
-        let kept: BTreeMap<PathBuf, Buffer> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let kept = read_copy(&file).unwrap_or_default();
         self.backup = Some(file);
+        self.take_back(kept).0
+    }
+
+    // How many files have unsaved changes again, and those that have other ones here already.
+    fn take_back(&mut self, kept: Copies) -> (usize, Copies) {
         let mut n = 0;
+        let mut other = Copies::new();
         for (p, mut b) in kept {
+            let here = if self.path.as_ref() == Some(&p) { Some(&self.buf).filter(|b| b.dirty()) } else { self.others.get(&p) };
+            if let Some(h) = here {
+                if h.text != b.text {
+                    other.insert(p, b);
+                }
+                continue;
+            }
             match Buffer::read(&self.files, &p) {
                 // someone saved the same text
                 Ok(d) if d.saved == b.text => continue,
@@ -371,11 +428,17 @@ impl SourceView {
                 self.others.insert(p, b);
             }
         }
-        n
+        (n, other)
     }
 
     pub fn write_backup(&self) {
-        let Some(file) = &self.backup else { return };
+        if let Err(e) = self.write_copy() {
+            eprintln!("copy of unsaved changes: {e}");
+        }
+    }
+
+    fn write_copy(&self) -> std::io::Result<()> {
+        let Some(file) = &self.backup else { return Ok(()) };
         let mut all: BTreeMap<&Path, &Buffer> = self.others.iter().map(|(p, b)| (p.as_path(), b)).collect();
         if let Some(p) = &self.path
             && self.buf.dirty()
@@ -383,22 +446,32 @@ impl SourceView {
             all.insert(p, &self.buf);
         }
         if all.is_empty() {
-            let _ = std::fs::remove_file(file);
-            return;
+            return match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
         }
-        let write = || -> std::io::Result<()> {
-            if let Some(d) = file.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            // whole or not at all: a half written copy would lose the one before it
-            let part = file.with_extension("part");
-            std::fs::write(&part, serde_json::to_vec(&all)?)?;
-            std::fs::rename(&part, file)
-        };
-        if let Err(e) = write() {
-            eprintln!("copy of unsaved changes: {e}");
-        }
+        write_json(file, &all)
     }
+}
+
+type Copies = BTreeMap<PathBuf, Buffer>;
+
+// What came back when a project was opened.
+pub struct Restored {
+    // files with unsaved changes again
+    pub back: usize,
+    // files of which another window left other changes: those stay in its copy
+    pub other: Vec<PathBuf>,
+}
+
+fn read_copy(file: &Path) -> Result<Copies, String> {
+    serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+// whole or not at all: a half written copy would lose the one before it
+fn write_json(file: &Path, all: &impl Serialize) -> std::io::Result<()> {
+    crate::settings::write_whole(file, &serde_json::to_vec(all)?, 0o600, false)
 }
 
 // ---- typing help (positions count characters, as egui's cursors do)
@@ -545,6 +618,145 @@ mod tests {
         assert!(s.dirty_files().is_empty());
         s.open(&a);
         assert_eq!(s.buf.text, "a edited\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    // A window that opens the project whose copies are in `d`/unsaved.
+    fn window(d: &Path) -> (SourceView, Restored) {
+        let mut s = SourceView::default();
+        let r = s.restore_left(&d.join("unsaved"), "p").unwrap();
+        (s, r)
+    }
+
+    fn copies(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d.join("unsaved")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| !n.ends_with(".lock")).collect();
+        v.sort();
+        v
+    }
+
+    fn type_in(s: &mut SourceView, p: &Path, text: &str) {
+        s.open(p);
+        edit(s, text);
+        s.write_backup();
+    }
+
+    #[test]
+    fn two_windows_keep_their_own_copies() {
+        let d = dir("two");
+        let (a, b) = (d.join("a.c"), d.join("b.c"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        // copies of another project, and one nobody can read, are not touched
+        std::fs::create_dir_all(d.join("unsaved")).unwrap();
+        for other in ["p2.json", "p2-1.json", "p-x.json", "p-7.json"] {
+            std::fs::write(d.join("unsaved").join(other), "?").unwrap();
+        }
+        let others = copies(&d);
+        let mine = || copies(&d).into_iter().filter(|n| !others.contains(n)).collect::<Vec<_>>();
+        let (mut one, _) = window(&d);
+        type_in(&mut one, &a, "one\n");
+        // the second one takes nothing over, and going without changes deletes nothing
+        let (mut two, r) = window(&d);
+        assert!(r.back == 0 && two.dirty_files().is_empty());
+        two.write_backup();
+        assert_eq!(mine(), ["p-1.json"]);
+        type_in(&mut two, &a, "two\n");
+        type_in(&mut two, &b, "b two\n");
+        assert_eq!(mine(), ["p-1.json", "p-2.json"]);
+        // the first is closed with its changes: a third one gets them, and only them
+        drop(one);
+        let (three, r) = window(&d);
+        assert_eq!((r.back, r.other.len(), three.peek(&a).unwrap().0.as_str(), three.dirty_files()), (1, 0, "one\n", vec![a.clone()]));
+        // both are closed: the changes of both come back into one copy
+        two.reload(&a);
+        drop((two, three));
+        let (last, r) = window(&d);
+        assert_eq!((r.back, r.other.len(), last.dirty_files()), (2, 0, vec![a, b]));
+        assert_eq!(mine().len(), 1);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn two_versions_of_a_file_are_both_kept() {
+        let d = dir("versions");
+        let (a, b) = (d.join("a.c"), d.join("b.c"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let (mut one, _) = window(&d);
+        let (mut two, _) = window(&d);
+        type_in(&mut two, &a, "newer\n");
+        type_in(&mut two, &b, "same\n");
+        type_in(&mut one, &a, "older\n");
+        type_in(&mut one, &b, "same\n");
+        let age = |n: &str, secs: u64| {
+            let f = std::fs::File::options().write(true).open(d.join("unsaved").join(n)).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
+        };
+        age("p-1.json", 200);
+        age("p-2.json", 100);
+        drop((one, two));
+        // however often it is opened, the newer one is in the editor
+        for _ in 0..3 {
+            let (s, r) = window(&d);
+            assert_eq!((r.back, r.other, s.peek(&a).unwrap().0.as_str(), s.peek(&b).unwrap().0.as_str()), (2, vec![a.clone()], "newer\n", "same\n"));
+            assert_eq!(copies(&d), ["p-1.json", "p-2.json"]);
+        }
+        // saved: then the older one comes, as a change to what is on disk now
+        let (mut s, _) = window(&d);
+        s.save(&a, false).unwrap();
+        s.save(&b, false).unwrap();
+        drop(s);
+        let (mut s, r) = window(&d);
+        s.open(&a);
+        assert_eq!((r.back, r.other.len(), s.buf.text.as_str(), s.buf.conflict), (1, 0, "older\n", true));
+        s.reload(&a);
+        assert!(copies(&d).is_empty() && std::fs::read_to_string(&a).unwrap() == "newer\n");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_copy_of_an_older_mpsde_comes_back() {
+        let d = dir("older");
+        let (a, b) = (d.join("a.c"), d.join("b.c"));
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        // as 0.4.1 wrote it
+        std::fs::create_dir_all(d.join("unsaved")).unwrap();
+        let old = serde_json::json!({ a.to_str().unwrap(): { "text": "a old\n", "saved": "a\n", "crlf": false, "latin1": false } });
+        std::fs::write(d.join("unsaved/p.json"), old.to_string()).unwrap();
+        let (s, r) = window(&d);
+        assert_eq!((r.back, s.peek(&a).unwrap().0.as_str(), copies(&d)), (1, "a old\n", vec!["p-1.json".to_string()]));
+        assert!(!s.others[&a].conflict);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_window_leaves_its_copy_to_the_next() {
+        // this test again, as the window that will be killed
+        if let Some(d) = std::env::var_os("MPSDE_TEST_CRASH").map(PathBuf::from) {
+            let (mut s, _) = window(&d);
+            type_in(&mut s, &d.join("a.c"), "not saved\n");
+            std::fs::write(d.join("ready"), "").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let d = dir("crash");
+        let a = d.join("a.c");
+        std::fs::write(&a, "a\n").unwrap();
+        let name = "source::tests::a_crashed_window_leaves_its_copy_to_the_next";
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut other = c.args(["--exact", name]).env("MPSDE_TEST_CRASH", &d).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let t = Instant::now();
+        while !d.join("ready").exists() {
+            assert!(t.elapsed().as_secs() < 20 && other.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // while it lives its copy is its own
+        assert_eq!(window(&d).1.back, 0);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let (s, r) = window(&d);
+        assert_eq!((r.back, s.peek(&a).unwrap().0.as_str()), (1, "not saved\n"));
         std::fs::remove_dir_all(d).unwrap();
     }
 

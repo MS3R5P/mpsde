@@ -1070,10 +1070,27 @@ impl App {
 
     // Unsaved changes an earlier session left (quit, crash) come back as unsaved changes.
     pub fn restore_unsaved(&mut self) {
-        let Some(dir) = crate::settings::config_dir() else { return };
+        if let Some(dir) = crate::settings::config_dir() {
+            self.restore_unsaved_in(&dir.join("unsaved"));
+        }
+    }
+
+    fn restore_unsaved_in(&mut self, dir: &Path) {
         let mut h = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&self.cfg.path, &mut h);
-        let n = self.source.restore(dir.join("unsaved").join(format!("{:016x}.json", std::hash::Hasher::finish(&h))));
+        let r = match self.source.restore_left(dir, &format!("{:016x}", std::hash::Hasher::finish(&h))) {
+            Ok(r) => r,
+            Err(e) => {
+                self.cannot("Unsaved changes are not kept safe", format!("MPSDE keeps a copy of them for the next start, but something is wrong with it: {e}"));
+                return;
+            }
+        };
+        if !r.other.is_empty() {
+            let names: Vec<String> = r.other.iter().map(|p| p.strip_prefix(&self.cfg.dir).unwrap_or(p).display().to_string()).collect();
+            let text = format!("Two MPSDE windows left different unsaved changes in {}. The newer ones are in the editor. The older ones are kept: to get them, save or reload the file, then open the project again.", names.join(", "));
+            self.cannot("Two versions of unsaved changes", text);
+        }
+        let n = r.back;
         if n > 0 {
             self.status = format!("unsaved changes from the last session are back in {n} file{}", if n == 1 { "" } else { "s" });
         }
@@ -2943,6 +2960,31 @@ done
         assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
         let log = f.log();
         assert!(log.find("set HoldInReset false").unwrap() < log.find("Hwtool pickit5 -p").unwrap(), "{log}");
+    }
+
+    #[test]
+    fn it_says_when_two_windows_left_different_changes() {
+        let mut f = Fake::new("versions", 1);
+        let (a, copies) = (f.dir.join("a.c"), f.dir.join("unsaved"));
+        std::fs::write(&a, "a\n").unwrap();
+        let open = |text: &str| {
+            let mut app = App::new(Config::load(&f.dir.join("t.mpsde")).unwrap(), egui::Context::default());
+            app.restore_unsaved_in(&copies);
+            app.source.open(&a);
+            app.source.buf.text = text.into();
+            app.source.on_edit();
+            app.source.write_backup();
+            app
+        };
+        let both = (open("one\n"), open("two\n"));
+        assert!(both.1.message.is_none() && !both.1.status.contains("unsaved"), "{}", both.1.status);
+        drop(both);
+        f.app.restore_unsaved_in(&copies);
+        let m = f.app.message.take().unwrap();
+        assert!(m.title.starts_with("Two versions") && m.text.contains("changes in a.c.") && f.app.status.contains("back in 1 file"), "{} {}", m.text, f.app.status);
+        // no place for a copy: said, not silent
+        f.app.restore_unsaved_in(&a);
+        assert!(f.app.message.take().unwrap().title.contains("not kept safe"));
     }
 
     #[test]

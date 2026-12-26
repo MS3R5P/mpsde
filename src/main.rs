@@ -32,6 +32,7 @@ mod syntax;
 mod syslog;
 mod terminal;
 mod theme;
+mod unsaved;
 mod widgets;
 mod workspace;
 
