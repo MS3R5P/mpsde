@@ -323,9 +323,9 @@ lines between them to resize.
   (checked every second), and a new ELF from a build outside MPSDE (terminal, Zed, git) is
   loaded once it stops changing. **Rescan** (the round arrow) reads everything again at once: the folder, the
   open file, the ELF, the SFR and syslog headers and the mods.
-  Right-click a file to rename it, save it, or reload it from disk, which discards its unsaved
-  changes. Right-click a folder to make a new file or folder in it, to rename it or to reload
-  everything in it. Drag files and folders
+  Right-click a file to rename it, delete it, save it, or reload it from disk, which discards its unsaved
+  changes. Right-click a folder to make a new file or folder in it, to rename or delete it or to reload
+  everything in it. **Delete** asks first and moves to the Trash (on Linux with `gio trash`). Drag files and folders
   onto a folder to move them; nothing is ever replaced. `#include` lines, makefiles and the project
   file are not changed. A dot marks files with unsaved changes.
 - **Source**: an editor (**Cmd+S** saves; Enter keeps the indentation, Tab and Shift+Tab move the

@@ -185,6 +185,36 @@ pub fn check_name(name: &str) -> Result<&str, String> {
     }
 }
 
+// Into the Trash, where it can be taken back from. Never deleted for good: when there is no Trash
+// for it (some network disks), it stays and the reason is returned.
+pub fn trash(p: &Path) -> Result<(), String> {
+    // a link that leads nowhere is there too
+    std::fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+    // tests do not fill the user's Trash
+    if cfg!(test) {
+        let dir = std::env::temp_dir().join(format!("mpsde-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return std::fs::rename(p, dir.join(n.to_string())).map_err(|e| e.to_string());
+    }
+    system_trash(p)
+}
+
+#[cfg(target_os = "macos")]
+fn system_trash(p: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let path = p.to_str().ok_or("its name is not valid text")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(|e| e.localizedDescription().to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_trash(p: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("gio").args(["trash", "--"]).arg(p).stdin(std::process::Stdio::null()).output().map_err(|e| format!("`gio trash` did not start: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
 // Where `p` is after `from` became `to` (`from` itself or something in it).
 pub fn moved(p: &Path, from: &Path, to: &Path) -> PathBuf {
     match p.strip_prefix(from) {
@@ -201,6 +231,17 @@ pub fn is_code(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Puts one small file into the real Trash: cargo test system_trash -- --ignored
+    #[test]
+    #[ignore]
+    fn system_trash_takes_a_file() {
+        let p = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde-trash-test-{}.txt", std::process::id()));
+        std::fs::write(&p, "a test of MPSDE, can be deleted").unwrap();
+        system_trash(&p).unwrap();
+        assert!(!p.exists());
+        assert!(system_trash(&p).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

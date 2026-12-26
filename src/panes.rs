@@ -194,6 +194,7 @@ impl App {
                 Offer::CopyProject(_) => "Copy it and open",
                 Offer::OpenWorktree(_) => "Open it",
                 Offer::DropStash(_) => "Delete it",
+                Offer::Delete(_) => "Move to Trash",
             });
             let (act, close) = corner(ui, &m.title, &m.text, action, true);
             if let Some(o) = self.message.take_if(|_| act || close).and_then(|m| m.offer).filter(|_| act) {
@@ -448,6 +449,7 @@ impl App {
                     self.tree_file = Some(p);
                 }
                 TreeAct::Rename(p) => self.renaming = Some((p.clone(), file_name(&p))),
+                TreeAct::Delete(p) => self.ask_delete(&p),
                 TreeAct::New(dir, folder) => {
                     // the name is typed in the folder, so it opens
                     ui.data_mut(|m| m.insert_temp(Id::unique(("files-tree", &dir)), true));
@@ -2208,6 +2210,7 @@ enum TreeAct {
     New(PathBuf, bool),
     Created(Creating),
     Rename(PathBuf),
+    Delete(PathBuf),
     Renamed(PathBuf, String),
     Move(PathBuf, PathBuf),
     Save(PathBuf),
@@ -2356,6 +2359,9 @@ fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
         if ui.button("Rename…").clicked() {
             cx.acts.push(TreeAct::Rename(f.to_path_buf()));
         }
+        if ui.button("Delete…").clicked() {
+            cx.acts.push(TreeAct::Delete(f.to_path_buf()));
+        }
         if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
             cx.acts.push(TreeAct::Save(f.to_path_buf()));
         }
@@ -2394,6 +2400,9 @@ fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut Tre
         ui.separator();
         if !root && ui.button("Rename…").clicked() {
             cx.acts.push(TreeAct::Rename(d.path.clone()));
+        }
+        if !root && ui.button("Delete…").clicked() {
+            cx.acts.push(TreeAct::Delete(d.path.clone()));
         }
         let label = match cx.dirty.iter().filter(|p| p.starts_with(&d.path)).count() {
             0 => "Reload all children".to_string(),
@@ -3453,6 +3462,47 @@ mod tests {
         b.typed("../no.c");
         b.key(Key::Enter, Modifiers::NONE);
         assert!(b.app.status.starts_with("not created") && !b.dir.join("no.c").exists(), "{}", b.app.status);
+    }
+
+    #[test]
+    fn deleting_asks_first_and_closes_what_was_open() {
+        let mut b = Bench::new("delete", &[("a.c", "one\n"), ("b.c", "two\n"), ("src/c.c", "three\n"), ("src/deep/d.c", "four\n")]);
+        let at = |b: &Bench, f: &str| b.dir.join(f);
+        b.click("a.c");
+        // nothing happens without the yes
+        b.menu("a.c", "Delete…");
+        b.frame(vec![]);
+        assert!(at(&b, "a.c").exists() && b.app.message.as_ref().unwrap().title == "Delete a.c?");
+        b.app.message = None;
+        b.frame(vec![]);
+        assert!(at(&b, "a.c").exists());
+        // the open file, with unsaved changes and a breakpoint
+        b.press(b.in_text(0, 20), PointerButton::Primary);
+        b.typed("!");
+        let (a, bc) = (at(&b, "a.c"), at(&b, "b.c"));
+        b.app.add_breakpoint(Where::Line(a.clone(), 1));
+        b.app.add_breakpoint(Where::Line(bc.clone(), 1));
+        b.menu("a.c", "Delete…");
+        b.frame(vec![]);
+        assert!(b.app.message.as_ref().unwrap().text.contains("Unsaved changes in 1 file"));
+        b.click("Move to Trash");
+        b.frame(vec![]);
+        assert!(!a.exists() && bc.exists(), "{}", b.app.status);
+        assert!(b.app.source.path.is_none() && b.app.source.dirty_files().is_empty() && b.app.source.buf.text.is_empty());
+        assert_eq!(b.app.breakpoints.iter().map(|x| x.at.clone()).collect::<Vec<_>>(), [Where::Line(bc.clone(), 1)]);
+        assert!(!b.app.tree.files.contains(&a));
+        // a folder with all in it; what is open elsewhere stays open
+        b.click("b.c");
+        b.menu("src", "Delete…");
+        b.frame(vec![]);
+        b.click("Move to Trash");
+        b.frame(vec![]);
+        assert!(!at(&b, "src").exists() && b.app.source.path == Some(bc), "{}", b.app.status);
+        // the open project's own file and folder stay
+        for p in [at(&b, "t.mpsde"), b.dir.clone()] {
+            b.app.ask_delete(&p);
+            assert!(b.app.message.is_none() && b.app.status.contains("stays") && p.exists());
+        }
     }
 
     #[test]

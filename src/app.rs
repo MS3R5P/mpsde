@@ -214,6 +214,8 @@ pub enum Offer {
     // the project in this worktree
     OpenWorktree(PathBuf),
     DropStash(git::Stash),
+    // a file or folder to the Trash
+    Delete(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1143,6 +1145,42 @@ impl App {
         }
     }
 
+    // Ask first.
+    pub fn ask_delete(&mut self, p: &Path) {
+        if self.cfg.path.starts_with(p) || self.cfg.source_root.starts_with(p) {
+            self.status = format!("{} stays: this project is open from it", name_of(p));
+            return;
+        }
+        let link = p.is_symlink();
+        let what = match p.is_dir() && !link {
+            true => "The folder and everything in it, hidden files too, go to the Trash.",
+            false if link => "It is a link: the link goes to the Trash, what it leads to stays.",
+            false => "It goes to the Trash.",
+        };
+        let lost = match self.source.dirty_files().iter().filter(|f| f.starts_with(p)).count() {
+            0 => String::new(),
+            1 => " Unsaved changes in 1 file are lost.".into(),
+            n => format!(" Unsaved changes in {n} files are lost."),
+        };
+        self.message = Some(Message { title: format!("Delete {}?", name_of(p)), text: format!("{what}{lost}"), offer: Some(Offer::Delete(p.to_path_buf())) });
+    }
+
+    fn delete_path(&mut self, p: &Path) {
+        if let Err(e) = files::trash(p) {
+            self.cannot("Not deleted", format!("{}: {e}", p.display()));
+            return;
+        }
+        self.source.forget(p);
+        self.tree_file = self.tree_file.take().filter(|f| !f.starts_with(p));
+        let gone: Vec<u64> = self.breakpoints.iter().filter(|b| matches!(&b.at, Where::Line(f, _) if f.starts_with(p))).map(|b| b.id).collect();
+        for id in gone {
+            self.delete_breakpoint(id);
+        }
+        self.scan_files();
+        self.git.stale();
+        self.status = format!("{} is in the Trash; #include lines and the build files are not changed", name_of(p));
+    }
+
     pub fn move_into(&mut self, from: &Path, dir: &Path) {
         let Some(name) = from.file_name().filter(|_| from.parent() != Some(dir)) else { return };
         self.relocate(from, &dir.join(name), format!("moved {} to {}", name_of(from), name_of(dir)));
@@ -1318,6 +1356,7 @@ impl App {
             Offer::OpenWorktree(path) => self.open_worktree(&path),
             Offer::DropStash(s) if !self.git.busy => self.git_job(git::Job::DropStash(s)),
             Offer::DropStash(_) => {}
+            Offer::Delete(p) => self.delete_path(&p),
         }
     }
 

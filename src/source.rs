@@ -308,6 +308,24 @@ impl SourceView {
         self.write_backup();
     }
 
+    // `gone` was deleted: close it, or the files in it, and drop their unsaved changes.
+    pub fn forget(&mut self, gone: &Path) {
+        self.others.retain(|p, _| !p.starts_with(gone));
+        self.opened.retain(|p| !p.starts_with(gone));
+        if self.path.as_ref().is_some_and(|p| p.starts_with(gone)) {
+            self.path = None;
+            self.buf = Buffer::default();
+            self.error = None;
+            self.edited = None;
+            self.modified = None;
+            self.cursor = None;
+            self.menu_var = None;
+            self.inactive.clear();
+            self.text_changed();
+        }
+        self.write_backup();
+    }
+
     // Files were renamed or moved: `to` gives a path's new place.
     pub fn relocate(&mut self, to: impl Fn(&Path) -> PathBuf) {
         if let Some(p) = &mut self.path {
