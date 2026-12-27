@@ -585,7 +585,7 @@ impl App {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let (lines, spans, file, ctx) = (self.source.lines.clone(), self.source.spans.clone(), path.clone(), self.ctx.clone());
+        let (lines, spans, file, ctx) = (self.source.code.lines.clone(), self.source.code.spans.clone(), path.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(cond::inactive(&file, &lines, &spans, &flags));
             ctx.request_repaint();

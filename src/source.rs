@@ -3,7 +3,7 @@
 // own. Files with unsaved changes stay in memory when another file is opened, and a copy is kept in
 // MPSDE's settings folder, so that quitting or a crash does not lose them.
 
-use crate::syntax::{self, Span};
+use crate::syntax::Colored;
 use crate::unsaved::{self, Slot};
 use crate::workspace::{Stamp, Workspace};
 use serde::{Deserialize, Serialize};
@@ -103,17 +103,19 @@ impl Buffer {
     }
 }
 
+// A laid out text, what it depends on besides the text, and its colors.
+pub type Painted = (u64, crate::egui::text::LayoutJob, Colored);
+
 pub struct SourceView {
     pub files: Workspace,
     pub path: Option<PathBuf>,
     pub buf: Buffer,
     // the text's lines, and their syntax colors
-    pub lines: Vec<String>,
+    pub code: Colored,
     // goes up with every change of the text
     pub version: u64,
-    pub spans: Vec<Vec<Span>>,
     // the laid out text, kept until the text, the greyed lines or the theme change
-    pub job: Option<(u64, crate::egui::text::LayoutJob)>,
+    pub job: Option<Painted>,
     // where the context menu was opened: the line, and the variable there (columns, expression)
     pub menu_line: u32,
     pub menu_var: Option<(usize, usize, String)>,
@@ -152,9 +154,8 @@ impl Default for SourceView {
             files: Workspace::default(),
             path: None,
             buf: Buffer::default(),
-            lines: Vec::new(),
+            code: Colored::default(),
             version: 0,
-            spans: Vec::new(),
             job: None,
             menu_line: 0,
             menu_var: None,
@@ -273,8 +274,7 @@ impl SourceView {
 
     fn text_changed(&mut self) {
         self.version += 1;
-        self.lines = self.buf.text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
-        self.spans = syntax::highlight(&self.lines);
+        self.code.set(self.buf.text.split('\n').map(|l| l.trim_end_matches('\r')));
     }
 
     // The text in the editor was changed by the user.

@@ -912,4 +912,68 @@ mod tests {
         // what is typed is found at once, by everything that reads files
         w.until("read", |g| g.app.as_ref().unwrap().files.read(&new).unwrap() == b"two!\n");
     }
+
+    // cargo test --release how_long_a_key_takes -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_key_takes() {
+        let lines: String = (0..5000).map(|i| format!("    if (value{i} > {i}) {{ PORTA |= 1 << (value{i} & 7); }} // line {i}\n")).collect();
+        let t = team(&lines);
+        let (mut a, mut b) = (window("typing-s1", &t, "ana", "main.c"), window("typing-s2", &t, "ben", "main.c"));
+        let own = a.dir.join("own.c");
+        std::fs::write(&own, &lines).unwrap();
+        let middle = "value2500 > 2500";
+        a.at(middle, middle);
+        b.at("value10 > 10", "value10 > 10");
+        let say = |what: &str, mut all: Vec<f64>| {
+            all.sort_by(f64::total_cmp);
+            println!("{what}: {:.1} ms, the slowest of 20 {:.1} ms", all[all.len() / 2], all[all.len() * 19 / 20]);
+        };
+        let took = |f: &mut dyn FnMut()| {
+            let s = Instant::now();
+            f();
+            s.elapsed().as_secs_f64() * 1e3
+        };
+        say("nothing happens", (0..100).map(|_| took(&mut || drop(a.turn()))).collect());
+        say("a key of one's own", (0..100).map(|_| took(&mut || a.types("x"))).collect());
+        let (mut there, mut shown) = (Vec::new(), Vec::new());
+        for _ in 0..100 {
+            let n = a.text().len();
+            let start = Instant::now();
+            b.types("y");
+            // the window is woken by the message, and draws
+            while a.app().remote.as_ref().unwrap().typing.line.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            there.push(start.elapsed().as_secs_f64() * 1e3);
+            while a.text().len() == n {
+                shown.push(took(&mut || drop(a.turn())));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            b.turn();
+        }
+        say("a key of somebody else, until it is here", there);
+        say("a key of somebody else, to show it", shown);
+        a.app().poll();
+        say("only taking the changes in", (0..100).map(|_| {
+            b.types("z");
+            std::thread::sleep(Duration::from_millis(60));
+            b.turn();
+            std::thread::sleep(Duration::from_millis(5));
+            let r = took(&mut || a.app().poll_live());
+            a.turn();
+            r
+        }).collect());
+        // the same in a file on this PC
+        t.state().down = true;
+        a.app().remote = None;
+        a.app().files = Default::default();
+        a.app().source = Default::default();
+        a.app().source.open(&own);
+        a.turn();
+        a.at(middle, middle);
+        say("a key in a local file", (0..100).map(|_| took(&mut || a.types("x"))).collect());
+        assert!(a.app().source.buf.text.contains("xxxx"));
+    }
 }

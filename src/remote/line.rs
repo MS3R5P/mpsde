@@ -68,6 +68,11 @@ impl Line {
         Some(m)
     }
 
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.now.as_ref().is_none_or(|n| n.both.got.lock().unwrap().0.is_empty())
+    }
+
     fn connect(&self) -> Conn {
         let both = Arc::new(Both::default());
         let stop = Arc::new(AtomicBool::new(false));

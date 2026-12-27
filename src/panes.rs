@@ -1768,7 +1768,7 @@ impl App {
         let font = FontId::monospace(13.0);
         let row_h = theme::LINE_H;
         // left to right: breakpoint, line number, then the code dot or the execution arrow
-        let digits = self.source.lines.len().max(100).ilog10() + 1;
+        let digits = self.source.code.lines.len().max(100).ilog10() + 1;
         let num_right = 26.0 + (digits as f32 * 7.3).max(32.0);
         let text_left = num_right + 26.0;
         let halted = self.shown_target() == Target::Halted;
@@ -1939,7 +1939,7 @@ impl App {
             // a variable under the mouse gets a pill; right-click it to watch it
             let var_at = |h: egui::Pos2| -> Option<(u32, (usize, usize, String))> {
                 let (line, col) = char_under(&galley, h - at)?;
-                let (text, spans) = (self.source.lines.get(line)?, self.source.spans.get(line)?);
+                let (text, spans) = (self.source.code.lines.get(line)?, self.source.code.spans.get(line)?);
                 let v = syntax::expr_at(text, spans, col).filter(|(_, _, e)| self.dwarf.is_variable(syntax::base_name(e)))?;
                 Some((line as u32 + 1, v))
             };
@@ -2315,26 +2315,26 @@ impl App {
 }
 
 // The whole file as one laid out text. The colors are only worked out again when something changed.
-fn source_galley(ui: &Ui, text: &str, cache: &mut Option<(u64, egui::text::LayoutJob)>, inactive: &[bool], font: &FontId) -> std::sync::Arc<egui::Galley> {
+fn source_galley(ui: &Ui, text: &str, cache: &mut Option<source::Painted>, inactive: &[bool], font: &FontId) -> std::sync::Arc<egui::Galley> {
     use std::hash::{Hash, Hasher};
     let c = theme::c();
     let mut h = std::hash::DefaultHasher::new();
     (inactive, c.syn_ident, c.syn_comment, c.code).hash(&mut h);
     let key = h.finish();
-    if !cache.as_ref().is_some_and(|(k, j)| *k == key && j.text == text) {
-        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-        let spans = syntax::highlight(&lines);
+    if !cache.as_ref().is_some_and(|(k, j, _)| *k == key && j.text == text) {
+        let mut code = cache.take().map(|c| c.2).unwrap_or_default();
+        code.set(text.split('\n'));
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = f32::INFINITY;
-        for (i, l) in lines.iter().enumerate() {
+        for (i, l) in code.lines.iter().enumerate() {
             if i > 0 {
                 job.append("\n", 0.0, code_format(font, c.syn_punct));
             }
-            append_line(&mut job, l, &spans[i], font, inactive.get(i).copied().unwrap_or(false));
+            append_line(&mut job, l, &code.spans[i], font, inactive.get(i).copied().unwrap_or(false));
         }
-        *cache = Some((key, job));
+        *cache = Some((key, job, code));
     }
-    let job = cache.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
+    let job = cache.as_ref().map(|(_, j, _)| j.clone()).unwrap_or_default();
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
