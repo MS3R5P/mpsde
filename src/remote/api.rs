@@ -1,8 +1,9 @@
 // The requests MPSDE makes, by their numbers in API.md (C2 to C17), and what comes back, checked.
+// Those for branches, locks and merging are in branches.rs.
 
 use crate::remote::client::{Body, Client, PROTOCOL, Request, Trouble, plain};
 use crate::remote::names::{self, Clashes};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,8 +22,8 @@ const BUNDLE: usize = 32 * 1024 * 1024;
 pub type Content = Arc<[u8]>;
 
 // The SHA-256 of a content, as 64 digits.
-#[derive(Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
-#[serde(try_from = "String")]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+#[serde(try_from = "String", into = "String")]
 pub struct Sha(Arc<str>);
 
 impl TryFrom<String> for Sha {
@@ -44,6 +45,12 @@ impl Sha {
     }
 }
 
+impl From<Sha> for String {
+    fn from(s: Sha) -> String {
+        s.to_string()
+    }
+}
+
 impl fmt::Display for Sha {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&self.0)
@@ -51,8 +58,8 @@ impl fmt::Display for Sha {
 }
 
 // An id of the server. It goes into addresses, so it is nothing but digits and dashes.
-#[derive(Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[serde(try_from = "String")]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[serde(try_from = "String", into = "String")]
 pub struct Uuid(Arc<str>);
 
 impl TryFrom<String> for Uuid {
@@ -79,13 +86,19 @@ impl Uuid {
     }
 }
 
+impl From<Uuid> for String {
+    fn from(u: Uuid) -> String {
+        u.to_string()
+    }
+}
+
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Admin,
@@ -103,7 +116,7 @@ impl Role {
     }
 }
 
-#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Project {
     pub id: Uuid,
     pub name: String,
@@ -160,11 +173,11 @@ pub struct Manifest {
     pub executable: bool,
 }
 
-fn wrong(e: impl fmt::Display) -> Trouble {
+pub(super) fn wrong(e: impl fmt::Display) -> Trouble {
     Trouble::Answer(plain(&e.to_string(), 300))
 }
 
-fn read<T: DeserializeOwned>(body: Vec<u8>) -> Result<T, Trouble> {
+pub(super) fn read<T: DeserializeOwned>(body: Vec<u8>) -> Result<T, Trouble> {
     serde_json::from_slice(&body).map_err(wrong)
 }
 
@@ -176,7 +189,7 @@ pub struct Place {
 }
 
 impl Place {
-    fn path(&self, rest: &str) -> String {
+    pub(super) fn path(&self, rest: &str) -> String {
         format!("/projects/{}/branches/{}/{rest}", self.project, self.branch)
     }
 }
@@ -312,20 +325,6 @@ impl Client {
     // C16
     pub fn save_project(&self, at: &Place, path: &str, text: &str, base_rev: Option<u64>) -> Result<FileEntry, Trouble> {
         self.entry(Request::new("PUT", at.path("mpsde")).json(json!({ "path": path, "text": text, "base_rev": base_rev })))
-    }
-
-    // C18: the number of the version. False: nothing was changed since that one.
-    pub fn make_version(&self, at: &Place) -> Result<(u64, bool), Trouble> {
-        #[derive(Deserialize)]
-        struct Made {
-            version: Number,
-        }
-        #[derive(Deserialize)]
-        struct Number {
-            number: u64,
-        }
-        let (status, body) = self.ask(&Request::new("POST", at.path("versions")))?;
-        Ok((read::<Made>(body)?.version.number, status == 201))
     }
 
     fn entry(&self, r: Request) -> Result<FileEntry, Trouble> {

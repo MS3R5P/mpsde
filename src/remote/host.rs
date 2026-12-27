@@ -28,7 +28,7 @@ pub struct Shared {
 }
 
 #[derive(Default)]
-struct Conn {
+pub struct Conn {
     who: String,
     window: String,
     client: u64,
@@ -52,6 +52,10 @@ pub struct Host {
     pub refuse: Option<&'static str>,
     // what `joined` lists besides the texts
     pub list: Vec<Value>,
+    // the branches and pull requests it names
+    pub branch: Value,
+    pub branches: Value,
+    pub pulls: Value,
     pub edits: usize,
     pub carries: usize,
 }
@@ -64,7 +68,7 @@ unsafe impl Send for Host {}
 
 impl Host {
     pub fn new(files: &[(u32, &str, &str)]) -> Host {
-        let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, list: Vec::new(), edits: 0, carries: 0 };
+        let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, list: Vec::new(), branch: json!(uuid(901)), branches: json!([]), pulls: json!([]), edits: 0, carries: 0 };
         files.iter().for_each(|(id, path, text)| h.add(*id, path, text));
         h
     }
@@ -83,6 +87,10 @@ impl Host {
         for c in self.conns.values_mut().filter(|c| c.joined) {
             c.out.push(Said::Text(v.to_string()));
         }
+    }
+
+    pub fn has(&self, conn: u32) -> bool {
+        self.conns.contains_key(&conn)
     }
 
     pub fn tree(&mut self, why: &str, changes: Value) {
@@ -159,6 +167,19 @@ impl Host {
         }
     }
 
+    // To the branch it joins, and out of one that was deleted.
+    pub fn give_up(&mut self, conn: u32) -> Option<Conn> {
+        let c = self.conns.remove(&conn);
+        self.peers();
+        c
+    }
+
+    pub fn take_over(&mut self, conn: u32, mut c: Conn) {
+        c.joined = false;
+        c.channels.clear();
+        self.conns.insert(conn, c);
+    }
+
     pub fn take(&mut self, conn: u32) -> Vec<Said> {
         self.conns.get_mut(&conn).map(|c| std::mem::take(&mut c.out)).unwrap_or_default()
     }
@@ -200,6 +221,11 @@ impl Host {
                 (c.window, c.client) = (text("window"), client);
                 c.out.push(Said::Text(json!({ "type": "welcome", "client_id": client, "peer": conn, "server": "0" }).to_string()));
             }
+            // no such branch
+            "join" if v["branch"] != self.branch => {
+                let c = self.conns.get_mut(&conn).unwrap();
+                c.out.push(Said::Text(json!({ "type": "error", "code": "not_found", "message": "There is no such branch.", "ch": null }).to_string()));
+            }
             "join" => {
                 let mut files = self.list.clone();
                 files.extend(self.texts.iter().map(|(id, s)| json!({ "id": id, "path": s.path, "kind": "text", "size": 1, "sha256": null, "executable": false, "line_ends": "lf", "rev": s.rev })));
@@ -209,7 +235,7 @@ impl Host {
                 c.joined = true;
                 c.channels.clear();
                 let peers = self.people();
-                let joined = json!({ "type": "joined", "project": { "id": v["project"], "name": "Motor control", "slug": "motor" }, "role": self.role, "write": writes, "seq": self.seq, "files": files, "folders": null, "branches": [], "pulls": [], "peers": peers });
+                let joined = json!({ "type": "joined", "project": { "id": v["project"], "name": "Motor control", "slug": "motor" }, "role": self.role, "write": writes, "seq": self.seq, "files": files, "folders": null, "branches": self.branches, "pulls": self.pulls, "peers": peers });
                 self.conns.get_mut(&conn).unwrap().out.push(Said::Text(joined.to_string()));
                 self.peers();
             }

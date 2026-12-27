@@ -4,6 +4,7 @@ use crate::egui;
 use crate::cond;
 use crate::files;
 use crate::git::{self, Git};
+use crate::branch_page::Ask;
 use crate::remote::session::Then;
 use crate::project::{Config, DebugWith, VOLTAGE_RANGE};
 use crate::settings::Action;
@@ -185,6 +186,8 @@ pub enum Request {
     OpenPath(PathBuf),
     // back to the start page
     Close,
+    // something with the branches of a remote project
+    Branch(crate::branch_page::Ask),
     // software breakpoints were turned on outside the Settings window
     SoftwareBreakpointsOn,
 }
@@ -222,6 +225,8 @@ pub enum Offer {
     Delete(PathBuf),
     // end the debug session, which keeps the files as they are
     StopDebugging,
+    // the branch main of the remote project
+    OpenMain,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1453,6 +1458,7 @@ impl App {
             // what was typed in it goes to the server first
             Offer::Delete(p) if self.has_unsent() => self.delete_later(&p),
             Offer::Delete(p) => self.delete_path(&p),
+            Offer::OpenMain => self.request = Some(Request::Branch(Ask::Open(None))),
             Offer::StopDebugging => {
                 self.disconnect();
                 self.status = "debugging stopped: the files can be changed".into();

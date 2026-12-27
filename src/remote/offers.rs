@@ -8,6 +8,7 @@ use crate::gui::Gui;
 use crate::remote::api::Uuid;
 use crate::remote::doc;
 use crate::remote::live::Offer;
+use crate::remote::store::Goal;
 use crate::remote_page::window;
 use crate::unsaved::{self, Slot};
 use crate::widgets::Btn;
@@ -22,12 +23,17 @@ pub struct Kept {
 
 impl Kept {
     // And what earlier windows left, which is in the new file before it goes from theirs.
-    pub fn open(dir: &Path, project: &Uuid) -> Result<(Kept, Vec<Offer>), String> {
+    pub fn open(dir: &Path, of: &Goal) -> Result<(Kept, Vec<Offer>), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let key = format!("live-{project}");
+        // a branch has its own: the ids of its files are those of main
+        let key = if of.branch.main { format!("live-{}", of.project.id) } else { format!("live-{}-{}", of.project.id, of.branch.id) };
+        Kept::take(dir, &key)
+    }
+
+    fn take(dir: &Path, key: &str) -> Result<(Kept, Vec<Offer>), String> {
         let mut all = Vec::new();
         let mut left = Vec::new();
-        for s in unsaved::left_over(dir, &key)? {
+        for s in unsaved::left_over(dir, key)? {
             let read = std::fs::read(&s.file).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Vec<Offer>>(&b).map_err(|e| e.to_string()));
             match read {
                 Ok(o) => {
@@ -39,7 +45,7 @@ impl Kept {
             }
         }
         all.sort_by_key(|o| o.when);
-        let slot = if left.first().is_some_and(Slot::can_stay) { left.remove(0) } else { unsaved::free(dir, &key)? };
+        let slot = if left.first().is_some_and(Slot::can_stay) { left.remove(0) } else { unsaved::free(dir, key)? };
         let k = Kept { slot };
         k.write(&all)?;
         for s in left {
@@ -113,13 +119,40 @@ impl App {
     // Text an earlier session could not send. `dir`: the folder for unsaved changes.
     pub fn restore_kept(&mut self, dir: &Path) {
         let Some(r) = &mut self.remote else { return };
-        match Kept::open(dir, &r.store.project.id) {
+        match Kept::open(dir, &r.store.goal) {
             Ok((k, offers)) => {
+                r.typing.kept_in = Some(dir.into());
                 r.typing.asked = !offers.is_empty();
                 r.typing.offers = offers;
                 r.typing.keep = Some(k);
             }
             Err(e) => self.cannot("What you type is not kept safe", format!("MPSDE keeps what a server does not have yet for the next start, but something is wrong with that: {e}")),
+        }
+    }
+
+    // Text for a branch that does not exist any more is offered in main.
+    pub(crate) fn offers_of_deleted_branches(&mut self) {
+        let Some(r) = self.remote.as_mut().filter(|r| r.store.goal.branch.main) else { return };
+        let (Some(dir), true) = (r.typing.kept_in.clone(), r.typing.keep.is_some()) else { return };
+        let start = format!("live-{}-", r.store.goal.project.id);
+        let mut gone: Vec<String> = Vec::new();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // live-<project>-<branch>-1.json
+            let Some(branch) = name.strip_prefix(&start).filter(|_| name.ends_with(".json")).and_then(|n| n.get(..36)) else { continue };
+            if Uuid::try_from(branch.to_string()).is_ok() && !r.branches.iter().any(|b| b.id.to_string() == branch) && !gone.iter().any(|g| g == branch) {
+                gone.push(branch.into());
+            }
+        }
+        for b in gone {
+            let Ok((k, offers)) = Kept::take(&dir, &format!("{start}{b}")) else { continue };
+            r.typing.offers.extend(offers.into_iter().map(|o| Offer { why: "You typed it in a branch that was deleted".into(), ..o }));
+            r.typing.asked |= !r.typing.offers.is_empty();
+            r.typing.offers_changed();
+            // first in this window's own file
+            if r.typing.keep_now().is_ok() {
+                let _ = k.write(&[]);
+            }
         }
     }
 
@@ -173,7 +206,9 @@ impl App {
         let t = &mut r.typing;
         let Some(o) = t.offers.first() else { return t.look = None };
         let id = Uuid::try_from(o.file.clone()).ok();
-        let live = id.as_ref().and_then(|id| t.live.texts.get(id)).and_then(|x| x.doc.as_ref()).map(|d| d.text());
+        // not let in any more: the text here has what was typed, and the server does not
+        let over = t.live.over().is_some();
+        let live = if over { o.bases.first().map(String::as_str) } else { id.as_ref().and_then(|id| t.live.texts.get(id)).and_then(|x| x.doc.as_ref()).map(|d| d.text()) };
         let of = (o.when, o.mine.len());
         if live.is_some() && t.look.as_ref().is_some_and(|l| l.of == of && l.now.as_deref() == live) {
             return;
@@ -208,7 +243,7 @@ impl Gui {
         }
         let (Some(o), Some(look)) = (t.offers.first(), &t.look) else { return };
         // it is in the text already
-        if look.now.is_some() && look.lines.is_empty() {
+        if look.now.is_some() && look.lines.is_empty() && t.live.over().is_none() {
             app.status = format!("what you typed in {} is there", o.path);
             return app.drop_offer();
         }

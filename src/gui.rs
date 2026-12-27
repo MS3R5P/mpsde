@@ -6,6 +6,8 @@ use crate::app::{App, Request, Target};
 use crate::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
 use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile};
+use crate::branch_page::Branches;
+use crate::remote::branches::Branch;
 use crate::remote::look::Looks;
 use crate::remote::servers::{Fingerprint, Server, Servers};
 use crate::remote_page::Opening;
@@ -26,6 +28,8 @@ pub struct Gui {
     pub certificate: Option<(Server, Fingerprint)>,
     // the project that is being read from one, or put there
     pub opening: Option<Opening>,
+    // what is done with its branches
+    pub branches: Branches,
     // where the folders for building remote projects are
     pub build_in: PathBuf,
     // the copies of what was typed and a server does not have yet. None: nowhere
@@ -52,6 +56,8 @@ pub enum Leave {
     Quit,
     Close,
     Open(PathBuf),
+    // another branch of the remote project; None: main
+    Branch(Option<Box<Branch>>),
 }
 
 pub struct Leaving {
@@ -79,7 +85,7 @@ impl Gui {
         // a slow disk does not hold up the window
         std::thread::spawn(crate::remote::work::delete_left_over);
         let bridge = crate::mcp::listen(ctx.clone()).map_err(|e| eprintln!("MCP socket: {e}")).ok();
-        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, opening: None, build_in: "/tmp".into(), keep_in: crate::settings::config_dir().map(|d| d.join("unsaved")), leaving: None, app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
+        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, opening: None, branches: Branches::default(), build_in: "/tmp".into(), keep_in: crate::settings::config_dir().map(|d| d.join("unsaved")), leaving: None, app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
@@ -192,6 +198,7 @@ impl Gui {
                 }
             }
             Leave::Open(p) => self.open_project(&p),
+            Leave::Branch(b) => self.open_branch(b),
         }
         self.ctx.request_repaint();
     }
@@ -585,7 +592,7 @@ impl Gui {
     // The window around one project, without the user's settings and without the MCP socket.
     #[cfg(test)]
     pub fn bare(ctx: egui::Context, app: App) -> Gui {
-        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, opening: None, build_in: std::env::temp_dir(), keep_in: None, leaving: None, app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
+        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, opening: None, branches: Branches::default(), build_in: std::env::temp_dir(), keep_in: None, leaving: None, app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
         g.shortcuts_changed();
         g
     }
@@ -613,6 +620,7 @@ impl Gui {
         self.settings_window(ui);
         self.poll_opening();
         self.remote_windows(ui);
+        self.branch_windows(ui);
         self.quick_menu(ui);
         if let Some(r) = self.app.as_mut().and_then(|a| a.request.take()) {
             match r {
@@ -630,6 +638,7 @@ impl Gui {
                         self.set_title();
                     }
                 }
+                Request::Branch(a) => self.branch_asked(a),
                 Request::OpenPath(p) => {
                     self.open_project(&p);
                     // it could not be opened: the one that was open stays, and says why

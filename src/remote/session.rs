@@ -6,10 +6,11 @@ use crate::app::{App, BottomTab, Chain, Message, Where};
 use crate::egui;
 use crate::files::{self, name_of};
 use crate::project::{Config, Paths, ProjectFile};
+use crate::remote::branches::{Branch, Pull};
 use crate::remote::client::Trouble;
 use crate::remote::names;
 use crate::remote::servers::{Commands, Server};
-use crate::remote::store::{Event, Remote, Tree};
+use crate::remote::store::{Event, Goal, Remote, Tree};
 use crate::remote::typing::{Later, Typing};
 use crate::remote::work::Work;
 use crate::workspace::Workspace;
@@ -46,6 +47,10 @@ pub struct Session {
     // versions and deleted files that wait for what was typed
     pub later: Vec<Later>,
     pub version: Option<Receiver<Result<(u64, bool), Trouble>>>,
+    // of the project: main first, then the newest
+    pub branches: Vec<Branch>,
+    // the open ones
+    pub pulls: Vec<Pull>,
 }
 
 // A build, or a Program or Debug without one, on its way to having its files in the folder.
@@ -99,17 +104,28 @@ pub fn has_relative(p: &Paths) -> bool {
     full(&given) != given
 }
 
+impl Goal {
+    // What a yes to the project's commands counts for. In main and in one's own branches it is the
+    // project; in somebody else's branch it is that branch and its author, whose code runs then.
+    pub fn approval(&self) -> String {
+        match self.branch.created_by.as_ref().filter(|p| p.username != self.me) {
+            Some(p) => format!("{} {} {}", self.project.id, self.branch.id, p.username),
+            None => self.project.id.to_string(),
+        }
+    }
+}
+
 impl Session {
     pub fn new(store: Remote, work: Work, ctx: &egui::Context) -> Session {
-        let server = store.server.clone();
+        let server = store.goal.server.clone();
         let typing = Typing::new(&store, ctx);
-        Session { store: Arc::new(store), typing, server, work: Arc::new(work), text: String::new(), rev: 0, wrong: None, software: false, ready: None, ask: None, building: None, saving: None, saved: None, putting: None, later: Vec::new(), version: None }
+        Session { store: Arc::new(store), typing, server, work: Arc::new(work), text: String::new(), rev: 0, wrong: None, software: false, ready: None, ask: None, building: None, saving: None, saved: None, putting: None, later: Vec::new(), version: None, branches: Vec::new(), pulls: Vec::new() }
     }
 
     // The .mpsde file the server has, for this PC.
     fn config(&self, path: &Path, text: &str) -> Result<Config, String> {
         let mut file = names::check_project(text)?;
-        file.paths = self.server.projects.get(&self.store.project.slug).map(full).unwrap_or_default();
+        file.paths = self.server.projects.get(&self.store.goal.project.slug).map(full).unwrap_or_default();
         let mut cfg = Config::resolve(file, path);
         cfg.software_breakpoints |= self.software;
         Ok(cfg)
@@ -117,7 +133,7 @@ impl Session {
 
     // The user has seen these on this PC, and let them run.
     fn approved(&self, c: &Commands) -> bool {
-        self.server.approved.get(&self.store.project.id.to_string()) == Some(c)
+        self.server.approved.get(&self.store.goal.approval()) == Some(c)
     }
 
     pub fn is_saving(&self) -> bool {

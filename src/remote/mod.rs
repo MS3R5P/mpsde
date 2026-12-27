@@ -1,6 +1,7 @@
 // Projects that live on a server the team runs (mpsde-server). Its API.md is the contract.
 
 pub mod api;
+pub mod branches;
 pub mod client;
 pub mod doc;
 #[cfg(test)]
@@ -17,6 +18,9 @@ pub mod store;
 #[cfg(test)]
 #[allow(dead_code)]
 pub mod team;
+#[cfg(test)]
+#[allow(dead_code)]
+pub mod twigs;
 pub mod offers;
 pub mod typing;
 pub mod upload;

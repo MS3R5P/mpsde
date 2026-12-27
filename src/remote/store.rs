@@ -7,6 +7,7 @@
 
 use crate::egui;
 use crate::remote::api::{Content, FileEntry, FileKind, Place, Project, Role, Sha, Snapshot, Uuid};
+use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
 use crate::remote::live::{Change, LiveFile};
 use crate::remote::names::{self, Clashes};
@@ -231,6 +232,7 @@ struct State {
     saving: usize,
     name: String,
     role: Role,
+    branch: Branch,
     news: News,
     // the texts that are open for typing, as they are here now: newer than any list of files
     live: HashMap<Uuid, (Sha, Content)>,
@@ -262,9 +264,18 @@ struct Inner {
     ctx: egui::Context,
 }
 
-pub struct Remote {
+// What is to be opened, and for whom.
+#[derive(Clone)]
+pub struct Goal {
     pub server: Server,
     pub project: Project,
+    pub branch: Branch,
+    // one's own username there
+    pub me: String,
+}
+
+pub struct Remote {
+    pub goal: Goal,
     inner: Arc<Inner>,
     tasks: Sender<Task>,
 }
@@ -278,23 +289,23 @@ pub enum Opened {
 
 impl Remote {
     // Waits for the server: not for the window's thread. `say` gets what is going on.
-    pub fn open(client: Client, server: Server, project: Project, root: PathBuf, ctx: egui::Context, say: impl Fn(String)) -> Result<Opened, Trouble> {
-        let place = Place { project: project.id.clone(), branch: project.main.clone() };
+    pub fn open(client: Client, goal: Goal, root: PathBuf, ctx: egui::Context, say: impl Fn(String)) -> Result<Opened, Trouble> {
+        let place = Place { project: goal.project.id.clone(), branch: goal.branch.id.clone() };
         let tree = read(&client, &place, &Tree::default(), &say)?;
-        if tree.files.is_empty() {
+        if tree.files.is_empty() && goal.branch.main {
             return Ok(Opened::Empty);
         }
         if tree.project_file().is_none() {
             return Err(Trouble::Here("The project has no .mpsde file".into()));
         }
         let tree = Arc::new(tree);
-        let state = State { confirmed: tree.clone(), pending: VecDeque::new(), shown: tree, built: None, held: false, events: Vec::new(), doing: None, saving: 0, name: project.name.clone(), role: project.role, news: News::default(), live: HashMap::new() };
+        let state = State { confirmed: tree.clone(), pending: VecDeque::new(), shown: tree, built: None, held: false, events: Vec::new(), doing: None, saving: 0, name: goal.project.name.clone(), role: goal.project.role, branch: goal.branch.clone(), news: News::default(), live: HashMap::new() };
         let inner = Arc::new(Inner { client, place, root, state: Mutex::new(state), ctx });
         let (tasks, rx) = channel();
         let mine = inner.clone();
         // it ends when the project is closed, after what was still on its way
         std::thread::spawn(move || mine.work(rx));
-        Ok(Opened::Project(Box::new(Remote { server, project, inner, tasks })))
+        Ok(Opened::Project(Box::new(Remote { goal, inner, tasks })))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -317,6 +328,22 @@ impl Remote {
         self.state().name = name;
     }
 
+    // As the server described it last.
+    pub fn branch(&self) -> Branch {
+        self.state().branch.clone()
+    }
+
+    pub fn set_branch(&self, b: &Branch) {
+        let mut s = self.state();
+        if s.branch.id == b.id {
+            s.branch = b.clone();
+        }
+    }
+
+    pub fn place(&self) -> Place {
+        self.inner.place.clone()
+    }
+
     // Was it another one?
     pub fn set_role(&self, role: Role) -> bool {
         std::mem::replace(&mut self.state().role, role) != role
@@ -330,14 +357,14 @@ impl Remote {
     // ---- what this person may not do, and why
 
     pub fn no_changes(&self) -> Option<&'static str> {
-        (self.role() == Role::Contributor).then_some("You are a contributor: only maintainers and admins change files in main")
+        (self.role() == Role::Contributor && self.goal.branch.main).then_some("You are a contributor: only maintainers and admins change files in main")
     }
 
     pub fn no_settings(&self) -> Option<&'static str> {
         (self.role() != Role::Admin).then_some("Only admins of the project change its .mpsde file")
     }
 
-    // Whether this person types in main at all. Whether a text can be typed in now: typing.rs.
+    // Whether this person types in this branch at all. Whether a text can be typed in now: typing.rs.
     pub fn no_typing(&self) -> Option<&'static str> {
         self.no_changes()
     }
@@ -645,7 +672,7 @@ impl Inner {
                 }
                 Task::Version(reply) => {
                     self.say(Some("making a version".into()));
-                    let _ = reply.send(self.client.make_version(&self.place));
+                    let _ = reply.send(self.client.version(&self.place).map(|(v, new)| (v.number, new)));
                 }
                 Task::SaveProject { path, text, base, reply } => {
                     self.say(Some("saving the project file".into()));
@@ -903,8 +930,9 @@ mod tests {
 
     fn open(t: &Team) -> Box<Remote> {
         let c = Client::new(&t.server());
-        let p = c.me().unwrap().projects.remove(0);
-        match Remote::open(c, t.server(), p, ROOT.into(), egui::Context::default(), |_| ()).unwrap() {
+        let project = c.me().unwrap().projects.remove(0);
+        let branch = Branch::main(&project.main);
+        match Remote::open(c, Goal { server: t.server(), project, branch, me: "ana".into() }, ROOT.into(), egui::Context::default(), |_| ()).unwrap() {
             Opened::Project(r) => r,
             Opened::Empty => panic!("empty"),
         }

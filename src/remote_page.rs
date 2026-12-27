@@ -1,18 +1,19 @@
 // The start page's list of remote projects, opening one, and what has to be asked about them: a
 // certificate nobody vouches for, commands that are new, a folder to upload.
 
-use crate::app::App;
+use crate::app::{App, Message};
 use crate::dialog;
 use crate::egui::{self, Frame, Margin, RichText, Ui, vec2};
 use crate::gui::{Gui, start_note, start_row};
 use crate::icons::Icon;
 use crate::remote::api::{Me, Project, Role};
+use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
 use crate::remote::look::Job;
 use crate::remote::names::is_invisible;
 use crate::remote::servers::{Commands, Fingerprint, Server};
 use crate::remote::session::Session;
-use crate::remote::store::{Opened, Remote};
+use crate::remote::store::{Goal, Opened, Remote};
 use crate::remote::upload::{self, Plan};
 use crate::remote::work::Work;
 use crate::theme;
@@ -23,8 +24,7 @@ use std::sync::{Arc, Mutex};
 
 // A project on its way from a server, or a folder on its way to one.
 pub struct Opening {
-    pub server: Server,
-    pub project: Project,
+    pub goal: Goal,
     step: Step,
     said: Arc<Mutex<String>>,
     // ends what is still being read or sent
@@ -39,6 +39,12 @@ enum Step {
     Look(Receiver<Plan>),
     Ask(Box<Plan>),
     Send(Job<()>),
+}
+
+impl Opening {
+    pub fn said(&self) -> String {
+        self.said.lock().unwrap().clone()
+    }
 }
 
 impl Drop for Opening {
@@ -104,7 +110,7 @@ impl Gui {
                     Some(Ok(me)) if me.projects.is_empty() => start_note(ui, "You have no role in a project there yet. Ask who runs the server."),
                     Some(Ok(me)) => {
                         for p in &me.projects {
-                            let opening = self.opening.as_ref().filter(|o| o.server == *s && o.project.id == p.id);
+                            let opening = self.opening.as_ref().filter(|o| o.goal.server == *s && o.goal.project.id == p.id);
                             if start_row(ui, &p.name, p.role.name(), "").clicked() && opening.is_none() {
                                 act = Some(Act::Open(s.clone(), p.clone()));
                             }
@@ -134,35 +140,43 @@ impl Gui {
             }
             Some(Act::Again(s)) => self.looks.ask(&self.ctx, &s),
             Some(Act::Certificate(s, f)) => self.certificate = Some((s, f)),
-            Some(Act::Open(s, p)) => self.fetch_project(s, p),
+            Some(Act::Open(server, project)) => {
+                let me = self.looks.of(&server).and_then(|l| l.said.as_ref()?.as_ref().ok()).map(|m| m.person.username.clone()).unwrap_or_default();
+                let branch = Branch::main(&project.main);
+                self.fetch_project(Goal { server, project, branch, me });
+            }
             Some(Act::Cancel) => self.opening = None,
             Some(Act::Fill) => dialog::open(&self.ctx, fill_id(), dialog::Kind::Folder, rfd::AsyncFileDialog::new().set_title("Folder of the MPSDE project to upload")),
         }
     }
 
     // Read a project of a server; `poll_opening` shows it when it is here.
-    pub fn fetch_project(&mut self, server: Server, project: Project) {
+    pub fn fetch_project(&mut self, goal: Goal) {
         self.error = None;
-        let (client, said) = (Client::new(&server), Arc::new(Mutex::new("asking the server".to_string())));
+        let (client, said) = (Client::new(&goal.server), Arc::new(Mutex::new("asking the server".to_string())));
         let stop = client.stop.clone();
-        let (s, p, text, ctx) = (server.clone(), project.clone(), said.clone(), self.ctx.clone());
+        let (g, text, ctx) = (goal.clone(), said.clone(), self.ctx.clone());
         let tmp = self.build_in.clone();
         let job = Job::start(&self.ctx, move || {
-            let work = Work::open(&tmp, &format!("{}-{}", s.address.host, p.slug)).map_err(Trouble::Here)?;
+            let mut g = g;
+            if g.me.is_empty() {
+                g.me = client.me()?.person.username;
+            }
+            let work = Work::open(&tmp, &format!("{}-{}", g.server.address.host, g.project.slug)).map_err(Trouble::Here)?;
             let wake = ctx.clone();
-            let opened = Remote::open(client, s, p, work.dir.clone(), ctx, |t| {
+            let opened = Remote::open(client, g, work.dir.clone(), ctx, |t| {
                 *text.lock().unwrap() = t;
                 wake.request_repaint();
             })?;
             Ok((work, opened))
         });
-        self.opening = Some(Opening { server, project, step: Step::Open(job), said, stop });
+        self.opening = Some(Opening { goal, step: Step::Open(job), said, stop });
     }
 
     pub fn poll_opening(&mut self) {
         let picked = dialog::picked(&self.ctx, fill_id());
         let Some(o) = &mut self.opening else { return };
-        let failed = |o: &Opening, e: &dyn std::fmt::Display| format!("{}: {e}", o.project.name);
+        let failed = |o: &Opening, e: &dyn std::fmt::Display| format!("{}: {e}", o.goal.project.name);
         match &mut o.step {
             Step::Open(job) => match job.take() {
                 None => {}
@@ -174,8 +188,13 @@ impl Gui {
                     self.show_remote(*store, work);
                 }
                 Some(Err(e)) => {
-                    self.error = Some(failed(o, &e));
+                    let text = failed(o, &e);
                     self.opening = None;
+                    match &mut self.app {
+                        // what is open stays
+                        Some(app) => app.message = Some(Message { title: "The branch was not opened".into(), text: format!("{text}."), offer: None }),
+                        None => self.error = Some(text),
+                    }
                 }
             },
             Step::Empty => {
@@ -199,8 +218,8 @@ impl Gui {
             Step::Send(job) => match job.take() {
                 None => {}
                 Some(Ok(())) => {
-                    let (s, p) = (o.server.clone(), o.project.clone());
-                    self.fetch_project(s, p);
+                    let goal = o.goal.clone();
+                    self.fetch_project(goal);
                 }
                 Some(Err(e)) => {
                     self.error = Some(failed(o, &e));
@@ -229,7 +248,13 @@ impl Gui {
                 self.shortcuts_changed();
                 self.set_title();
             }
-            Err(e) => self.error = Some(format!("{name}: {e}")),
+            Err(e) => {
+                let text = format!("{name}: {e}");
+                match &mut self.app {
+                    Some(app) => app.message = Some(Message { title: "The branch was not opened".into(), text, offer: None }),
+                    None => self.error = Some(text),
+                }
+            }
         }
     }
 
@@ -241,7 +266,7 @@ impl Gui {
         let (mut yes, mut no) = (false, false);
         let ok = plan.problems.is_empty();
         window(ui, "upload", |ui| {
-            ui.label(RichText::new(format!("Upload {} to {}?", crate::files::name_of(&plan.dir), o.project.name)).font(theme::semibold(15.0)));
+            ui.label(RichText::new(format!("Upload {} to {}?", crate::files::name_of(&plan.dir), o.goal.project.name)).font(theme::semibold(15.0)));
             ui.add_space(10.0);
             let text = if ok {
                 let size = if plan.size < 1_000_000 { format!("{} KB", plan.size.div_ceil(1000)) } else { format!("{:.1} MB", plan.size as f64 / 1e6) };
@@ -278,17 +303,17 @@ impl Gui {
         } else if yes && let Step::Ask(plan) = std::mem::replace(&mut o.step, Step::Empty) {
             // the tools of this PC, for when the project opens. The rest works without them
             if plan.paths != Default::default() {
-                let (slug, paths) = (o.project.slug.clone(), plan.paths.clone());
-                match self.servers.keep(&o.server, |s| {
+                let (slug, paths) = (o.goal.project.slug.clone(), plan.paths.clone());
+                match self.servers.keep(&o.goal.server, |s| {
                     s.projects.insert(slug, paths);
                 }) {
-                    Ok(s) => o.server = s,
+                    Ok(s) => o.goal.server = s,
                     Err(e) => self.error = Some(e),
                 }
             }
-            let client = Client::new(&o.server);
+            let client = Client::new(&o.goal.server);
             o.stop = client.stop.clone();
-            let (p, said, ctx) = (o.project.clone(), o.said.clone(), self.ctx.clone());
+            let (p, said, ctx) = (o.goal.project.clone(), o.said.clone(), self.ctx.clone());
             o.step = Step::Send(Job::start(&self.ctx, move || {
                 plan.send(&client, &p, |t| {
                     *said.lock().unwrap() = t;
@@ -302,14 +327,15 @@ impl Gui {
     fn commands_window(&mut self, ui: &mut Ui) {
         let Some(app) = &mut self.app else { return };
         let Some((commands, r)) = app.remote.as_ref().and_then(|r| Some((r.ask.clone()?, r))) else { return };
-        let before = r.server.approved.get(&r.store.project.id.to_string()).cloned();
+        let before = r.server.approved.get(&r.store.goal.approval()).cloned();
+        let author = r.store.goal.branch.created_by.as_ref().filter(|p| p.username != r.store.goal.me).map(|p| format!(" The branch {} was written by {}: it is their code that runs then. A yes counts for this branch only.", r.store.branch().name, p.display_name)).unwrap_or_default();
         let c = theme::c();
         let (mut yes, mut no) = (false, false);
         window(ui, "commands", |ui| {
             let title = if before.is_some() { "The project's commands have changed" } else { "Run this project's commands?" };
             ui.label(RichText::new(title).font(theme::semibold(15.0)));
             ui.add_space(10.0);
-            let text = format!("They come from {} on {} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.", r.store.name(), r.server.address);
+            let text = format!("They come from {} on {} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.{author}", r.store.name(), r.server.address);
             ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap());
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 let old = before.unwrap_or_default();
@@ -347,8 +373,11 @@ impl Gui {
     pub fn let_run(&mut self, commands: Commands) {
         let Some(app) = &mut self.app else { return };
         let Some(r) = &app.remote else { return };
-        let id = r.store.project.id.to_string();
+        let id = r.store.goal.approval();
+        // those for branches that are gone are of no use any more
+        let (others, there) = (format!("{} ", r.store.goal.project.id), r.branches.iter().map(|b| b.id.to_string()).collect::<Vec<_>>());
         match self.servers.keep(&r.server, |s| {
+            s.approved.retain(|k, _| there.is_empty() || k.strip_prefix(&others).is_none_or(|k| there.iter().any(|b| k.starts_with(b))));
             s.approved.insert(id, commands);
         }) {
             Ok(s) => app.commands_seen(Some(s)),
@@ -460,7 +489,7 @@ fn visible(command: &str) -> String {
 fn opening_row(ui: &mut Ui, o: &Opening, act: &mut Option<Act>) {
     Frame::new().inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 10 }).show(ui, |ui| {
         let empty = matches!(o.step, Step::Empty | Step::Ask(_));
-        let admin = o.project.role == Role::Admin;
+        let admin = o.goal.project.role == Role::Admin;
         let text = match (empty, admin) {
             (false, _) => o.said.lock().unwrap().clone(),
             (true, true) => "This project has no files yet. You can fill it with the folder of a project on this PC.".into(),
@@ -905,7 +934,8 @@ pub(crate) mod tests {
         let Some(Ok(me)) = &look.said else { unreachable!() };
         let (s, p) = (look.server.clone(), me.projects.iter().find(|p| p.name == var("MPSDE_TRY_OPEN")).unwrap().clone());
         let start = Instant::now();
-        w.g.fetch_project(s, p);
+        let branch = Branch::main(&p.main);
+        w.g.fetch_project(Goal { server: s, project: p, branch, me: who });
         if let Ok(from) = std::env::var("MPSDE_TRY_FILL") {
             w.until("empty", |g| matches!(&g.opening, Some(o) if matches!(o.step, Step::Empty)));
             w.g.ctx.data_mut(|d| d.insert_temp(fill_id(), PathBuf::from(from)));

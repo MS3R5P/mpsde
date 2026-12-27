@@ -2,13 +2,14 @@
 // what others type comes back, without moving the cursor, the selection or what is on the screen.
 // The document always wins: the editor shows it, and only adds what was typed since the last frame.
 
-use crate::app::{App, Message, Where};
+use crate::app::{self, App, Message, Where};
 use crate::egui::{self, text::CCursor, text::CCursorRange};
 use crate::panes::source_id;
 use crate::remote::api::Uuid;
+use crate::remote::branches::PullState;
 use crate::remote::doc::{self, Place, Typed};
 use crate::remote::line::Line;
-use crate::remote::live::{Event, Live, Offer};
+use crate::remote::live::{Event, Live, Offer, Out};
 use crate::remote::offers::{Kept, Look, Trying};
 use crate::remote::store::Remote;
 use crate::theme;
@@ -47,6 +48,8 @@ pub struct Typing {
     pub look: Option<Look>,
     // the file for that and for what is not sent yet
     pub keep: Option<Kept>,
+    // and the folder it is in
+    pub kept_in: Option<PathBuf>,
     // since when something is not sent, and what the file has: the marks, and the offers' count
     unsent: Option<Instant>,
     written: ((u64, u64), u64),
@@ -121,7 +124,7 @@ impl Typing {
     pub fn new(store: &Remote, ctx: &egui::Context) -> Typing {
         let c = ctx.clone();
         let line = Line::new(store.client(), Arc::new(move || c.request_repaint()));
-        Typing { live: Live::new(store.project.id.clone(), store.project.main.clone(), Instant::now()), line, wanted: Vec::new(), shown: None, told: None, composing: None, stored: Instant::now(), kept: HashMap::new(), offers: Vec::new(), asked: false, trying: None, look: None, keep: None, unsent: None, written: Default::default(), wrote: Instant::now(), rev: 0 }
+        Typing { live: Live::new(store.place().project, store.place().branch, Instant::now()), line, wanted: Vec::new(), shown: None, told: None, composing: None, stored: Instant::now(), kept: HashMap::new(), offers: Vec::new(), asked: false, trying: None, look: None, keep: None, kept_in: None, unsent: None, written: Default::default(), wrote: Instant::now(), rev: 0 }
     }
 
     fn is_composing(&self) -> bool {
@@ -165,6 +168,10 @@ impl Typing {
         k.write(&left)?;
         (self.written, self.wrote) = (state, now);
         Ok(())
+    }
+
+    pub fn keep_now(&mut self) -> Result<(), String> {
+        self.keep(&egui::Context::default(), Instant::now(), true)
     }
 
     // How the connection is, for the status bar: in short, and more about it. `true`: not well.
@@ -386,7 +393,36 @@ impl App {
             // a merge or a restore changed the texts, not somebody's typing
             Event::Version(n, why) if matches!(why.as_str(), "merge" | "restore") => self.status = format!("a {why} changed the project: version {n}"),
             Event::Version(..) => {}
-            Event::Out(why) => self.message = Some(Message { title: "No longer connected to this project".into(), text: format!("{why}. What is open here stays until you close the project."), offer: None }),
+            Event::Branches(b) => {
+                if let Some(b) = b.iter().find(|b| b.id == r.store.goal.branch.id) {
+                    r.store.set_branch(b);
+                }
+                r.branches = b;
+                self.offers_of_deleted_branches();
+            }
+            Event::Pulls(p) => r.pulls = p,
+            Event::Branch(b, deleted) => {
+                r.store.set_branch(&b);
+                let at = r.branches.iter().position(|x| x.id == b.id);
+                match (at, deleted) {
+                    (Some(i), true) => drop(r.branches.remove(i)),
+                    (Some(i), false) => r.branches[i] = b,
+                    // behind main, the newest first
+                    (None, false) => r.branches.insert(r.branches.len().min(1), b),
+                    (None, true) => {}
+                }
+            }
+            Event::Pull(p) => {
+                r.pulls.retain(|x| x.number != p.number);
+                if p.state == PullState::Open {
+                    r.pulls.insert(0, p);
+                }
+            }
+            Event::Out(Out::Branch, why) if !r.store.goal.branch.main => {
+                let text = format!("{why}. What is open here stays until you open something else. What you typed and the server does not have is kept, and offered to you in main.");
+                self.message = Some(Message { title: "This branch is gone".into(), text, offer: Some(app::Offer::OpenMain) });
+            }
+            Event::Out(_, why) => self.message = Some(Message { title: "No longer connected to this project".into(), text: format!("{why}. What is open here stays until you close the project."), offer: None }),
             Event::Offer(o) => {
                 r.typing.offers.push(o);
                 r.typing.asked = true;

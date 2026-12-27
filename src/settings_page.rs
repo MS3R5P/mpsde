@@ -521,7 +521,7 @@ fn save_remote(app: &mut App, servers: &mut Servers, draft: &ProjectFile, cfg: &
         if crate::remote::session::has_relative(&draft.paths) {
             return Err("Not saved: the paths have to be full ones, from / on.".into());
         }
-        let (slug, paths) = (r.store.project.slug.clone(), draft.paths.clone());
+        let (slug, paths) = (r.store.goal.project.slug.clone(), draft.paths.clone());
         let now = servers.keep(&r.server, |s| {
             s.projects.insert(slug, paths);
         })?;

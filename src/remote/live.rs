@@ -7,6 +7,7 @@
 // person can get their own text back as an `Offer`, and it can be put in again without doubling it.
 
 use crate::remote::api::{FileKind, Role, Sha, Uuid};
+use crate::remote::branches::{Branch, Pull, clean_branches};
 use crate::remote::client::{Trouble, plain};
 use crate::remote::doc::{self, Doc, Place, Typed};
 use data_encoding::BASE64;
@@ -55,9 +56,22 @@ pub enum Event {
     Name(String),
     // another state of the branch became a version: its number, and why
     Version(u64, String),
+    // all branches of the project, and its open pull requests
+    Branches(Vec<Branch>),
+    Pulls(Vec<Pull>),
+    // one of them is new or another one than before; true: it was deleted
+    Branch(Branch, bool),
+    Pull(Pull),
     // no longer in the project, or not let in any more
-    Out(String),
+    Out(Out, String),
     Offer(Offer),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Out {
+    // only the branch is gone
+    Branch,
+    Project,
 }
 
 // A file as the live list has it. Only what is not a text has its SHA-256 here.
@@ -641,6 +655,16 @@ impl Live {
         self.stage = Stage::Over;
     }
 
+    // Not let in any more. What did not get there is offered.
+    fn out_of(&mut self, out: Out, why: String) {
+        self.end(why.clone());
+        for (f, t) in &mut self.texts {
+            self.events.extend(t.all_offers(f, &why));
+            t.unsent = Unsent::default();
+        }
+        self.events.push(Event::Out(out, why));
+    }
+
     pub fn got(&mut self, m: Got, now: Instant) {
         match m {
             Got::Up => {
@@ -689,6 +713,7 @@ impl Live {
             "welcome" => self.welcome(v, now),
             "joined" => self.joined(v, now),
             "left" => {
+                let out = if text("reason") == "branch_deleted" { Out::Branch } else { Out::Project };
                 let why = match text("reason") {
                     "asked" => return,
                     "reload" => {
@@ -699,12 +724,7 @@ impl Live {
                     "branch_deleted" => "The branch was deleted",
                     _ => "You are no longer in this project",
                 };
-                self.end(why.into());
-                for (f, t) in &mut self.texts {
-                    self.events.extend(t.all_offers(f, why));
-                    t.unsent = Unsent::default();
-                }
-                self.events.push(Event::Out(why.into()));
+                self.out_of(out, why.into());
             }
             "tree" => {
                 let Some(seq) = v["seq"].as_u64() else { return };
@@ -725,6 +745,16 @@ impl Live {
                 }
             }
             "version" => self.events.push(Event::Version(v["version"]["number"].as_u64().unwrap_or(0), plain(v["version"]["reason"].as_str().unwrap_or(""), 30))),
+            "branch" => {
+                if let Ok(b) = Branch::deserialize(&v["branch"]) {
+                    self.events.extend(clean_branches(vec![b]).pop().map(|b| Event::Branch(b, v["deleted"] == true)));
+                }
+            }
+            "pull" => {
+                if let Ok(p) = Pull::deserialize(&v["pull"]) {
+                    self.events.push(Event::Pull(p.clean()));
+                }
+            }
             "peers" => self.set_peers(&v["peers"]),
             "role" => {
                 self.set_role(v);
@@ -808,6 +838,12 @@ impl Live {
         if let Some(f) = files {
             self.events.push(Event::Files(f));
         }
+        if let Ok(b) = Vec::<Branch>::deserialize(&v["branches"]) {
+            self.events.push(Event::Branches(clean_branches(b)));
+        }
+        if let Ok(p) = Vec::<Pull>::deserialize(&v["pulls"]) {
+            self.events.push(Event::Pulls(p.into_iter().map(Pull::clean).collect()));
+        }
         for t in self.texts.values_mut() {
             (t.wrong, t.again) = (None, 0);
         }
@@ -838,8 +874,7 @@ impl Live {
             }
             return match code {
                 "not_found" | "forbidden" => {
-                    self.end("You are no longer in this project, or its branch is gone".into());
-                    self.events.push(Event::Out(self.why.clone()));
+                    self.out_of(Out::Branch, "You are no longer in this project, or its branch is gone".into());
                 }
                 _ => self.lost(message, now),
             };

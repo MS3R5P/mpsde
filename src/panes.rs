@@ -180,6 +180,12 @@ impl App {
                         ui.add_space(14.0);
                         self.git_menus(ui, &repo, room);
                     });
+                } else if self.remote.is_some() {
+                    let room = ui.available_width() - 28.0;
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(14.0);
+                        self.branch_menu(ui, room);
+                    });
                 }
             });
         });
@@ -211,6 +217,7 @@ impl App {
                 Offer::Delete(_) if self.remote.is_some() => "Delete",
                 Offer::Delete(_) => "Move to Trash",
                 Offer::StopDebugging => "Stop debugging",
+                Offer::OpenMain => "Open main",
             });
             let (act, close) = corner(ui, &m.title, &m.text, action, true);
             if let Some(o) = self.message.take_if(|_| act || close).and_then(|m| m.offer).filter(|_| act) {
@@ -2021,14 +2028,14 @@ fn lower_tabs(ui: &mut Ui, tab: &mut bool) {
     widgets::tabs(ui, "lower-left", tab, &[Tab::new(false, "Breakpoints"), Tab::new(true, "Git")], theme::TAB_H);
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub(crate) fn section(ui: &mut Ui, title: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(title).font(theme::semibold(10.5)).color(theme::c().tx3));
 }
 
 // A row of a git menu: the name, who and when at the right, and below it the last commit as far as
 // it fits. It is small, so that names and messages have room. `taken`: what is at the right already.
-fn git_item(ui: &mut Ui, on: bool, enabled: bool, name: &str, right: &str, second: &str, taken: f32) -> egui::Response {
+pub(crate) fn git_item(ui: &mut Ui, on: bool, enabled: bool, name: &str, right: &str, second: &str, taken: f32) -> egui::Response {
     let c = theme::c();
     let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), if enabled { Sense::click() } else { Sense::hover() });
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, on, name));

@@ -1,5 +1,5 @@
-// For the tests: a server with one project, as API.md describes it (C2 to C18 and live
-// editing, which is in `host`), on top of `fake`.
+// For the tests: a server with one project, as API.md describes it (C2 to C18, and live editing,
+// which is in `host`), on top of `fake`. The other branches, locks and pull requests are in `twigs`.
 
 use crate::remote::api::{Content, Sha, bundle, tests::unbundle_all};
 use crate::remote::fake::{Asked, Cert, Fake, Stream, error, http, websocket};
@@ -7,6 +7,7 @@ use crate::remote::host::{Host, Said};
 use crate::remote::live::Give;
 use crate::remote::names;
 use crate::remote::servers::{Server, tests::PAT};
+use crate::remote::twigs::{Made, Pulled, Taken, Twig};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
@@ -46,10 +47,24 @@ pub struct State {
     pub cuts: u32,
     // what each version was made of
     pub versions: Vec<Vec<(String, Sha)>>,
+    // and the rest about it, in the same order
+    pub made: Vec<Made>,
+    // the branch that files, folders and host are of: main, but while another one is asked for
+    pub here: u32,
+    // the published branches
+    pub twigs: Vec<Twig>,
+    pub locks: Vec<Taken>,
+    pub pulls: Vec<Pulled>,
     // the list as those who are connected know it
-    told: (Vec<(u32, String, u64)>, Vec<String>),
-    ids: u32,
+    pub told: Told,
+    // why it changes now
+    pub why: &'static str,
+    pub ids: u32,
 }
+
+pub type Told = (Vec<(u32, String, u64)>, Vec<String>);
+
+pub const MAIN: u32 = 901;
 
 pub struct Team {
     pub fake: Fake,
@@ -85,7 +100,7 @@ impl State {
 
     // `files` takes what was typed, the texts of files that are gone go, and those who are connected
     // hear of what is new in the list.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         let gone: Vec<u32> = self.told.0.iter().map(|f| f.0).filter(|id| !self.files.iter().any(|f| f.id == *id)).collect();
         for id in &gone {
             if self.host.texts.contains_key(&uuid(*id)) {
@@ -118,22 +133,30 @@ impl State {
         }
         changes.extend(self.folders.iter().filter(|f| !before.1.contains(f)).map(|f| json!({ "op": "folder_add", "path": f })));
         changes.extend(before.1.iter().filter(|f| !self.folders.contains(f)).map(|f| json!({ "op": "folder_remove", "path": f })));
-        self.host.tree("edit", json!(changes));
+        self.host.tree(self.why, json!(changes));
     }
 
-    fn role_of(&self, who: &str) -> &str {
+    pub fn role_of(&self, who: &str) -> &str {
         self.roles.get(who).unwrap_or(&self.role)
     }
 
     // One turn of somebody's live connection.
     fn live(&mut self, conn: u32, who: &str, said: Option<Give>) -> Vec<Said> {
-        self.host.role = self.role_of(who).into();
-        if self.role_of(who) == "contributor" { self.host.readers.insert(who.into()) } else { self.host.readers.remove(who) };
-        if let Some(g) = said {
-            self.host.on(conn, g);
-            self.settle();
+        if let Some(Give::Text(t)) = &said {
+            self.walk_over(conn, &serde_json::from_str(t).unwrap());
         }
-        self.host.take(conn)
+        let role = self.role_of(who).to_string();
+        let (branches, pulls) = (self.branch_list(), self.open_pulls());
+        self.with(self.branch_of(conn), |s| {
+            (s.host.role, s.host.branches, s.host.pulls) = (role.clone(), branches, pulls);
+            if role == "contributor" && s.here == MAIN { s.host.readers.insert(who.into()) } else { s.host.readers.remove(who) };
+            if let Some(g) = said {
+                s.host.on(conn, g);
+                s.settle();
+            }
+            s.host.take(conn)
+        })
+        .unwrap()
     }
 
     pub fn text(&self, path: &str) -> Option<String> {
@@ -146,7 +169,7 @@ impl State {
         all
     }
 
-    fn entry(&self, f: &Entry) -> Value {
+    pub fn entry(&self, f: &Entry) -> Value {
         let content = &self.contents[&f.sha];
         let kind = if names::is_project_name(&f.path) { "mpsde" } else if content.contains(&0) { "binary" } else { "text" };
         json!({ "id": uuid(f.id), "path": f.path, "kind": kind, "size": f.size, "sha256": f.sha.to_string(), "executable": f.executable, "line_ends": null, "rev": f.rev })
@@ -162,7 +185,6 @@ impl State {
 
     fn answer(&mut self, a: &Asked) -> Vec<u8> {
         let v: Value = serde_json::from_slice(&a.body).unwrap_or_default();
-        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let path = a.path.strip_prefix("/api/v1").unwrap();
         let who = who(a);
         let role = self.role_of(&who).to_string();
@@ -171,23 +193,32 @@ impl State {
         }
         assert!(a.head.contains("\r\nMPSDE-Protocol: 1\r\n"));
         if path == "/me" {
-            return http(200, json!({ "person": { "username": who, "display_name": format!("{who} K.") }, "pat": { "name": "x", "expires_at": null }, "projects": [{ "id": uuid(900), "name": "Motor control", "slug": "motor", "role": role, "main": uuid(901) }] }).to_string());
+            return http(200, json!({ "person": { "username": who, "display_name": format!("{who} K.") }, "pat": { "name": "x", "expires_at": null }, "projects": [{ "id": uuid(900), "name": "Motor control", "slug": "motor", "role": role, "main": uuid(MAIN) }] }).to_string());
         }
         let path = path.strip_prefix(&format!("/projects/{}/", uuid(900))).unwrap();
-        let rest = path.strip_prefix(&format!("branches/{}/", uuid(901))).unwrap_or(path);
-        let may = role != "contributor" || matches!(rest, "snapshot" | "contents" | "contents/fetch" | "versions");
+        if let Some(said) = self.about_branches(a.method.as_str(), path, &v, &who) {
+            return said;
+        }
+        let Some((id, rest)) = path.strip_prefix("branches/").and_then(|p| p.split_once('/')) else { return self.on_branch(a, path, &v, &role) };
+        self.with(u32::from_str_radix(&id[..8], 16).unwrap(), |s| {
+            let said = s.on_branch(a, rest, &v, &role);
+            s.settle();
+            said
+        })
+        .unwrap_or_else(|| error(404, "not_found", json!({})))
+    }
+
+    fn on_branch(&mut self, a: &Asked, rest: &str, v: &Value, role: &str) -> Vec<u8> {
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        let may = role != "contributor" || self.here != MAIN || matches!(rest, "snapshot" | "contents" | "contents/fetch" | "versions");
         if !may {
             return error(403, "forbidden", json!({}));
         }
         match (a.method.as_str(), rest) {
             ("POST", "snapshot") => http(200, json!({ "taken_at": "x", "version": null, "files": self.files.iter().map(|f| self.entry(f)).collect::<Vec<_>>(), "folders": self.folders }).to_string()),
             ("POST", "versions") => {
-                let now: Vec<_> = self.files.iter().map(|f| (f.path.clone(), f.sha.clone())).collect();
-                let new = self.versions.last() != Some(&now);
-                if new {
-                    self.versions.push(now);
-                }
-                http(if new { 201 } else { 200 }, json!({ "version": { "id": uuid(500 + self.versions.len() as u32), "number": self.versions.len() } }).to_string())
+                let (n, new) = self.version(&[]);
+                http(if new { 201 } else { 200 }, json!({ "version": self.version_json(n) }).to_string())
             }
             ("POST", "contents/fetch") => {
                 let all: Vec<(Sha, Content)> = v["sha256"].as_array().unwrap().iter().map(|s| Sha::try_from(s.as_str().unwrap().to_string()).unwrap()).map(|s| (s.clone(), self.contents[&s].clone())).collect();
@@ -308,12 +339,14 @@ fn live(all: &Mutex<State>, a: &Asked, link: &mut Stream) {
             };
         }
     }
-    all.lock().unwrap().host.gone(conn);
+    let mut s = all.lock().unwrap();
+    let on = s.branch_of(conn);
+    s.with(on, |s| s.host.gone(conn));
 }
 
 impl Team {
     pub fn new(role: &str, files: &[(&str, &str)]) -> Team {
-        let mut s = State { role: role.into(), files: Vec::new(), folders: Vec::new(), contents: HashMap::new(), instead: Vec::new(), lose: Vec::new(), slow: Duration::ZERO, host: Host::new(&[]), roles: HashMap::new(), down: false, cuts: 0, versions: Vec::new(), told: Default::default(), ids: 0 };
+        let mut s = State { role: role.into(), files: Vec::new(), folders: Vec::new(), contents: HashMap::new(), instead: Vec::new(), lose: Vec::new(), slow: Duration::ZERO, host: Host::new(&[]), roles: HashMap::new(), down: false, cuts: 0, versions: Vec::new(), made: Vec::new(), here: MAIN, twigs: Vec::new(), locks: Vec::new(), pulls: Vec::new(), told: Default::default(), why: "edit", ids: 0 };
         files.iter().for_each(|(p, t)| s.put(p, t.as_bytes()));
         let state = Arc::new(Mutex::new(s));
         let cert = Cert::own(true);
