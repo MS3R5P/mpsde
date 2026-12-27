@@ -501,6 +501,7 @@ impl Gui {
                     }
                     if let Some(why) = locked {
                         hint(ui, &format!("{why}. The paths at the end are yours."));
+                        ui.add_space(8.0);
                     }
                     project_form(ui, draft, &cfg, &mut self.page.new_option, locked.is_some());
                 });
