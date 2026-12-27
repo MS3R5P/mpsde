@@ -69,12 +69,12 @@ impl Colored {
         self.open.splice(first..old_end, open);
         // a comment that begins or ends now goes on below
         let mut was = before;
-        for i in new_end..new.len() {
+        for (i, l) in new.iter().enumerate().skip(new_end) {
             if was == state {
                 break;
             }
             was = self.open[i];
-            self.spans[i] = line(new[i], &mut state);
+            self.spans[i] = line(l, &mut state);
             self.open[i] = state;
         }
     }
