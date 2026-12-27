@@ -483,9 +483,13 @@ impl Gui {
 
 // In front of everything until it is answered.
 pub(crate) fn window(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    wide(ui, id, 560.0, add);
+}
+
+pub(crate) fn wide(ui: &Ui, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
     let c = theme::c();
     egui::Modal::new(egui::Id::unique(id)).frame(Frame::new().fill(c.panel).stroke(egui::Stroke::new(1.0, c.line2)).corner_radius(10.0).shadow(ui.visuals().window_shadow).inner_margin(Margin::same(24))).show(ui.ctx(), |ui| {
-        ui.set_width(560.0);
+        ui.set_width(width.min(ui.ctx().content_rect().width() - 80.0));
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui);
     });

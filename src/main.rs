@@ -15,6 +15,7 @@ mod git;
 #[cfg(target_os = "macos")]
 mod mac;
 mod mcp;
+mod merge_page;
 mod mods;
 mod gui;
 mod icons;

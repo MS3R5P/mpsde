@@ -8,7 +8,8 @@ use crate::icons::Icon;
 use crate::panes::{git_item, section};
 use crate::lock_page::{Carry, Shown, Unlock};
 use crate::remote::api::{Place, Role, Uuid};
-use crate::remote::branches::Branch;
+use crate::merge_page::{Look, NewPull, Pulls};
+use crate::remote::branches::{Branch, Lock};
 use crate::remote::client::{Client, Trouble};
 use crate::remote::lock::{Found, Held, Sent};
 use crate::remote::look::Job;
@@ -32,6 +33,14 @@ pub enum Ask {
     // go on with a lock that is on this PC, or delete it
     Continue(Uuid),
     Forget(Uuid),
+    // look at merging the first into the second
+    Merge(Box<Branch>, Box<Branch>),
+    NewPull(Box<Branch>),
+    // the list; true: only the open ones
+    Pulls(bool),
+    Pull(u32),
+    Locks,
+    Conflicts,
 }
 
 #[derive(Default)]
@@ -50,10 +59,18 @@ pub enum Win {
     Delete(Box<Branch>),
     Unlock(Box<Unlock>),
     Forget(Box<Found>),
+    Merge(Box<Look>),
+    Published(Box<Branch>),
+    NewPull(Box<NewPull>),
+    Pulls(Box<Pulls>),
+    Locks(Vec<Lock>),
+    Conflicts,
 }
 
 pub enum First {
     Lock,
+    Merge(Box<Branch>, Box<Branch>),
+    Pull(u32),
 }
 
 // A request on its way.
@@ -70,6 +87,12 @@ pub enum Done {
     Sent(Sent),
     Unlocked(Box<Branch>),
     Forgotten,
+    Look(Box<Look>),
+    Merged(Box<Branch>, Box<Branch>),
+    // what was looked at, and why
+    NotMerged(Box<Look>, String),
+    Pulls(Box<Pulls>),
+    Locks(Vec<Lock>),
 }
 
 // May this person delete the branch? `main` never, one's own, and an admin any.
@@ -127,6 +150,7 @@ impl App {
                     });
                 }
             });
+            self.merge_items(ui, &mut ask);
         });
         if let Some(a) = ask {
             self.request = Some(Request::Branch(a));
@@ -142,6 +166,8 @@ impl Gui {
             Ask::Delete(b) => self.branches.win = Some(Win::Delete(b)),
             Ask::Lock => self.ask_lock(),
             Ask::Unlock => self.ask_unlock(),
+            Ask::Conflicts => self.branches.win = Some(Win::Conflicts),
+            Ask::Merge(..) | Ask::NewPull(_) | Ask::Pulls(_) | Ask::Pull(_) | Ask::Locks => self.merge_asked(a),
             Ask::Continue(id) => self.go_on_with(id),
             Ask::Forget(id) => {
                 let f = self.branches.locks.list.iter().find(|f| f.note.lock.id == id).cloned();
@@ -204,6 +230,8 @@ impl Gui {
         }
         match self.branches.first.take() {
             Some((_, First::Lock)) => self.lock_now(),
+            Some((_, First::Merge(from, into))) => self.look_at_merge(*from, *into, false),
+            Some((_, First::Pull(n))) => self.look_at_pull(n, false),
             None => {}
         }
     }
@@ -224,6 +252,11 @@ impl Gui {
             Ok(Done::Sent(s)) => self.sent(s),
             Ok(Done::Unlocked(b)) => self.unlocked(*b),
             Ok(Done::Forgotten) => self.forgotten(),
+            Ok(Done::Look(l)) => self.branches.win = Some(Win::Merge(l)),
+            Ok(Done::Merged(from, into)) => self.merged(*from, *into),
+            Ok(Done::NotMerged(l, why)) => self.not_merged(l, why),
+            Ok(Done::Pulls(p)) => self.branches.win = Some(Win::Pulls(p)),
+            Ok(Done::Locks(l)) => self.branches.win = Some(Win::Locks(l)),
             Err(e) if self.branches.win.is_some() => self.branches.wrong = Some(format!("{not}. {e}.")),
             Err(e) => self.say(not, format!("{e}.")),
         }
@@ -257,6 +290,12 @@ impl Gui {
             });
             return;
         }
+        // the branch that was just published is open now, or could not be opened
+        if let Some(b) = self.branches.published.take_if(|_| self.opening.is_none())
+            && self.app.as_ref().and_then(|a| a.remote.as_ref()).is_some_and(|r| r.store.goal.branch.id == b.id)
+        {
+            self.branches.win = Some(Win::Published(Box::new(b)));
+        }
         match &self.branches.win {
             None => {}
             Some(Win::Delete(b)) => {
@@ -264,6 +303,15 @@ impl Gui {
                 self.delete_window(ui, b);
             }
             Some(Win::Unlock(_)) => self.unlock_window(ui),
+            Some(Win::Merge(_)) => self.merge_window(ui),
+            Some(Win::Published(b)) => {
+                let b = b.clone();
+                self.published_window(ui, &b);
+            }
+            Some(Win::NewPull(_)) => self.new_pull_window(ui),
+            Some(Win::Pulls(_)) => self.pulls_window(ui),
+            Some(Win::Locks(_)) => self.locks_window(ui),
+            Some(Win::Conflicts) => self.conflicts_window(ui),
             Some(Win::Forget(f)) => {
                 let f = f.clone();
                 self.forget_window(ui, &f);

@@ -333,14 +333,14 @@ type Looked = Result<Look, String>;
 // Looks at the folder all the time, on a thread of its own, and keeps what changed.
 struct Keeper {
     ask: Option<Sender<Sender<Looked>>>,
-    last: Arc<Mutex<Result<(), String>>>,
+    last: Arc<Mutex<Result<Vec<String>, String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Keeper {
     fn start(kept: Arc<Kept>, work: Arc<Work>, note: Note) -> Keeper {
         let (ask, asked) = channel::<Sender<Looked>>();
-        let last = Arc::new(Mutex::new(Ok(())));
+        let last = Arc::new(Mutex::new(Ok(note.conflicts.iter().filter(|c| c.conflict.marked.is_some()).map(|c| c.conflict.path.clone()).collect())));
         let out = last.clone();
         let thread = std::thread::spawn(move || {
             let mut seen = Seen::default();
@@ -378,7 +378,7 @@ impl Keeper {
                     Ok(l)
                 });
                 took = start.elapsed();
-                *out.lock().unwrap() = r.as_ref().map(|_| ()).map_err(|e| e.clone());
+                *out.lock().unwrap() = r.as_ref().map(|l| l.marked.clone()).map_err(|e| e.clone());
                 if let Some(to) = reply {
                     let _ = to.send(r);
                 }
@@ -597,6 +597,11 @@ impl Held {
     // Why what is changed now is not kept in the settings folder.
     pub fn not_kept(&self) -> Option<String> {
         self.keeper.last.lock().unwrap().clone().err()
+    }
+
+    // Texts that had the marks of a merge in them a moment ago.
+    pub fn marked(&self) -> Vec<String> {
+        self.keeper.last.lock().unwrap().clone().unwrap_or_default()
     }
 
     // The folder as it is now, and that is kept.

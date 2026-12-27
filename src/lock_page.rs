@@ -176,9 +176,12 @@ impl App {
             let c = theme::c();
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
             crate::icons::paint(ui.painter(), r, Icon::Lock, c.tx2);
-            let shown = widgets::elided(ui, &name, &font, (room - button - 40.0).min(300.0));
+            let shown = widgets::elided(ui, &name, &font, (room - button - if h.note.conflicts.is_empty() { 40.0 } else { 170.0 }).min(300.0));
             ui.label(RichText::new(shown).font(font).color(c.tx)).on_hover_text(format!("{name}\nYour own copy of {from}. Nobody else sees what you change until you publish it."));
             ui.add_space(8.0);
+        }
+        if room > button + 180.0 {
+            self.conflicts_button(ui);
         }
         if Btn::new("Unlock…").line().show(ui).on_hover_text("Publish what you changed as a branch, or delete it").clicked() {
             self.request = Some(Request::Branch(Ask::Unlock));
@@ -187,6 +190,11 @@ impl App {
 }
 
 impl Unlock {
+    #[cfg(test)]
+    pub fn is_ready(&self) -> bool {
+        self.look.is_some()
+    }
+
     fn is_on(&self, path: &str, usual: bool) -> bool {
         self.ticks.get(path).copied().unwrap_or(usual)
     }
@@ -262,7 +270,9 @@ impl Gui {
                 if app.status.is_empty() {
                     app.status = "locked: this is your own copy now".into();
                 }
+                let solve = app.locked.as_ref().is_some_and(|h| h.undecided(&h.marked()) > 0);
                 self.app = Some(app);
+                self.branches.win = solve.then_some(Win::Conflicts);
                 self.shortcuts_changed();
                 self.set_title();
             }
@@ -326,7 +336,12 @@ impl Gui {
         };
         window(ui, "unlock", |ui| {
             title(ui, &format!("Unlock {}?", h.note.project.name));
-            text(ui, &format!("Publish makes the branch {} for everyone in the project, with what you changed. Delete throws your copy away and shows {} as it is now.", h.note.lock.name, h.note.lock.branch));
+            let from = &h.note.lock.branch;
+            let what = match &h.note.merges {
+                Some(m) => format!("that has both {from} and {m} in it. {from} stays as it is until you merge the new branch into it"),
+                None => "with what you changed".into(),
+            };
+            text(ui, &format!("Publish makes the branch {} for everyone in the project, {what}. Delete throws your copy away and shows {from} as it is now.", h.note.lock.name));
             ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 match &u.look {
                     None => {
@@ -587,7 +602,7 @@ mod tests {
         }
 
         // Typed and saved, as in a local project.
-        fn change(&mut self, p: &str, text: &str) {
+        pub fn change(&mut self, p: &str, text: &str) {
             let p = self.app().cfg.dir.join(p);
             self.app().source.open(&p);
             assert!(self.app().may_edit_source());
@@ -595,7 +610,7 @@ mod tests {
             assert!(self.app().save_file(&p, false), "{}", self.app().status);
         }
 
-        fn close(&mut self) {
+        pub fn close(&mut self) {
             self.app().request = Some(Request::Close);
             self.wait_for("The project stays locked");
             click(&mut self.g, "Close the project");

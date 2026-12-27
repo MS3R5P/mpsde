@@ -1,5 +1,5 @@
 // The requests for branches, locks, merging and pull requests, by their numbers in API.md (C8, C9,
-// C18, C21 and C23 to C33), and what comes back, checked. The rest of them are in api.rs.
+// C18 and C23 to C33), and what comes back, checked. The rest of them are in api.rs.
 
 use crate::remote::api::{FileEntry, FileKind, Manifest, Person, Place, Sha, Snapshot, Uuid, read, wrong};
 use crate::remote::client::{Client, Request, Trouble, plain};
@@ -183,6 +183,7 @@ pub enum How {
 #[derive(Deserialize, Clone, PartialEq, Debug)]
 pub struct Side {
     pub sha256: Sha,
+    pub size: u64,
     pub kind: FileKind,
 }
 
@@ -305,18 +306,6 @@ impl Client {
         Ok((read::<OneVersion>(body)?.version, status == 201))
     }
 
-    // C21: the files as they were in a version.
-    pub fn files_of(&self, project: &Uuid, version: &Uuid) -> Result<Snapshot, Trouble> {
-        #[derive(Deserialize)]
-        struct Old {
-            files: Vec<FileEntry>,
-        }
-        let old: Old = read(self.call(&Request::new("GET", format!("/projects/{project}/versions/{version}/files")).limit(32))?)?;
-        let s = Snapshot { files: old.files, folders: Vec::new() };
-        s.check().map_err(wrong)?;
-        Ok(s)
-    }
-
     // C23. `merge_from`: a version whose merge into this branch is to be solved.
     pub fn lock(&self, at: &Place, merge_from: Option<&Uuid>) -> Result<Locked, Trouble> {
         #[derive(Deserialize)]
@@ -427,5 +416,64 @@ impl Client {
     pub fn merge_pull(&self, project: &Uuid, number: u32, version: &Uuid) -> Result<Version, Trouble> {
         let r = Request::new("POST", format!("/projects/{project}/pulls/{number}/merge")).json(json!({ "from_version": version.to_string() })).limit(1);
         Ok(read::<OneVersion>(self.call(&r)?)?.version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::fake::http;
+    use crate::remote::team::{MAIN, Team, uuid};
+
+    fn place(t: &Team, branch: u32) -> (Client, Place) {
+        (Client::new(&t.server_of("bob")), Place { project: Uuid::try_from(uuid(900)).unwrap(), branch: Uuid::try_from(uuid(branch)).unwrap() })
+    }
+
+    #[test]
+    fn times_are_read() {
+        for (t, s) in [("1970-01-01T00:00:00Z", 0), ("2026-12-26T20:41:05Z", 1_798_317_665), ("2024-02-29T12:00:00Z", 1_709_208_000), ("nonsense", 0), ("", 0)] {
+            assert_eq!(Time(t.into()).seconds(), s, "{t}");
+        }
+    }
+
+    #[test]
+    fn the_server_says_why_something_is_not_done() {
+        let t = Team::new("contributor", &[("motor.mpsde", ""), ("main.c", "one\n")]);
+        let evas = t.state().publish_as("eva", &[("main.c", "two\n")]);
+        let (c, main) = place(&t, MAIN);
+        let (_, hers) = place(&t, evas);
+        let code = |r: Result<(), Trouble>| r.unwrap_err().code().to_string();
+        assert_eq!(code(c.delete_branch(&main)), "main_protected");
+        assert_eq!(code(c.delete_branch(&hers)), "forbidden");
+        let v = c.version(&hers).unwrap().0;
+        assert_eq!(code(c.merge(&main, &hers.branch, &v.id).map(|_| ())), "forbidden");
+        assert_eq!(code(c.lock(&hers, Some(&v.id)).map(|_| ())), "nothing_to_merge");
+        let l = c.lock(&main, Some(&v.id)).unwrap();
+        assert_eq!(l.merge.unwrap().merged[0].path, "main.c");
+        c.forget_lock(&main.project, &l.lock.id).unwrap();
+        c.forget_lock(&main.project, &l.lock.id).unwrap();
+    }
+
+    #[test]
+    fn a_path_that_leads_out_of_the_project_is_refused_everywhere() {
+        let t = Team::new("contributor", &[("motor.mpsde", ""), ("main.c", "one\n")]);
+        let (c, main) = place(&t, MAIN);
+        let bad = "../../x.c";
+        let sha = Sha::of(b"").to_string();
+        let merge = |merged: Value, conflicts: Value| json!({ "from": uuid(501), "into": uuid(501), "base": uuid(501), "clean": true, "changes_mpsde": false, "merged": merged, "conflicts": conflicts });
+        let ok = merge(json!([]), json!([]));
+        let one = Uuid::try_from(uuid(501)).unwrap();
+        for m in [merge(json!([{ "path": bad, "sha256": sha, "size": 0, "executable": false }]), json!([])), merge(json!([]), json!([{ "path": bad, "kind": "content", "message": "", "base": null, "ours": null, "theirs": null, "marked": null }]))] {
+            t.state().instead.push(("limit=100".into(), http(200, json!({ "result": m, "items": [], "next": null }).to_string())));
+            assert!(matches!(c.compare(&main.project, &one, &one), Err(Trouble::Answer(_))));
+            let lock = json!({ "id": uuid(1), "name": "x", "branch_id": uuid(MAIN), "branch": "main", "version": uuid(501), "merge_from": uuid(501), "created_at": "" });
+            t.state().instead.push(("locks".into(), http(201, json!({ "lock": lock, "files": [], "folders": [], "merge": m }).to_string())));
+            assert!(matches!(c.lock(&main, Some(&one)), Err(Trouble::Answer(_))));
+        }
+        t.state().instead.push(("limit=100".into(), http(200, json!({ "result": ok, "items": [{ "change": "added", "path": bad, "old_path": null, "old": null, "new": null }], "next": null }).to_string())));
+        assert!(matches!(c.compare(&main.project, &one, &one), Err(Trouble::Answer(_))));
+        // nor does the name of the next page get into an address unchecked
+        t.state().instead.push(("limit=100".into(), http(200, json!({ "result": ok, "items": [], "next": "a&into=b" }).to_string())));
+        assert!(matches!(c.compare(&main.project, &one, &one), Err(Trouble::Answer(_))));
     }
 }

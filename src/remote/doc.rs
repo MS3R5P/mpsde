@@ -160,7 +160,7 @@ fn stretch<'a>(old: &str, new: &'a str, cursor: Option<usize>) -> Option<Hunk<'a
 }
 
 // Where the lists differ, as ranges of both (Myers). None: in more than `most` places.
-fn differences<T: PartialEq>(a: &[T], b: &[T], most: usize) -> Option<Vec<[usize; 4]>> {
+pub fn differences<T: PartialEq>(a: &[T], b: &[T], most: usize) -> Option<Vec<[usize; 4]>> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let size = most as isize + 1;
     let mut v = vec![0isize; 2 * size as usize + 1];
