@@ -34,8 +34,14 @@ pub fn command(cfg: &Config) -> Result<String, String> {
     }
     // the editor greys #if branches by these
     args.extend(cfg.file.build.defines.iter().map(|d| format!("-D{}", d.trim())));
+    Ok(with_sources(&args))
+}
+
+// ./ in front of each name: the compiler would take `-x.c` as an option and `@x.c` as a list of them,
+// and in a project on a server others choose the names.
+fn with_sources(args: &[String]) -> String {
     let args: Vec<String> = args.iter().map(|a| quoted(a)).collect();
-    Ok(format!("mkdir -p build && {} *.c -o {ELF}", args.join(" ")))
+    format!("mkdir -p build && {} ./*.c -o {ELF}", args.join(" "))
 }
 
 // Is there anything for *.c?
@@ -64,22 +70,42 @@ mod tests {
         assert!(cfg.automatic.is_err() && cfg.build.command.is_empty() && cfg.elf.as_os_str().is_empty());
     }
 
+    #[test]
+    fn a_file_name_is_never_an_option() {
+        let dir = std::env::temp_dir().join(format!("mpsde-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["-x.c", "@y.c", "main.c", "with space.c"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let out = std::process::Command::new("sh").arg("-c").arg(with_sources(&["printf".into(), "%s|".into()])).current_dir(&dir).env("LC_ALL", "C").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "./-x.c|./@y.c|./main.c|./with space.c|-o|build/app.elf|");
+        std::fs::remove_dir_all(dir).unwrap();
+        // nm, readelf and MDB get the ELF with its whole path
+        let mut file = ProjectFile::new("t");
+        file.build.elf = "-a.elf".into();
+        assert_eq!(Config::resolve(file, Path::new("/p/t.mpsde")).elf, Path::new("/p/-a.elf"));
+    }
+
     // With the installed compilers: cargo test autobuild -- --ignored --nocapture
     #[test]
     #[ignore]
     fn builds_for_every_family() {
         for pic in ["PIC16F18877", "dsPIC33CK256MP508", "PIC32MX795F512L", "PIC32CK2051SG01100"] {
-            let dir = std::env::temp_dir().join(format!("mpsde autobuild {pic}"));
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("mpsde autobuild {pic}"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             assert!(!has_code(&dir));
             std::fs::write(dir.join("main.c"), "#include <xc.h>\n\nint main(void) {\n    while (1) {\n    }\n}\n").unwrap();
+            std::fs::write(dir.join("-x.c"), "int x;\n").unwrap();
             assert!(has_code(&dir));
             let cfg = resolve(pic, &dir);
             let cmd = &cfg.build.command;
             let out = std::process::Command::new("sh").arg("-c").arg(cmd).current_dir(&dir).output().unwrap();
             assert!(out.status.success() && cfg.elf == dir.join(ELF) && cfg.elf.is_file(), "{cmd}\n{}", String::from_utf8_lossy(&out.stderr));
             println!("{pic}: {cmd}");
+            let app = crate::app::App::new(cfg.clone(), crate::egui::Context::default());
+            let at = app.symbols.get("main").and_then(|m| app.lines.location(m.address));
+            assert!(at.as_ref().is_some_and(|(f, l)| *f == dir.join("main.c") && (3..=5).contains(l)), "{at:?}");
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
