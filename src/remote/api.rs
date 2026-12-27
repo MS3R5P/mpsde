@@ -162,6 +162,9 @@ pub struct FileEntry {
 // All of a branch at one moment.
 #[derive(Deserialize, Clone, PartialEq, Debug, Default)]
 pub struct Snapshot {
+    // the live connection's number of the last change of the file list that is in it
+    #[serde(default)]
+    pub seq: u64,
     pub files: Vec<FileEntry>,
     pub folders: Vec<String>,
     // everybody who changed the branch since it was published
@@ -258,8 +261,8 @@ impl Client {
         while !open.is_empty() {
             let now = &open[..open.len().min(1000)];
             let list: Vec<String> = now.iter().map(Sha::to_string).collect();
-            // it stops after 32 MB, and one content has 20 at most
-            let body = self.call(&Request::new("POST", format!("/projects/{project}/contents/fetch")).json(json!({ "sha256": list })).limit(54))?;
+            // 32 MB of contents at most, and what says which is which
+            let body = self.call(&Request::new("POST", format!("/projects/{project}/contents/fetch")).json(json!({ "sha256": list })).limit(33))?;
             let (contents, missing) = unbundle(&body, now).map_err(wrong)?;
             if !missing.is_empty() {
                 return Err(wrong(format!("{} contents of the project are not on the server", missing.len())));

@@ -21,6 +21,9 @@ const COLLECT: Duration = Duration::from_millis(50);
 const CURSOR: Duration = Duration::from_millis(60);
 // for an answer to hello, join and text.open
 const PATIENCE: Duration = Duration::from_secs(30);
+// the server is busy: so much later once more, and so often at most when it says that it failed
+const AGAIN: Duration = Duration::from_secs(1);
+const TRIES: u32 = 5;
 const EDIT_SIZE: usize = 2 * 1024 * 1024;
 const VECTOR_SIZE: usize = 64 * 1024;
 
@@ -49,9 +52,9 @@ pub enum Give {
 
 #[derive(Debug)]
 pub enum Event {
-    // all files, after something was missed
-    Files(Vec<LiveFile>),
-    Changed(Vec<Change>),
+    // all files, after something was missed, and what changed in them: with the list's number
+    Files(u64, Vec<LiveFile>),
+    Changed(u64, Vec<Change>),
     Role(Role),
     Name(String),
     // another state of the branch became a version: its number, and why
@@ -82,6 +85,8 @@ pub struct LiveFile {
     pub kind: FileKind,
     pub rev: u64,
     pub sha256: Option<Sha>,
+    #[serde(default)]
+    pub line_ends: Option<String>,
 }
 
 #[derive(Deserialize, Clone, PartialEq, Debug)]
@@ -144,6 +149,7 @@ enum Channel {
 struct Opened {
     epoch: u32,
     write: bool,
+    crlf: bool,
     vector: Vec<u8>,
     old: Old,
 }
@@ -250,11 +256,14 @@ pub struct Text {
     pub wrong: Option<String>,
     // how often it had to be started again in this connection
     again: u32,
+    // how often the server failed to open it, and when it is asked again
+    failed: u32,
+    due: Option<Instant>,
 }
 
 impl Text {
     fn new(path: &str) -> Text {
-        Text { path: path.into(), doc: None, epoch: None, channel: Channel::Closed, opened: None, n: 0, sent: None, unsent: Unsent::default(), carries: Vec::new(), write: false, cursors: BTreeMap::new(), mine: None, told: true, told_at: None, wanted: true, wrong: None, again: 0 }
+        Text { path: path.into(), doc: None, epoch: None, channel: Channel::Closed, opened: None, n: 0, sent: None, unsent: Unsent::default(), carries: Vec::new(), write: false, cursors: BTreeMap::new(), mine: None, told: true, told_at: None, wanted: true, wrong: None, again: 0, failed: 0, due: None }
     }
 
     pub fn has_unsent(&self) -> bool {
@@ -297,6 +306,8 @@ enum Stage {
     Connecting,
     Hello(Instant),
     Join(Instant),
+    // the server was busy: when it is asked again
+    Later(Instant),
     In,
     // it is not tried again
     Over,
@@ -313,6 +324,8 @@ pub struct Live {
     pub away: Option<SystemTime>,
     why: String,
     tries: u32,
+    // how often it could not let this window in, in this connection
+    failed: u32,
     // closed for a message the server did not understand
     broke: u32,
     next: u32,
@@ -333,7 +346,7 @@ const REFUSED: &str = "The server did not take what you typed";
 
 impl Live {
     pub fn new(project: Uuid, branch: Uuid, now: Instant) -> Live {
-        Live { project, branch, window: Uuid::random(), client: None, stage: Stage::Away(now), away: None, why: "it is just being connected".into(), tries: 0, broke: 0, next: 0, seq: None, write: false, peers: Vec::new(), me: 0, texts: BTreeMap::new(), mark: 0, chance: rand::random(), out: Vec::new(), events: Vec::new() }
+        Live { project, branch, window: Uuid::random(), client: None, stage: Stage::Away(now), away: None, why: "it is just being connected".into(), tries: 0, failed: 0, broke: 0, next: 0, seq: None, write: false, peers: Vec::new(), me: 0, texts: BTreeMap::new(), mark: 0, chance: rand::random(), out: Vec::new(), events: Vec::new() }
     }
 
     pub fn is_in(&self) -> bool {
@@ -508,7 +521,8 @@ impl Live {
                 self.stage = Stage::Connecting;
                 self.out.push(Give::Connect);
             }
-            Stage::Away(at) => return Some(at),
+            Stage::Later(at) if now >= at => self.join(now),
+            Stage::Away(at) | Stage::Later(at) => return Some(at),
             Stage::Hello(until) | Stage::Join(until) if now >= until => self.lost("the server does not answer".into(), now),
             Stage::In => {
                 if self.texts.values().any(|t| matches!(t.channel, Channel::Asked(_, until) if now >= until)) {
@@ -527,11 +541,9 @@ impl Live {
     // The edits and the cursor of one text, when it is time.
     fn send(&mut self, file: &Uuid, now: Instant) -> Option<Instant> {
         let t = self.texts.get_mut(file)?;
-        let Channel::On(ch) = t.channel else { return None };
-        if !t.write {
-            if t.unsent.any() {
-                self.start_again(file, &format!("{REFUSED}: you may only read this text now"), now);
-            }
+        let Channel::On(ch) = t.channel else { return t.due };
+        if !t.write && t.unsent.any() {
+            self.start_again(file, &format!("{REFUSED}: you may only read this text now"), now);
             return None;
         }
         if !t.unsent.waiting.is_empty() {
@@ -574,7 +586,7 @@ impl Live {
         if !self.is_in() {
             return;
         }
-        let closed: Vec<Uuid> = self.texts.iter().filter(|(_, t)| t.channel == Channel::Closed && t.wrong.is_none()).map(|(f, _)| f.clone()).collect();
+        let closed: Vec<Uuid> = self.texts.iter().filter(|(_, t)| t.channel == Channel::Closed && t.wrong.is_none() && t.due.is_none_or(|d| now >= d)).map(|(f, _)| f.clone()).collect();
         for f in closed {
             self.open(&f, now);
         }
@@ -592,7 +604,7 @@ impl Live {
         }
         self.next += 1;
         t.channel = Channel::Asked(self.next, now + PATIENCE);
-        (t.n, t.opened) = (0, None);
+        (t.n, t.opened, t.due) = (0, None, None);
         let m = json!({ "type": "text.open", "ch": self.next, "file": file.to_string(), "epoch": t.epoch, "sv": vector.map(|v| BASE64.encode(&v)) });
         self.say(m);
     }
@@ -643,6 +655,7 @@ impl Live {
     fn lost(&mut self, why: String, now: Instant) {
         self.out.push(Give::Close);
         self.off(why);
+        self.failed = 0;
         let wait = [1, 2, 4, 8].get(self.tries as usize).copied().unwrap_or(15);
         self.tries += 1;
         self.stage = Stage::Away(now + Duration::from_secs(wait) + Duration::from_millis(self.chance % 1000));
@@ -733,8 +746,9 @@ impl Live {
                     Some(had) if seq <= had => {}
                     Some(had) if seq == had + 1 => {
                         self.seq = Some(seq);
-                        let changes = v["changes"].as_array().into_iter().flatten().map(|c| Change::deserialize(c).unwrap_or(Change::Other)).collect();
-                        self.events.push(Event::Changed(changes));
+                        let changes: Vec<Change> = v["changes"].as_array().into_iter().flatten().map(|c| Change::deserialize(c).unwrap_or(Change::Other)).collect();
+                        self.line_ends(changes.iter().filter_map(|c| if let Change::New { file } = c { Some(file) } else { None }));
+                        self.events.push(Event::Changed(seq, changes));
                     }
                     // something was missed: all of it again
                     _ => {
@@ -776,6 +790,15 @@ impl Live {
                 }
             }
             _ => {}
+        }
+    }
+
+    // They can become others while a text is open.
+    fn line_ends<'a>(&mut self, files: impl Iterator<Item = &'a LiveFile>) {
+        for f in files {
+            if let Some((d, ends)) = self.texts.get_mut(&f.id).and_then(|t| t.doc.as_mut()).zip(f.line_ends.as_ref()) {
+                d.crlf = ends == "crlf";
+            }
         }
     }
 
@@ -828,7 +851,7 @@ impl Live {
         };
         let Some(seq) = v["seq"].as_u64() else { return self.lost("the server's answer cannot be used".into(), now) };
         self.stage = Stage::In;
-        (self.seq, self.tries, self.away) = (Some(seq), 0, None);
+        (self.seq, self.tries, self.failed, self.away) = (Some(seq), 0, 0, None);
         self.why.clear();
         self.set_role(v);
         self.set_peers(&v["peers"]);
@@ -836,7 +859,8 @@ impl Live {
             self.events.push(Event::Name(plain(n, 80)));
         }
         if let Some(f) = files {
-            self.events.push(Event::Files(f));
+            self.line_ends(f.iter());
+            self.events.push(Event::Files(seq, f));
         }
         if let Ok(b) = Vec::<Branch>::deserialize(&v["branches"]) {
             self.events.push(Event::Branches(clean_branches(b)));
@@ -845,7 +869,7 @@ impl Live {
             self.events.push(Event::Pulls(p.into_iter().map(Pull::clean).collect()));
         }
         for t in self.texts.values_mut() {
-            (t.wrong, t.again) = (None, 0);
+            (t.wrong, t.again, t.failed, t.due) = (None, 0, 0, None);
         }
         self.open_all(now);
     }
@@ -876,12 +900,25 @@ impl Live {
                 "not_found" | "forbidden" => {
                     self.out_of(Out::Branch, "You are no longer in this project, or its branch is gone".into());
                 }
+                // the connection is good: a second later once more
+                "busy" | "internal" if self.failed < TRIES => {
+                    self.failed += 1;
+                    self.stage = Stage::Later(now + AGAIN);
+                }
                 _ => self.lost(message, now),
             };
         };
-        self.texts.get_mut(&f).unwrap().off();
+        // out of the branch: the server says so itself, or does not answer any more
+        if code == "bad_request" {
+            return;
+        }
+        let t = self.texts.get_mut(&f).unwrap();
+        t.off();
         match code {
-            "not_found" | "is_binary" | "is_mpsde" => self.gone(&f, "The file is not a text in the project any more"),
+            "busy" => t.due = Some(now + AGAIN),
+            "internal" if t.failed < TRIES => (t.failed, t.due) = (t.failed + 1, Some(now + AGAIN)),
+            "not_found" => self.gone(&f, "The file was deleted"),
+            "is_binary" | "is_mpsde" => self.gone(&f, "The file is not a text in the project any more"),
             // another one goes, and this one is tried again
             "too_many_open" if self.texts.iter().any(|(g, t)| *g != f && !t.wanted && !t.has_unsent()) => {
                 let other = self.texts.iter().find(|(g, t)| **g != f && !t.wanted && !t.has_unsent()).map(|(g, _)| g.clone()).unwrap();
@@ -906,7 +943,7 @@ impl Live {
             o if o["gone"] == true => Some(Old::Gone),
             o => vector(o).map(Old::Had),
         };
-        let opened = v["epoch"].as_u64().and_then(|e| u32::try_from(e).ok()).zip(vector(v)).zip(old).map(|((epoch, vector), old)| Opened { epoch, write: v["write"].as_bool().unwrap_or(false), vector, old });
+        let opened = v["epoch"].as_u64().and_then(|e| u32::try_from(e).ok()).zip(vector(v)).zip(old).map(|((epoch, vector), old)| Opened { epoch, write: v["write"].as_bool().unwrap_or(false), crlf: v["line_ends"] == "crlf", vector, old });
         match opened {
             Some(o) => self.texts.get_mut(&f).unwrap().opened = Some(o),
             None => self.damaged(&f, "The server's answer for this text cannot be used", now),
@@ -1014,7 +1051,11 @@ impl Live {
                 Err(e) => return self.damaged(f, &format!("The server's text cannot be used: {e}"), now),
             };
             // the history it was typed into is gone at the server
-            if let Some(offer) = t.offer(f, "The server has another history of this text by now, and your changes could not be put into it") {
+            let why = match &o.old {
+                Old::Gone if !t.unsent.perhaps.is_empty() => "The server has another history of this text by now. What you typed just before the connection broke may be in it already",
+                _ => "The server has another history of this text by now, and your changes could not be put into it",
+            };
+            if let Some(offer) = t.offer(f, why) {
                 let update = match &o.old {
                     Old::Had(v) if o.write => t.doc.as_ref().and_then(|d| d.since(v).ok()).filter(|u| u.len() <= EDIT_SIZE),
                     _ => None,
@@ -1028,6 +1069,10 @@ impl Live {
             (t.doc, t.epoch, t.mine, t.told) = (Some(new), Some(o.epoch), None, true);
         }
         let t = self.texts.get_mut(f).unwrap();
+        t.failed = 0;
+        if let Some(d) = &mut t.doc {
+            d.crlf = o.crlf;
+        }
         if !t.write {
             self.events.extend(t.carries.drain(..).map(|c| Event::Offer(c.offer)));
         }
@@ -1415,9 +1460,10 @@ mod tests {
         assert_eq!(w.all[1].offers.len(), 1);
         assert!(w.all[1].live.no_typing(&id(1)).unwrap().contains("only read"));
         w.types(0, 1, 0, "// seen\n");
-        // the host does not take a cursor from them
-        w.all[1].live.cursor(&id(1), None);
+        // and the others see them
+        w.all[1].live.cursor(&id(1), Some((3, 3)));
         w.settle();
+        assert_eq!(w.all[0].live.texts[&id(1)].cursors.keys().collect::<Vec<_>>(), [&w.all[1].live.me]);
         w.same(1, "reading");
         assert!(w.text(1, 1).starts_with("// seen\nint"));
         // the role changes while they are there
@@ -1425,6 +1471,69 @@ mod tests {
         w.host.readers.clear();
         w.run(300);
         assert_eq!(w.all[1].live.no_typing(&id(1)), None);
+    }
+
+    #[test]
+    fn a_busy_server_is_asked_again() {
+        for code in ["busy", "internal"] {
+            let mut w = world(1);
+            w.types(0, 1, 0, "// typed\n");
+            let c = w.host.conns()[0];
+            w.host.close(c, 1001);
+            // two for the branch, and one for each text
+            w.host.fail = (4, code);
+            let conns = w.conns;
+            w.settle();
+            assert_eq!((w.conns, w.host.fail.0, w.host.text(1).starts_with("// typed\n")), (conns + 1, 0, true), "{code}");
+            // the texts alone, for longer
+            w.host.fail = (8, code);
+            for f in [1, 2] {
+                w.host.repack(f, true);
+            }
+            w.types(0, 1, 0, "// more\n");
+            w.settle();
+            w.same(1, code);
+            assert!(w.all[0].offers.is_empty() && w.all[0].live.no_typing(&id(1)).is_none());
+        }
+        // it never opens the text: that is said, and what was typed is still here
+        let mut w = world(1);
+        w.host.fail = (1000, "internal");
+        w.host.repack(1, true);
+        w.types(0, 1, 0, "// mine\n");
+        w.run(20_000);
+        assert!(w.all[0].live.is_in() && w.host.fail.0 == 1000 - 1 - TRIES);
+        assert_eq!((w.all[0].live.no_typing(&id(1)).as_deref(), w.all[0].live.kept("").len()), (Some("Not now."), 1));
+        // nor lets anybody in: a new connection, after a while
+        let conns = w.conns;
+        let c = w.host.conns()[0];
+        w.host.close(c, 1001);
+        w.run(30_000);
+        assert!((conns + 2..conns + 6).contains(&w.conns), "{}", w.conns - conns);
+        w.host.fail.0 = 0;
+        w.settle();
+        w.same(1, "in the end");
+        assert!(w.host.text(1).starts_with("// mine\n"));
+    }
+
+    #[test]
+    fn a_file_with_long_line_ends_counts_as_it_is_on_disk() {
+        let lines = "x\r\n".repeat(340_000);
+        let mut w = World::new(1, 7, &[(1, "main.c", &lines)]);
+        // 680,000 letters here, and 1,020,000 there
+        let more = "\n".repeat(20_000);
+        let text = w.text(0, 1).to_string();
+        assert_eq!(w.all[0].live.typed(&id(1), &format!("{text}{more}"), None, false), Typed::TooLong);
+        assert_eq!(w.all[0].live.typed(&id(1), &format!("{text}{}", &more[..10_000]), None, false), Typed::Taken);
+        w.settle();
+        w.same(1, "as much as there is room for");
+        // somebody gives the file the short ones
+        w.host.texts.get_mut(&uuid(1)).unwrap().crlf = false;
+        w.host.tree("upload", json!([{ "op": "change", "file": { "id": uuid(1), "path": "main.c", "kind": "text", "sha256": null, "line_ends": "lf", "rev": 9 } }]));
+        w.run(500);
+        assert_eq!(w.all[0].live.typed(&id(1), &format!("{text}{more}"), None, false), Typed::Taken);
+        w.settle();
+        w.same(1, "short ones");
+        assert!(w.all[0].offers.is_empty());
     }
 
     #[test]
@@ -1443,6 +1552,14 @@ mod tests {
         w.host.repack(1, false);
         w.settle();
         assert!(!w.host.text(1).contains("again") && w.all[0].offers[0].mine.contains("// again\n// "));
+        assert!(!w.all[0].offers[0].why.contains("in it already"), "it was never sent");
+        // it was sent, and nobody can say whether it arrived
+        w.types(0, 1, 0, "// sent\n");
+        w.step();
+        w.cut(0);
+        w.host.repack(1, false);
+        w.settle();
+        assert!(w.all[0].offers[1].why.contains("in it already"));
     }
 
     #[test]

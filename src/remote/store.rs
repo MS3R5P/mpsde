@@ -13,6 +13,7 @@ use crate::remote::live::{Change, LiveFile};
 use crate::remote::names::{self, Clashes};
 use crate::remote::servers::Server;
 use crate::workspace::{Entry, Kind, Stamp, Store, Workspace};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -40,13 +41,15 @@ pub struct Tree {
     pub folders: BTreeSet<String>,
     // everybody who had changed the branch by then, as the server says
     pub people: Vec<Person>,
+    // what the live connection said up to this number is in it
+    seq: u64,
     // each folder with what is in it; "" is the project's own
     inside: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Tree {
     fn new(files: BTreeMap<String, File>, folders: BTreeSet<String>) -> Tree {
-        let mut t = Tree { files, folders, people: Vec::new(), inside: BTreeMap::from([(String::new(), BTreeSet::new())]) };
+        let mut t = Tree { files, folders, people: Vec::new(), seq: 0, inside: BTreeMap::from([(String::new(), BTreeSet::new())]) };
         for p in t.files.keys().chain(&t.folders) {
             let mut p = p.as_str();
             while !p.is_empty() {
@@ -124,7 +127,7 @@ impl Tree {
         for (p, folder) in files.keys().map(|p| (p, false)).chain(folders.iter().map(|p| (p, true))) {
             c.add(p, folder)?;
         }
-        Ok(Tree { people: self.people.clone(), ..Tree::new(files, folders) })
+        Ok(Tree { people: self.people.clone(), seq: self.seq, ..Tree::new(files, folders) })
     }
 
     // Is this already so? For a change whose answer never came.
@@ -214,7 +217,8 @@ const TYPING: Duration = if cfg!(test) { Duration::from_millis(400) } else { Dur
 // What the live connection said about the list of files, until it is known whether it is new here.
 #[derive(Default)]
 struct News {
-    changes: Vec<Change>,
+    // each with its number
+    changes: Vec<(u64, Change)>,
     // when everything has to be read again at the latest
     due: Option<Instant>,
     last: Option<Instant>,
@@ -436,14 +440,16 @@ impl Remote {
     pub fn is_built(&self, file: &Uuid, text: &str) -> Option<bool> {
         let s = self.state();
         let b = s.built.as_ref()?;
-        b.files.values().find(|f| f.entry.as_ref().is_some_and(|e| e.0 == *file)).map(|f| *f.content == *text.as_bytes())
+        b.files.values().find(|f| f.entry.as_ref().is_some_and(|e| e.0 == *file)).map(|f| *f.content == *text.as_bytes() || f.content.contains(&b'\r') && f.content.iter().filter(|b| **b != b'\r').eq(text.as_bytes()))
     }
 
-    // The open texts as they are here now, so that everything that reads a file sees them.
-    pub fn set_live<'a>(&self, texts: impl Iterator<Item = (&'a Uuid, &'a str)>) {
+    // The open texts as they are here now, so that everything that reads a file sees them. `true`: the
+    // file has \r\n.
+    pub fn set_live<'a>(&self, texts: impl Iterator<Item = (&'a Uuid, &'a str, bool)>) {
         let mut s = self.state();
         let mut live = HashMap::new();
-        for (id, t) in texts {
+        for (id, t, crlf) in texts {
+            let t: Cow<str> = if crlf { t.replace('\n', "\r\n").into() } else { t.into() };
             let new = match s.live.remove(id) {
                 Some(l) if *l.1 == *t.as_bytes() => l,
                 _ => (Sha::of(t.as_bytes()), t.as_bytes().into()),
@@ -456,15 +462,19 @@ impl Remote {
     }
 
     // Something in the list of files changed at the server; perhaps it is what was done here.
-    pub fn heard(&self, changes: Vec<Change>) {
-        self.state().news.changes.extend(changes);
+    pub fn heard(&self, seq: u64, changes: Vec<Change>) {
+        self.state().news.changes.extend(changes.into_iter().map(|c| (seq, c)));
     }
 
     // The whole list, after something was missed.
-    pub fn heard_all(&self, files: Vec<LiveFile>) {
+    pub fn heard_all(&self, seq: u64, files: Vec<LiveFile>) {
         let mut s = self.state();
+        if seq < s.confirmed.seq {
+            // the server was set back, or this was on its way for a while: what is said next counts again
+            Arc::make_mut(&mut s.confirmed).seq = 0;
+        }
         let gone: Vec<Change> = s.confirmed.files.values().filter_map(|f| f.entry.as_ref()).filter(|e| !files.iter().any(|f| f.id == e.0)).map(|e| Change::Remove { id: e.0.clone() }).collect();
-        s.news.changes = files.into_iter().map(|file| Change::New { file }).chain(gone).collect();
+        s.news.changes = files.into_iter().map(|file| Change::New { file }).chain(gone).map(|c| (u64::MAX, c)).collect();
     }
 
     // Read again when there is something new. When to call it again at the latest.
@@ -475,8 +485,11 @@ impl Remote {
         if s.pending.is_empty() && s.saving == 0 && !s.news.changes.is_empty() {
             let last = s.news.last;
             let soon = |gap| last.map_or(now, |l| now.max(l + gap));
-            for c in std::mem::take(&mut s.news.changes) {
+            for (seq, c) in std::mem::take(&mut s.news.changes) {
                 let t = &s.confirmed;
+                if seq <= t.seq {
+                    continue;
+                }
                 let find = |id: &Uuid| t.files.iter().find(|(_, f)| f.entry.as_ref().is_some_and(|e| e.0 == *id));
                 let due = match &c {
                     Change::Add { file } | Change::New { file } => match find(&file.id) {
@@ -640,7 +653,7 @@ fn tree_of(s: Snapshot, contents: &HashMap<Sha, Content>, known: &Tree) -> Resul
         let f = file_of(&e, content.clone(), known.files.get(&e.path), now);
         files.insert(e.path, f);
     }
-    Ok(Tree { people: s.people, ..Tree::new(files, s.folders.into_iter().collect()) })
+    Ok(Tree { people: s.people, seq: s.seq, ..Tree::new(files, s.folders.into_iter().collect()) })
 }
 
 // The time stays as long as the content does: else every reading would look like a change.
@@ -1102,6 +1115,37 @@ mod tests {
         assert_eq!(r.read(&at("main.c")).unwrap(), b"int main;\n");
         assert!(r.hold(false));
         assert_eq!(r.read(&at("main.c")).unwrap(), b"newer\n");
+    }
+
+    // What the live connection says is read once, and not again when it was in the last reading.
+    #[test]
+    fn only_news_is_read_again() {
+        let t = Team::new("maintainer", &FILES);
+        t.state().put("dos.c", b"a\r\nb\r\n");
+        let r = open(&t);
+        let seq = t.state().host.seq;
+        let tree = r.snapshot().recv().unwrap().unwrap();
+        r.set_built(&tree);
+        let change = |id: &str| serde_json::from_value::<Change>(json!({ "op": "add", "file": { "id": id, "path": "x.c", "kind": "text", "rev": 1, "sha256": null } })).unwrap();
+        let other = "00000077-0000-4000-8000-000000000000";
+        // a file that is gone again by now
+        r.heard(seq, vec![change(other)]);
+        r.follow();
+        assert!(r.state().news.last.is_none(), "nothing is read for it");
+        r.heard(seq + 1, vec![change(other)]);
+        r.follow();
+        assert!(r.state().news.last.is_some());
+        // the server was set back: its numbers are lower now, and count all the same
+        let r = open(&t);
+        r.heard_all(seq - 1, Vec::new());
+        assert_eq!(r.state().confirmed.seq, 0);
+        // the text of a file with \r\n has only \n where it is typed in
+        let r = open(&t);
+        r.set_built(&tree);
+        let id = r.text(&at("dos.c")).unwrap();
+        assert_eq!((r.is_built(&id, "a\nb\n"), r.is_built(&id, "a\nb\nc")), (Some(true), Some(false)));
+        r.set_live([(&id, "a\nc\n", true)].into_iter());
+        assert_eq!(r.read(&at("dos.c")).unwrap(), b"a\r\nc\r\n");
     }
 
     #[test]

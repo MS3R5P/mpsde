@@ -23,6 +23,7 @@ pub struct Shared {
     pub doc: Doc,
     pub epoch: u32,
     pub rev: u64,
+    pub crlf: bool,
     old: HashMap<u32, Doc>,
     carried: HashSet<Vec<u8>>,
 }
@@ -37,6 +38,8 @@ pub struct Conn {
     closed: bool,
     channels: BTreeMap<u32, (String, u32)>,
     last: u32,
+    // how many bad edits and carries came
+    bad: u32,
     out: Vec<Said>,
 }
 
@@ -50,6 +53,8 @@ pub struct Host {
     pub readers: HashSet<String>,
     // the next EDIT is refused with this
     pub refuse: Option<&'static str>,
+    // and so many joins and openings, with this
+    pub fail: (u32, &'static str),
     // what `joined` lists besides the texts
     pub list: Vec<Value>,
     // the branches and pull requests it names
@@ -70,13 +75,13 @@ unsafe impl Send for Host {}
 
 impl Host {
     pub fn new(files: &[(u32, &str, &str)]) -> Host {
-        let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, list: Vec::new(), branch: json!(uuid(901)), branches: json!([]), pulls: json!([]), edits: 0, carries: 0, wrote: BTreeSet::new() };
+        let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, fail: (0, ""), list: Vec::new(), branch: json!(uuid(901)), branches: json!([]), pulls: json!([]), edits: 0, carries: 0, wrote: BTreeSet::new() };
         files.iter().for_each(|(id, path, text)| h.add(*id, path, text));
         h
     }
 
     pub fn add(&mut self, id: u32, path: &str, text: &str) {
-        self.texts.insert(uuid(id), Shared { path: path.into(), doc: started(text), epoch: 1, rev: 1, old: HashMap::new(), carried: HashSet::new() });
+        self.texts.insert(uuid(id), Shared { path: path.into(), doc: started(&text.replace("\r\n", "\n")), epoch: 1, rev: 1, crlf: text.contains("\r\n"), old: HashMap::new(), carried: HashSet::new() });
     }
 
     pub fn text(&self, id: u32) -> &str {
@@ -128,7 +133,9 @@ impl Host {
 
     // A merge or a restore.
     pub fn change(&mut self, id: u32, text: &str) {
-        self.texts.get_mut(&uuid(id)).unwrap().doc.typed(text, None);
+        let s = self.texts.get_mut(&uuid(id)).unwrap();
+        s.crlf = text.contains("\r\n");
+        s.doc.typed(&text.replace("\r\n", "\n"), None);
         self.spread(&uuid(id), 0);
     }
 
@@ -223,6 +230,12 @@ impl Host {
                 (c.window, c.client) = (text("window"), client);
                 c.out.push(Said::Text(json!({ "type": "welcome", "client_id": client, "peer": conn, "server": "0" }).to_string()));
             }
+            "join" | "text.open" if self.fail.0 > 0 => {
+                self.fail.0 -= 1;
+                let c = self.conns.get_mut(&conn).unwrap();
+                c.last = v["ch"].as_u64().map_or(c.last, |ch| ch as u32);
+                c.out.push(Said::Text(json!({ "type": "error", "code": self.fail.1, "message": "Not now.", "ch": v["ch"] }).to_string()));
+            }
             // no such branch
             "join" if v["branch"] != self.branch => {
                 let c = self.conns.get_mut(&conn).unwrap();
@@ -230,7 +243,7 @@ impl Host {
             }
             "join" => {
                 let mut files = self.list.clone();
-                files.extend(self.texts.iter().map(|(id, s)| json!({ "id": id, "path": s.path, "kind": "text", "size": 1, "sha256": null, "executable": false, "line_ends": "lf", "rev": s.rev })));
+                files.extend(self.texts.iter().map(|(id, s)| json!({ "id": id, "path": s.path, "kind": "text", "size": 1, "sha256": null, "executable": false, "line_ends": s.ends(), "rev": s.rev })));
                 let files = if v["seen"] == self.seq { Value::Null } else { json!(files) };
                 let c = self.conns.get_mut(&conn).unwrap();
                 assert!(c.client > 0);
@@ -251,7 +264,6 @@ impl Host {
             }
             "cursor" => {
                 let Some((file, _)) = self.conns[&conn].channels.get(&(v["ch"].as_u64().unwrap() as u32)).cloned() else { return };
-                assert!(writes, "a cursor of somebody who only reads");
                 for (_, c) in self.conns.iter_mut().filter(|c| *c.0 != conn) {
                     for ch in c.channels.iter().filter(|x| x.1.0 == file).map(|x| *x.0).collect::<Vec<_>>() {
                         c.out.push(Said::Text(json!({ "type": "cursor", "ch": ch, "peer": conn, "head": v["head"], "anchor": v["anchor"] }).to_string()));
@@ -282,12 +294,21 @@ impl Host {
             _ => Value::Null,
         };
         c.channels.insert(ch, (file.clone(), 0));
-        c.out.push(Said::Text(json!({ "type": "text.opened", "ch": ch, "file": file, "epoch": s.epoch, "rev": s.rev, "write": writes, "line_ends": "lf", "sv": BASE64.encode(&s.doc.vector()), "old": old }).to_string()));
+        c.out.push(Said::Text(json!({ "type": "text.opened", "ch": ch, "file": file, "epoch": s.epoch, "rev": s.rev, "write": writes, "line_ends": s.ends(), "sv": BASE64.encode(&s.doc.vector()), "old": old }).to_string()));
         let mut m = vec![0x81];
         m.extend(ch.to_be_bytes());
         m.extend(s.rev.to_be_bytes());
         m.extend(state);
         c.out.push(Said::Binary(m));
+    }
+
+    // The third one ends the connection.
+    fn bad(&mut self, conn: u32, bad: bool) {
+        let c = self.conns.get_mut(&conn).unwrap();
+        c.bad += bad as u32;
+        if bad && c.bad == 3 {
+            self.close(conn, 4400);
+        }
     }
 
     fn binary(&mut self, conn: u32, m: &[u8]) {
@@ -305,14 +326,15 @@ impl Host {
                 *n += 1;
                 assert_eq!(*n, number, "the numbers of the edits");
                 if let Some(code) = self.refuse.take().or(reads.then_some("read_only")) {
-                    return c.end(&file, "refused", Some(code), number);
+                    c.end(&file, "refused", Some(code), number);
+                    return self.bad(conn, code == "bad_edit");
                 }
                 self.edits += 1;
                 self.wrote.insert(c.who.clone());
                 let u = &m[9..];
                 allowed(u, c.client, &s.doc);
                 s.doc.apply(u).unwrap_or_else(|e| panic!("a bad edit: {e}"));
-                assert!(s.doc.text().len() as u64 <= TEXT_SIZE && !s.doc.text().contains(['\r', '\0']));
+                assert!(s.on_disk().len() as u64 <= TEXT_SIZE && !s.doc.text().contains(['\r', '\0']));
                 s.rev += 1;
                 let mut ack = vec![0x83];
                 ack.extend(ch.to_be_bytes());
@@ -344,10 +366,21 @@ impl Host {
                 let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
                 let id = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
                 self.spread(&file, conn);
-                self.conns.get_mut(&conn).unwrap().out.push(Said::Text(json!({ "type": "text.carried", "ch": ch, "carry": id, "ok": ok, "code": null }).to_string()));
+                self.conns.get_mut(&conn).unwrap().out.push(Said::Text(json!({ "type": "text.carried", "ch": ch, "carry": id, "ok": ok, "code": (!ok).then_some("bad_edit") }).to_string()));
+                self.bad(conn, !ok);
             }
             k => panic!("{k}"),
         }
+    }
+}
+
+impl Shared {
+    pub fn on_disk(&self) -> String {
+        if self.crlf { self.doc.text().replace('\n', "\r\n") } else { self.doc.text().into() }
+    }
+
+    fn ends(&self) -> &'static str {
+        if self.crlf { "crlf" } else { "lf" }
     }
 }
 

@@ -215,7 +215,7 @@ impl App {
         }
         let now = live.map(str::to_string).or_else(|| {
             let p = r.store.path_of(id.as_ref()?)?;
-            self.files.read(&p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+            self.files.read(&p).ok().map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"))
         });
         if t.look.as_ref().is_some_and(|l| l.of == of && l.now == now) {
             return;

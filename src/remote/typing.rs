@@ -39,7 +39,8 @@ pub struct Typing {
     told: Option<(Uuid, u64, CCursorRange)>,
     pub composing: Option<Instant>,
     stored: Instant,
-    kept: HashMap<Uuid, u64>,
+    // the texts everything else has: their versions, and whether the file has \r\n
+    kept: HashMap<Uuid, (u64, bool)>,
     // what did not get to the server, until the person decides
     pub offers: Vec<Offer>,
     // the window with them is open
@@ -382,8 +383,8 @@ impl App {
     fn live_event(&mut self, e: Event) {
         let Some(r) = &mut self.remote else { return };
         match e {
-            Event::Files(f) => r.store.heard_all(f),
-            Event::Changed(c) => r.store.heard(c),
+            Event::Files(seq, f) => r.store.heard_all(seq, f),
+            Event::Changed(seq, c) => r.store.heard(seq, c),
             Event::Role(role) => {
                 if r.store.set_role(role) {
                     self.status = format!("your role in this project is now {}", role.name().to_lowercase());
@@ -581,9 +582,9 @@ impl crate::remote::session::Session {
             return;
         }
         t.stored = now;
-        let all: HashMap<Uuid, u64> = t.live.texts.iter().filter_map(|(f, x)| Some((f.clone(), x.doc.as_ref()?.version))).collect();
+        let all: HashMap<_, _> = t.live.texts.iter().filter_map(|(f, x)| x.doc.as_ref().map(|d| (f.clone(), (d.version, d.crlf)))).collect();
         if all != t.kept {
-            self.store.set_live(t.live.texts.iter().filter_map(|(f, x)| Some((f, x.doc.as_ref()?.text()))));
+            self.store.set_live(t.live.texts.iter().filter_map(|(f, x)| x.doc.as_ref().map(|d| (f, d.text(), d.crlf))));
             t.kept = all;
         }
     }
@@ -733,6 +734,20 @@ mod tests {
         b.until("sent", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.live.unsent().1 == 0);
         let text = same(&t, &mut [&mut a], MAIN);
         assert!(text.contains("\nxyz\n"), "{}", &text[..80]);
+    }
+
+    // Here it has \n while it is open, and everything else sees the file as the server has it.
+    #[test]
+    fn a_file_with_long_line_ends_is_the_same_file_while_it_is_open() {
+        let t = team("int a;\r\nint b;\r\n");
+        let mut a = window("typing-crlf", &t, "ana", "main.c");
+        assert_eq!(a.text(), "int a;\nint b;\n");
+        a.at("int a;", "int a;");
+        a.types(" // x");
+        same(&t, &mut [&mut a], MAIN);
+        assert_eq!(t.state().text("main.c").unwrap(), "int a; // x\r\nint b;\r\n");
+        let p = a.app().cfg.dir.join("main.c");
+        a.until("stored", |g| g.app.as_ref().unwrap().files.read(&p).unwrap() == b"int a; // x\r\nint b;\r\n");
     }
 
     // Every way the text changes, in three windows at once, with connections that break.

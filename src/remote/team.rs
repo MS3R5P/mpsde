@@ -112,10 +112,10 @@ impl State {
         for f in &mut self.files {
             let Some(t) = self.host.texts.get_mut(&uuid(f.id)) else { continue };
             t.path = f.path.clone();
-            let content = t.doc.text().as_bytes();
-            if *self.contents[&f.sha] != *content {
-                (f.sha, f.size, f.rev) = (Sha::of(content), content.len(), f.rev + 1);
-                self.contents.insert(f.sha.clone(), content.into());
+            let content = t.on_disk();
+            if *self.contents[&f.sha] != *content.as_bytes() {
+                (f.sha, f.size, f.rev) = (Sha::of(content.as_bytes()), content.len(), f.rev + 1);
+                self.contents.insert(f.sha.clone(), content.as_bytes().into());
             }
         }
         self.host.list = self.files.iter().filter(|f| !self.host.texts.contains_key(&uuid(f.id))).map(|f| self.entry(f)).collect();
@@ -174,7 +174,7 @@ impl State {
     pub fn entry(&self, f: &Entry) -> Value {
         let content = &self.contents[&f.sha];
         let kind = if names::is_project_name(&f.path) { "mpsde" } else if content.contains(&0) { "binary" } else { "text" };
-        json!({ "id": uuid(f.id), "path": f.path, "kind": kind, "size": f.size, "sha256": f.sha.to_string(), "executable": f.executable, "line_ends": null, "rev": f.rev })
+        json!({ "id": uuid(f.id), "path": f.path, "kind": kind, "size": f.size, "sha256": f.sha.to_string(), "executable": f.executable, "line_ends": (kind == "text").then_some(if content.windows(2).any(|w| w == b"\r\n") { "crlf" } else { "lf" }), "rev": f.rev })
     }
 
     fn one(&self, path: &str) -> Vec<u8> {
@@ -220,7 +220,7 @@ impl State {
             return error(403, "forbidden", json!({}));
         }
         match (a.method.as_str(), rest) {
-            ("POST", "snapshot") => http(200, json!({ "taken_at": "x", "version": null, "files": self.files.iter().map(|f| self.entry(f)).collect::<Vec<_>>(), "folders": self.folders, "people": self.host.wrote.iter().map(|w| json!({ "username": w, "display_name": format!("{w} K.") })).collect::<Vec<_>>() }).to_string()),
+            ("POST", "snapshot") => http(200, json!({ "taken_at": "x", "version": null, "seq": self.host.seq, "files": self.files.iter().map(|f| self.entry(f)).collect::<Vec<_>>(), "folders": self.folders, "people": self.host.wrote.iter().map(|w| json!({ "username": w, "display_name": format!("{w} K.") })).collect::<Vec<_>>() }).to_string()),
             ("POST", "versions") => {
                 let (n, new) = self.version(&[]);
                 http(if new { 201 } else { 200 }, json!({ "version": self.version_json(n) }).to_string())

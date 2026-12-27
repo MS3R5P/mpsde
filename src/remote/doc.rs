@@ -11,7 +11,8 @@ use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
-use yrs::undo::UndoManager;
+use std::time::Instant;
+use yrs::undo::{self, UndoManager};
 use yrs::updates::{decoder::Decode, encoder::Encode};
 use yrs::{Assoc, ClientID, GetString, ID, IndexedSequence, OffsetKind, Options, ReadTxn, StateVector, StickyIndex, Text, TextRef, Transact, Update};
 
@@ -421,6 +422,8 @@ pub struct Doc {
     pub version: u64,
     // how many letters were typed or deleted here
     pub letters: usize,
+    // the file has \r\n where the text has \n
+    pub crlf: bool,
 }
 
 impl Drop for Doc {
@@ -454,16 +457,23 @@ impl Doc {
             }
         })
         .map_err(|e| e.to_string())?;
-        let mut undo = UndoManager::<()>::new();
+        // not the time of day: yrs panics when that is set back
+        let start = Instant::now();
+        let mut undo = UndoManager::with_options(undo::Options::<()> { timestamp: Arc::new(move || start.elapsed().as_millis() as u64 + 1), ..Default::default() });
         undo.include_origin(ME);
         undo.expand_scope(&doc, &text);
-        let mut d = Doc { broken: false, inner: ManuallyDrop::new(Inner { doc, text, undo, out }), shown: String::new(), version: 0, letters: 0 };
+        let mut d = Doc { broken: false, inner: ManuallyDrop::new(Inner { doc, text, undo, out }), shown: String::new(), version: 0, letters: 0, crlf: false };
         d.apply(state)?;
         Ok(d)
     }
 
     pub fn text(&self) -> &str {
         &self.shown
+    }
+
+    // How long the file is with this text.
+    fn size(&self, text: &str) -> u64 {
+        (text.len() + if self.crlf { text.bytes().filter(|b| *b == b'\n').count() } else { 0 }) as u64
     }
 
     // An update from outside. After an error the document is not to be used any more.
@@ -502,7 +512,7 @@ impl Doc {
         if new == self.shown {
             return Typed::Nothing;
         }
-        if new.len() as u64 > TEXT_SIZE && new.len() > self.shown.len() {
+        if self.size(new) > TEXT_SIZE && self.size(new) > self.size(&self.shown) {
             return Typed::TooLong;
         }
         self.change(new, cursor);
@@ -512,7 +522,7 @@ impl Doc {
     // Make this of the text, which came from putting two texts together: as few letters as possible
     // go and come again.
     pub fn take_in(&mut self, new: &str) -> Typed {
-        if new.len() as u64 > TEXT_SIZE {
+        if self.size(new) > TEXT_SIZE {
             return Typed::TooLong;
         }
         let old = std::mem::take(&mut self.shown);

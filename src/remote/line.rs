@@ -15,10 +15,10 @@ use tungstenite::{Error, Message, WebSocket};
 
 // 9.1: without a sign of the server for so long the connection is dead
 const SILENT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(45) };
-// the longest message a server may send, and a little
-const MESSAGE: usize = 16 * 1024 * 1024 + 1024;
+// 9.1: longer than all a server sends, also the list of a branch with very many files
+const MESSAGE: usize = 64 * 1024 * 1024;
 // so much waits for the window at most
-const WAITING: usize = 64 * 1024 * 1024;
+const WAITING: usize = 2 * MESSAGE;
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -284,6 +284,8 @@ mod tests {
             let mut ws = websocket(a, s);
             while let Ok(m) = ws.read() {
                 match m {
+                    // the list of a branch with very many files
+                    Message::Text(t) if t.as_str() == "list" => ws.send(Message::text("x".repeat(20 << 20))).unwrap(),
                     Message::Text(t) if t.as_str() == "end" => drop(ws.close(Some(CloseFrame { code: 4408.into(), reason: "slow".into() }))),
                     m @ (Message::Text(_) | Message::Binary(_)) => ws.send(m).unwrap(),
                     _ => {}
@@ -316,6 +318,8 @@ mod tests {
             .collect();
         times.sort();
         println!("there and back: {:?}, the slowest {:?}", times[100], times[199]);
+        l.give(Give::Text("list".into()));
+        assert!(matches!(next(&mut l), Got::Text(t) if t.len() == 20 << 20));
         l.give(Give::Text("end".into()));
         assert_eq!(next(&mut l), Got::Closed(4408, "slow".into()));
         let head = f.asked.lock().unwrap()[0].head.clone();

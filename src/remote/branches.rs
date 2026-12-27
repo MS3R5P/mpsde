@@ -346,7 +346,7 @@ impl Client {
             merge: Option<Merge>,
         }
         let m: Made = read(self.call(&Request::new("POST", at.path("locks")).json(json!({ "id": id.to_string(), "merge_from": merge_from.map(Uuid::to_string) })).limit(64))?)?;
-        let files = Snapshot { files: m.files, folders: m.folders, people: Vec::new() };
+        let files = Snapshot { files: m.files, folders: m.folders, ..Default::default() };
         files.check().map_err(wrong)?;
         if m.merge.is_some() != merge_from.is_some() || m.lock.id != *id {
             return Err(wrong("the lock is not the one asked for"));
