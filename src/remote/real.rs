@@ -1,6 +1,7 @@
 // Tests by hand of live typing against a server that runs. MPSDE_TRY is a servers.toml with an admin, a
 // maintainer and a contributor of the project MPSDE_TRY_OPEN, in this order; MPSDE_TRY_FOLDER the
-// server's own folder, for the test that starts it again. Each makes a file of its own, and deletes it.
+// server's own folder, for the test that starts it again; MPSDE_TRY_PORTAL a command that does what an
+// owner does in the portal: `role <username> <role>`, `revoke <username>` (the PAT used here). Each makes a file of its own, and deletes it.
 //
 //     cargo test real:: -- --ignored --nocapture --test-threads 1
 
@@ -385,6 +386,106 @@ fn the_server_starts_again_while_people_type() {
     }
     assert_eq!(text.split_whitespace().count(), names.len() + 1);
     assert!([&mut a, &mut b].iter_mut().all(|w| w.app().remote.as_ref().unwrap().typing.offers.is_empty()));
+}
+
+// An owner takes the right to type away from ben while he types, gives it back, and revokes his PAT.
+#[test]
+#[ignore = "needs a server and its portal"]
+fn the_role_and_the_pat_change_while_somebody_types() {
+    let portal = |what: &str| {
+        let r = std::process::Command::new("sh").arg("-c").arg(format!("{} {what}", std::env::var("MPSDE_TRY_PORTAL").unwrap())).output().unwrap();
+        assert!(r.status.success(), "{what}: {}", String::from_utf8_lossy(&r.stderr));
+    };
+    let t = Real::new("start \n");
+    let (mut a, mut b) = (t.window("real-role-a", 0, &t.name), t.window("real-role-b", 1, &t.name));
+    let ben = t.all[1].1.person.username.clone();
+    a.at("", "");
+    b.at("start ", "start ");
+    // ben types on until his window says that he cannot. What the server did not take is offered to him.
+    let until_told = |b: &mut Window, a: &mut Window, name: &str| {
+        let start = Instant::now();
+        let mut n = 0;
+        while b.app().no_typing().is_none() {
+            let word = format!("{name}{n} ");
+            b.types(&word);
+            a.types("a");
+            a.turn();
+            // a key that the window does not take any more has to say why
+            if b.text().contains(&word) {
+                n += 1;
+            } else {
+                assert!(b.app().message.take().is_some_and(|m| m.text.contains("contributor")), "{word} is gone without a word");
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "ben can still type");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        println!("{name}: ben is told after {:?} and {n} words: {:?}", start.elapsed(), b.app().no_typing());
+        n
+    };
+    let check = |t: &Real, a: &mut Window, b: &mut Window, name: &str, n: usize| {
+        let text = t.same(&mut [a], &t.name);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            b.turn();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let offers = format!("{:?}", b.app().remote.as_ref().unwrap().typing.offers);
+        let (mut stored, mut offered) = (0, 0);
+        for i in 0..n {
+            let word = format!("{name}{i} ");
+            match (text.matches(&word).count(), offers.contains(&word)) {
+                (1, _) => stored += 1,
+                (0, true) => offered += 1,
+                (k, o) => panic!("{word}: {k} times in the text, offered: {o}\n{text}\n{offers}"),
+            }
+        }
+        println!("{name}: {stored} words are on the server, {offered} are offered to ben");
+    };
+    let may_type = |b: &mut Window| b.until("ben may type", |g| g.app.as_ref().unwrap().no_typing().is_none());
+    portal(&format!("role {ben} maintainer"));
+    may_type(&mut b);
+    let worker = |what: String| {
+        let cmd = std::env::var("MPSDE_TRY_PORTAL").unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(std::process::Command::new("sh").arg("-c").arg(format!("{cmd} {what}")).status().unwrap().success());
+        })
+    };
+    let w = worker(format!("role {ben} contributor"));
+    let n = until_told(&mut b, &mut a, "role");
+    w.join().unwrap();
+    check(&t, &mut a, &mut b, "role", n);
+    portal(&format!("role {ben} maintainer"));
+    may_type(&mut b);
+    b.app().remote.as_mut().unwrap().typing.offers.clear();
+    // a text that only can be read lets go of the keyboard: a click into it, once it can be changed
+    b.turn();
+    (0..2).for_each(|_| b.at("start ", "start "));
+    let w = worker(format!("revoke {ben}"));
+    // typing goes on in memory without a connection: the state says why there is none
+    let start = Instant::now();
+    let mut n = 0;
+    while b.app().remote.as_ref().unwrap().typing.live.over().is_none() {
+        let word = format!("pat{n} ");
+        b.types(&word);
+        a.types("a");
+        a.turn();
+        if b.text().contains(&word) {
+            n += 1;
+        } else {
+            assert!(b.app().message.take().is_some_and(|m| m.text.contains("PAT")), "{word} is gone without a word");
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "the PAT still works");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    w.join().unwrap();
+    println!("revoked: {:?}", b.app().remote.as_ref().unwrap().typing.live.over());
+    let text = t.same(&mut [&mut a], &t.name);
+    let mine = b.text();
+    let on_server = (0..n).filter(|i| text.matches(&format!("pat{i} ")).count() == 1).count();
+    assert!((0..n).all(|i| text.matches(&format!("pat{i} ")).count() <= 1 && mine.matches(&format!("pat{i} ")).count() == 1), "ben: {mine}\nserver: {text}");
+    println!("pat: {n} words in ben's window, {on_server} of them on the server; unsent: {}", b.unsent());
+    assert!(n > 5 && (on_server == n || b.unsent()));
 }
 
 // From a key in one window until the other one has drawn it. With --release, on a quiet PC.
