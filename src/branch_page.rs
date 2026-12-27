@@ -53,6 +53,8 @@ pub struct Branches {
     pub(crate) first: Option<(Instant, First)>,
     pub locks: Shown,
     pub(crate) published: Option<Branch>,
+    // or it was finished in its own branch: said when that one is open
+    pub(crate) merged: Option<String>,
 }
 
 pub enum Win {
@@ -88,7 +90,8 @@ pub enum Done {
     Unlocked(Box<Branch>),
     Forgotten,
     Look(Box<Look>),
-    Merged(Box<Branch>, Box<Branch>),
+    // the one into the other, and whether the first one has newer edits
+    Merged(Box<Branch>, Box<Branch>, bool),
     // what was looked at, and why
     NotMerged(Box<Look>, String),
     Pulls(Box<Pulls>),
@@ -253,7 +256,7 @@ impl Gui {
             Ok(Done::Unlocked(b)) => self.unlocked(*b),
             Ok(Done::Forgotten) => self.forgotten(),
             Ok(Done::Look(l)) => self.branches.win = Some(Win::Merge(l)),
-            Ok(Done::Merged(from, into)) => self.merged(*from, *into),
+            Ok(Done::Merged(from, into, newer)) => self.merged(*from, *into, newer),
             Ok(Done::NotMerged(l, why)) => self.not_merged(l, why),
             Ok(Done::Pulls(p)) => self.branches.win = Some(Win::Pulls(p)),
             Ok(Done::Locks(l)) => self.branches.win = Some(Win::Locks(l)),
@@ -289,6 +292,11 @@ impl Gui {
                 });
             });
             return;
+        }
+        if let Some(t) = self.branches.merged.take_if(|_| self.opening.is_none())
+            && let Some(app) = &mut self.app
+        {
+            app.status = t;
         }
         // the branch that was just published is open now, or could not be opened
         if let Some(b) = self.branches.published.take_if(|_| self.opening.is_none())

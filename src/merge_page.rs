@@ -10,7 +10,7 @@ use crate::icons::Icon;
 use crate::lock_page::{error, forget};
 use crate::panes::{git_item, section};
 use crate::remote::api::{Content, FileKind, Place, Project, Role, Sha, Uuid};
-use crate::remote::branches::{Branch, Compared, DESCRIPTION, How, Lock, Pull, PullState, TITLE};
+use crate::remote::branches::{Branch, Compared, DESCRIPTION, How, Kind, Lock, Pull, PullState, TITLE, Whole};
 use crate::remote::client::{Client, Trouble};
 use crate::remote::doc;
 use crate::remote::lock::{Pick, describe};
@@ -162,7 +162,8 @@ impl Look {
         self.what.merge.merged.is_empty() && self.what.merge.conflicts.is_empty() && !self.what.merge.more
     }
 
-    fn merge(&self, c: &Client, project: &Uuid) -> Result<(), Trouble> {
+    // True: the branch has edits that are newer than the version that was merged.
+    fn merge(&self, c: &Client, project: &Uuid) -> Result<bool, Trouble> {
         let once = || match &self.pull {
             Some(p) => c.merge_pull(project, p.number, &self.version),
             None => c.merge(&Place { project: project.clone(), branch: self.into.id.clone() }, &self.from.id, &self.version),
@@ -170,15 +171,10 @@ impl Look {
         match once() {
             // the answer was lost. Merging it again changes nothing when it is done
             Err(e) if e.is_lost() => match once() {
-                Err(e) if e.code() == "nothing_to_merge" => Ok(()),
-                // merged, or closed by somebody at that moment
-                Err(e) if e.code() == "conflict" && let Some(p) = &self.pull => match c.pull(project, p.number)?.0.state {
-                    PullState::Merged => Ok(()),
-                    _ => Err(e),
-                },
-                r => r.map(|_| ()),
+                Err(e) if e.code() == "nothing_to_merge" => Ok(false),
+                r => r,
             },
-            r => r.map(|_| ()),
+            r => r,
         }
     }
 }
@@ -188,6 +184,7 @@ fn open_pull(c: &Client, project: &Project, new: &NewPull) -> Result<Look, Troub
     let at = Place { project: project.id.clone(), branch: b.id.clone() };
     let pull = match c.open_pull(&at, new.title.trim(), new.description.trim()) {
         Ok(p) => p,
+        Err(e) if e.code() == "nothing_to_merge" => return Err(Trouble::Here(format!("main has everything of {} already", b.name))),
         // it has one: from here, with an answer that was lost, or from somebody else
         Err(e) if e.is_lost() || e.code() == "conflict" => c.pulls(&project.id, Some(PullState::Open))?.0.into_iter().find(|p| p.branch_id == b.id).ok_or(e)?,
         Err(e) => return Err(e),
@@ -246,6 +243,15 @@ fn stretch(p: &Pull) -> String {
         (s, ..) => s.name().into(),
     };
     format!("{} opened it {}, {end}", p.author.display_name, p.opened_at.since())
+}
+
+// Why somebody who is no admin cannot merge this, and what helps.
+pub(crate) fn admins_only(from: &Branch, into: &Branch, role: Role) -> String {
+    if !from.main {
+        return "It changes the .mpsde file, and only an admin of the project may merge that".into();
+    }
+    let other = if role == Role::Contributor { format!("ask a maintainer to merge {} into main", into.name) } else { format!("merge {} into main", into.name) };
+    format!("An admin changed the .mpsde file in main, and only admins may bring that into another branch. Ask an admin to do it, or {other}: that leaves the .mpsde file of main as it is")
 }
 
 // The end of a long name says whose it is.
@@ -319,7 +325,7 @@ impl Gui {
         let why = match () {
             _ if !open => None,
             _ if nothing => Some(format!("{} has all of this already.", l.into.name)),
-            _ if result.changes_mpsde && role != Role::Admin => Some("It changes the .mpsde file, and only an admin of the project may merge that.".to_string()),
+            _ if result.changes_mpsde && role != Role::Admin => Some(format!("{}.", admins_only(&l.from, &l.into, role))),
             _ if !result.clean => Some(format!("Both branches changed the same places in {} file{}. Somebody has to decide what stays: Solve conflicts makes a copy for that, with the places marked.", result.conflicts.len(), if result.conflicts.len() == 1 { "" } else { "s" })),
             _ if !may => Some("Maintainers and admins merge it.".into()),
             _ => None,
@@ -430,7 +436,11 @@ impl Gui {
         } else if merge {
             let Some(Win::Merge(l)) = self.branches.win.take() else { return };
             self.begin(&goal.server, "merging", "It was not merged", move |c, _| match l.merge(c, &goal.project.id) {
-                Ok(()) => Ok(Done::Merged(Box::new(l.from), Box::new(l.into))),
+                Ok(newer) => Ok(Done::Merged(Box::new(l.from), Box::new(l.into), newer)),
+                Err(e) if e.code() == "mpsde_admin_only" => {
+                    let why = format!("It was not merged. {}.", admins_only(&l.from, &l.into, role));
+                    Ok(Done::NotMerged(l, why))
+                }
                 // look at it again: that is what is merged then
                 // or the target went on, or somebody else merged or closed the request
                 Err(e) if matches!(e.code(), "moved_on" | "not_clean" | "nothing_to_merge") || e.code() == "conflict" && l.pull.is_some() => match &l.pull {
@@ -466,11 +476,14 @@ impl Gui {
         self.branches.wrong = Some(why);
     }
 
-    pub(crate) fn merged(&mut self, from: Branch, into: Branch) {
+    // `newer`: the branch has edits that are not in it.
+    pub(crate) fn merged(&mut self, from: Branch, into: Branch, newer: bool) {
         self.branches.win = None;
         // whoever was in the branch goes on in main; somebody else's request changes nothing here
         let here = self.project().is_some_and(|(g, _)| g.branch.id == from.id);
-        if here && into.main && self.may_leave(Leave::Branch(None)) {
+        if newer {
+            self.say("Some changes are not merged", format!("{} is merged into {} as you saw it. It was changed after that, and those changes are not merged yet: merge it again to bring them in.", from.name, into.name));
+        } else if here && into.main && self.may_leave(Leave::Branch(None)) {
             self.open_branch(None);
         }
         if let Some(app) = &mut self.app {
@@ -663,12 +676,12 @@ impl Gui {
         let (mut pick, mut show, mut shut) = (None, None, false);
         window(ui, "conflicts", |ui| {
             title(ui, "What both branches changed");
-            text(ui, &format!("This is {into} with {from} merged into it. In the files below both changed the same places. In a text they are marked: above ======= is what {into} has, below it what {from} has. Leave what is right and delete the three lines with the marks, or take one side as a whole. Then unlock, and publish."));
+            text(ui, &format!("This is {into} with {from} merged into it. In the files below both changed the same places. In a text they are marked: above ======= is what {into} has, below it what {from} has. Leave what is right and delete the three lines with the marks, or take one side as a whole. Then unlock it."));
             ui.add_space(10.0);
             ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                 for (i, o) in h.note.conflicts.iter().enumerate() {
                     let k = &o.conflict;
-                    let left = if k.marked.is_some() { marked.contains(&k.path) } else { o.picked.is_none() };
+                    let left = o.is_left(&marked);
                     ui.push_id(i, |ui| {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
@@ -684,14 +697,19 @@ impl Gui {
                             if k.marked.is_some() && Btn::new("Show it").small().line().show(ui).clicked() {
                                 show = Some(k.path.clone());
                             }
-                            let side = |s: &Option<Sha>, b: &str| if s.is_some() { format!("Take that of {}", short(b)) } else { format!("Delete it, as in {}", short(b)) };
+                            let side = |s: &Option<Whole>, b: &str| match s {
+                                Some(_) => format!("Take that of {}", short(b)),
+                                None if k.kind == Kind::Folder => format!("Take the folder of {}", short(b)),
+                                None => format!("Delete it, as in {}", short(b)),
+                            };
                             for (s, b, p) in [(&k.ours, &into, Pick::Ours), (&k.theirs, &from, Pick::Theirs)] {
                                 let label = side(s, b);
                                 if Btn::new(&label).small().line().show(ui).on_hover_text(b).clicked() {
                                     pick = Some((i, p));
                                 }
                             }
-                            if k.marked.is_none() && left && Btn::new("Right as it is").small().line().show(ui).on_hover_text("The file is as you want it now").clicked() {
+                            let tip = if k.marked.is_some() { "The marks belong into this file" } else { "The file is as you want it now" };
+                            if left && Btn::new("Right as it is").small().line().show(ui).on_hover_text(tip).clicked() {
                                 pick = Some((i, Pick::Mine));
                             }
                         });
@@ -787,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn what_somebody_types_meanwhile_is_looked_at_before_it_is_merged() {
+    fn exactly_what_was_looked_at_is_merged() {
         let t = Team::new("maintainer", &FILES);
         let one = t.state().publish_as("eva", &[("main.c", "evas\n")]);
         let mut w = Window::person("merge-moved", &t, "ana");
@@ -795,17 +813,127 @@ mod tests {
         w.ask(Ask::Merge(hers, main));
         w.wait_for("+ evas");
         t.state().with(one, |s| s.put("src/a.c", b"more\n"));
+        // what is typed after that does not slip in, and MPSDE says so
+        w.click_last("Merge");
+        w.wait_for("Some changes are not merged");
+        assert_eq!(t.state().text("main.c").unwrap(), "evas\n");
+        assert_eq!(t.state().text("src/a.c").unwrap(), "two\n");
+        w.app().message = None;
+        w.app().status.clear();
+        // a newer version is looked at first
+        let (hers, main) = (w.branch(one), w.branch(MAIN));
+        w.ask(Ask::Merge(hers, main));
+        w.wait_for("+ more");
+        t.state().with(one, |s| {
+            s.put("src/a.c", b"even more\n");
+            s.version(&[]);
+        });
         w.click_last("Merge");
         w.wait_for("Somebody changed it since you looked");
-        assert_eq!(t.state().text("main.c").unwrap(), "one\n");
+        assert_eq!(t.state().text("src/a.c").unwrap(), "two\n");
         w.click_last("Merge");
         w.until("merged", |g| g.app.as_ref().unwrap().status.contains("is merged into main"));
-        assert_eq!(t.state().text("main.c").unwrap(), "evas\n");
-        assert_eq!(t.state().text("src/a.c").unwrap(), "more\n");
+        assert_eq!(t.state().text("src/a.c").unwrap(), "even more\n");
         // again: there is nothing left
         let (hers, main) = (w.branch(one), w.branch(MAIN));
         w.ask(Ask::Merge(hers, main));
         w.wait_for("main has all of this already");
+        click(&mut w.g, "Not now");
+        let hers = w.branch(one);
+        w.ask(Ask::NewPull(hers));
+        let Some(Win::NewPull(n)) = &mut w.g.branches.win else { panic!() };
+        n.title = "Nothing".into();
+        w.wait_for("Open it");
+        click(&mut w.g, "Open it");
+        w.wait_for("main has everything of");
+    }
+
+    #[test]
+    fn whoever_may_not_bring_the_project_file_of_main_into_a_branch_is_told_what_helps() {
+        let t = Team::new("contributor", &FILES);
+        t.state().roles.insert("max".into(), "maintainer".into());
+        let one = t.state().publish_as("bob", &[("main.c", "bobs\n")]);
+        t.state().put("motor.mpsde", PROJECT.replace("\"Motor\"", "\"Other\"").as_bytes());
+        for (who, helps) in [("bob", "or ask a maintainer to merge mpsde-lock/"), ("max", "or merge mpsde-lock/")] {
+            let mut w = Window::person(&format!("rule-{who}"), &t, who);
+            w.go(one);
+            let (own, main) = (w.branch(one), w.branch(MAIN));
+            w.ask(Ask::Merge(main, own));
+            w.wait_for("only admins may bring that into another branch");
+            let all = w.turn();
+            assert!(all.iter().any(|s| s.contains(helps) && s.contains("leaves the .mpsde file of main as it is")), "{all:?}");
+            w.click_last("Merge");
+            w.turn();
+        }
+        assert_eq!(t.state().with(one, |s| s.text("motor.mpsde")).unwrap().unwrap(), PROJECT);
+    }
+
+    #[test]
+    fn a_solved_merge_goes_straight_into_the_locked_branch() {
+        let t = Team::new("maintainer", &FILES);
+        let one = t.state().publish_as("eva", &[("main.c", "evas\n")]);
+        t.state().put("main.c", b"mains\n");
+        let mut w = Window::person("merge-into", &t, "ana");
+        let hers = w.branch(one);
+        w.ask(Ask::NewPull(hers));
+        let Some(Win::NewPull(n)) = &mut w.g.branches.win else { panic!() };
+        n.title = "Hers".into();
+        w.wait_for("Open it");
+        click(&mut w.g, "Open it");
+        w.wait_for("Hers (1)");
+        click(&mut w.g, "Solve conflicts");
+        w.wait_for("What both branches changed");
+        click(&mut w.g, "Close");
+        w.change("main.c", "both\n");
+        // main went on: the lock stays, and nothing is merged
+        t.state().put("src/a.c", b"newer\n");
+        let ready = |g: &Gui| matches!(&g.branches.win, Some(Win::Unlock(u)) if u.is_ready());
+        click(&mut w.g, "Unlock…");
+        w.until("looked", ready);
+        click(&mut w.g, "Merge into main");
+        w.wait_for("main was changed after you locked it");
+        assert_eq!(t.state().text("main.c").unwrap(), "mains\n");
+        assert_eq!(t.state().locks.len(), 1);
+        t.state().put("src/a.c", b"two\n");
+        t.state().lose.push("publish".into());
+        click(&mut w.g, "Merge into main");
+        w.until("merged", |g| g.app.as_ref().is_some_and(|a| a.remote.is_some() && a.status.contains("is merged into main")));
+        assert!(w.here() == "main" && w.g.branches.win.is_none() && !w.g.has_locks());
+        let s = t.state();
+        assert_eq!((s.text("main.c").unwrap(), s.twigs.len(), s.pulls[0].state), ("both\n".into(), 1, "merged"));
+    }
+
+    #[test]
+    fn a_contributor_does_not_merge_a_solved_copy_into_main() {
+        let t = Team::new("contributor", &FILES);
+        let one = t.state().publish_as("bob", &[("main.c", "bobs\n")]);
+        t.state().put("main.c", b"mains\n");
+        let mut w = Window::person("merge-may", &t, "bob");
+        for (from, into, may) in [(one, MAIN, false), (MAIN, one, true)] {
+            let (a, b) = (w.branch(from), w.branch(into));
+            w.ask(Ask::Merge(a, b));
+            w.wait_for("Solve conflicts");
+            click(&mut w.g, "Solve conflicts");
+            w.wait_for("What both branches changed");
+            // a text may have such marks for good
+            w.wait_for("Right as it is");
+            click(&mut w.g, "Right as it is");
+            click(&mut w.g, "Close");
+            click(&mut w.g, "Unlock…");
+            w.wait_for("still has the marks of a merge");
+            let all = w.turn();
+            assert_eq!((all.iter().any(|s| s == "Merge into the branch"), all.iter().any(|s| s == "Merge into main")), (may, false), "{all:?}");
+            if may {
+                click(&mut w.g, "Merge into the branch");
+                w.until("merged", |g| g.app.as_ref().is_some_and(|a| a.status.contains("main is merged into")));
+                assert!(t.state().with(one, |s| s.text("main.c")).unwrap().unwrap().contains("<<<<<<<"));
+            } else {
+                click(&mut w.g, "Delete branch");
+                w.wait_for("Delete what you changed?");
+                click(&mut w.g, "Delete them");
+                w.until("live", |g| g.opening.is_none() && g.app.as_ref().is_some_and(|a| a.remote.as_ref().is_some_and(|r| !r.branches.is_empty())));
+            }
+        }
     }
 
     #[test]
@@ -979,7 +1107,7 @@ mod tests {
         assert_eq!(w.here(), t.state().twigs[0].name);
         // a lock whose answer was lost, or of another PC
         let (c, at) = (Client::new(&t.server_of("bob")), w.app().remote.as_ref().unwrap().store.place());
-        c.lock(&at, None).unwrap();
+        c.lock(&at, &Uuid::random(), None).unwrap();
         w.ask(Ask::Locks);
         w.wait_for("On another PC");
         click(&mut w.g, "Forget");

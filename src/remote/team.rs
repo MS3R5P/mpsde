@@ -54,6 +54,8 @@ pub struct State {
     // the published branches
     pub twigs: Vec<Twig>,
     pub locks: Vec<Taken>,
+    // those that were published: their id, whose they were, and the branch
+    pub past: Vec<(String, String, u32)>,
     pub pulls: Vec<Pulled>,
     // the list as those who are connected know it
     pub told: Told,
@@ -201,6 +203,9 @@ impl State {
         }
         let Some((id, rest)) = path.strip_prefix("branches/").and_then(|p| p.split_once('/')) else { return self.on_branch(a, path, &v, &role) };
         self.with(u32::from_str_radix(&id[..8], 16).unwrap(), |s| {
+            if !matches!(rest, "snapshot" | "contents" | "contents/fetch" | "versions") {
+                s.host.wrote.insert(who.clone());
+            }
             let said = s.on_branch(a, rest, &v, &role);
             s.settle();
             said
@@ -215,7 +220,7 @@ impl State {
             return error(403, "forbidden", json!({}));
         }
         match (a.method.as_str(), rest) {
-            ("POST", "snapshot") => http(200, json!({ "taken_at": "x", "version": null, "files": self.files.iter().map(|f| self.entry(f)).collect::<Vec<_>>(), "folders": self.folders }).to_string()),
+            ("POST", "snapshot") => http(200, json!({ "taken_at": "x", "version": null, "files": self.files.iter().map(|f| self.entry(f)).collect::<Vec<_>>(), "folders": self.folders, "people": self.host.wrote.iter().map(|w| json!({ "username": w, "display_name": format!("{w} K.") })).collect::<Vec<_>>() }).to_string()),
             ("POST", "versions") => {
                 let (n, new) = self.version(&[]);
                 http(if new { 201 } else { 200 }, json!({ "version": self.version_json(n) }).to_string())
@@ -346,7 +351,7 @@ fn live(all: &Mutex<State>, a: &Asked, link: &mut Stream) {
 
 impl Team {
     pub fn new(role: &str, files: &[(&str, &str)]) -> Team {
-        let mut s = State { role: role.into(), files: Vec::new(), folders: Vec::new(), contents: HashMap::new(), instead: Vec::new(), lose: Vec::new(), slow: Duration::ZERO, host: Host::new(&[]), roles: HashMap::new(), down: false, cuts: 0, versions: Vec::new(), made: Vec::new(), here: MAIN, twigs: Vec::new(), locks: Vec::new(), pulls: Vec::new(), told: Default::default(), why: "edit", ids: 0 };
+        let mut s = State { role: role.into(), files: Vec::new(), folders: Vec::new(), contents: HashMap::new(), instead: Vec::new(), lose: Vec::new(), slow: Duration::ZERO, host: Host::new(&[]), roles: HashMap::new(), down: false, cuts: 0, versions: Vec::new(), made: Vec::new(), here: MAIN, twigs: Vec::new(), locks: Vec::new(), past: Vec::new(), pulls: Vec::new(), told: Default::default(), why: "edit", ids: 0 };
         files.iter().for_each(|(p, t)| s.put(p, t.as_bytes()));
         let state = Arc::new(Mutex::new(s));
         let cert = Cert::own(true);

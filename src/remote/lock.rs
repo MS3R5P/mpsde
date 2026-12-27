@@ -8,7 +8,7 @@
 
 use crate::project::{Config, Paths};
 use crate::remote::api::{BRANCH_FILES, Content, FILE_SIZE, Manifest, Place, Project, Role, Sha, Uuid};
-use crate::remote::branches::{Branch, Conflict, Kind, Lock};
+use crate::remote::branches::{Branch, Conflict, Kind, Lock, Publish};
 use crate::remote::client::{Client, Trouble};
 use crate::remote::servers::{Address, Commands, Server};
 use crate::remote::store::Goal;
@@ -40,6 +40,9 @@ pub struct Is {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Open {
     pub conflict: Conflict,
+    // a file on one side where the other one has a folder: the files of that folder
+    #[serde(default)]
+    inside: BTreeMap<String, Is>,
     pub picked: Option<Pick>,
 }
 
@@ -49,6 +52,22 @@ pub enum Pick {
     Theirs,
     // the file is as it is now
     Mine,
+}
+
+impl Open {
+    // All that a person can take.
+    fn contents(&self) -> impl Iterator<Item = &Sha> {
+        [&self.conflict.ours, &self.conflict.theirs].into_iter().flatten().map(|s| &s.sha256).chain(self.inside.values().map(|f| &f.sha))
+    }
+
+    // A text with marks is to be decided until they are gone, or somebody says that they belong there.
+    pub fn is_left(&self, marked: &[String]) -> bool {
+        match self.picked {
+            Some(Pick::Mine) => false,
+            _ if self.conflict.marked.is_some() => marked.contains(&self.conflict.path),
+            p => p.is_none(),
+        }
+    }
 }
 
 // What the lock is. It changes only when the person decides something.
@@ -67,6 +86,9 @@ pub struct Note {
     // the branch's files when it was locked
     base: BTreeMap<String, Is>,
     folders: Vec<String>,
+    // files that were renamed here: the name each has now, and the one it had in the branch
+    #[serde(default)]
+    renamed: BTreeMap<String, String>,
     // for a merge: the name of the branch that is merged into the locked one, and what is to be solved
     pub merges: Option<String>,
     pub conflicts: Vec<Open>,
@@ -74,6 +96,9 @@ pub struct Note {
     publishing: Option<Publishing>,
     // it did, and files were changed here after that
     pub published: Option<String>,
+    // and that branch was deleted since
+    #[serde(default)]
+    pub gone: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -81,6 +106,8 @@ struct Publishing {
     what: Changes,
     // all that was changed then: some of it may have been left out on purpose
     all: Changes,
+    #[serde(default)]
+    into_branch: bool,
 }
 
 // What is another one than in the branch.
@@ -88,6 +115,11 @@ struct Publishing {
 pub struct Changes {
     pub files: BTreeMap<String, Is>,
     pub deleted: BTreeSet<String>,
+    // empty ones
+    #[serde(default)]
+    pub folders: BTreeSet<String>,
+    #[serde(default)]
+    pub deleted_folders: BTreeSet<String>,
 }
 
 impl Note {
@@ -99,7 +131,7 @@ impl Note {
 
 impl Changes {
     pub fn count(&self) -> usize {
-        self.files.len() + self.deleted.len()
+        self.files.len() + self.deleted.len() + self.folders.len() + self.deleted_folders.len()
     }
 }
 
@@ -300,10 +332,9 @@ fn look(dir: &Path, note: &Note, admin: bool, seen: &mut Seen) -> Result<(Look, 
     if admin && plan.files.iter().filter(|f| names::is_project_name(&f.path)).count() > 1 {
         out.problems.push("There is more than one .mpsde file. A project on a server has one: move the others away.".into());
     }
-    let empty = plan.folders.iter().filter(|f| !note.folders.contains(f) && !note.base.keys().any(|p| p.starts_with(&format!("{f}/")))).count();
-    if empty > 0 {
-        out.notes.push(if empty == 1 { "1 new empty folder is not published.".into() } else { format!("{empty} new empty folders are not published.") });
-    }
+    out.changes.folders = plan.folders.iter().filter(|f| !note.folders.contains(f)).cloned().collect();
+    // one that got a file is still there
+    out.changes.deleted_folders = note.folders.iter().filter(|f| !dir.join(f).is_dir()).cloned().collect();
     let paths: BTreeSet<&String> = plan.files.iter().map(|f| &f.path).collect();
     // one that is there and cannot be read or sent is not deleted: the problems say what it is. But
     // on a Mac main.c is also there when it is Main.c now
@@ -323,6 +354,7 @@ fn use_files(dir: &Path) {
     let plan = upload::walk(dir);
     let folders: BTreeSet<&Path> = plan.files.iter().flat_map(|f| f.from.ancestors().skip(1).take_while(|p| p.starts_with(dir))).chain([dir]).collect();
     plan.files.iter().map(|f| f.from.as_path()).chain(folders).for_each(touch);
+    plan.folders.iter().for_each(|f| touch(&dir.join(f)));
     if let Some(n) = dir.file_name() {
         touch(&dir.with_file_name(format!("{}.lock", n.to_string_lossy())));
     }
@@ -366,8 +398,9 @@ impl Keeper {
                 let r = look(&work.dir, &note, note.project.role == Role::Admin, &mut seen).and_then(|(l, from)| {
                     // when something deletes the whole folder, single files are missing for a moment
                     // before that can be seen: such files must not be taken for deleted ones
-                    let new = l.changes.deleted.iter().any(|p| !have.as_ref().is_some_and(|h| h.deleted.contains(p)) && !gone.contains(p));
-                    gone.clone_from(&l.changes.deleted);
+                    let missing: BTreeSet<String> = l.changes.deleted.union(&l.changes.deleted_folders).cloned().collect();
+                    let new = missing.iter().any(|p| !have.as_ref().is_some_and(|h| h.deleted.contains(p) || h.deleted_folders.contains(p)) && !gone.contains(p));
+                    gone = missing;
                     if new && have.is_some() && reply.is_none() && !over {
                         return Ok(l);
                     }
@@ -439,21 +472,15 @@ impl Held {
     // name, into it. Waits for the server: not for the window's thread.
     pub fn make(client: &Client, goal: &Goal, merge: Option<(&Uuid, &Branch)>, tmp: &Path, locks: &Path, known: &Known, say: &dyn Fn(String)) -> Result<Held, Trouble> {
         let at = Place { project: goal.project.id.clone(), branch: goal.branch.id.clone() };
-        let before: Vec<Uuid> = client.locks(&at.project)?.into_iter().map(|l| l.id).collect();
+        let id = Uuid::random();
         say("locking".into());
-        let l = match client.lock(&at, merge.map(|m| m.0)) {
-            Ok(l) => l,
-            Err(e) => {
-                // the answer was lost, and with it all that is needed: one that was made is forgotten
-                if e.is_lost() {
-                    for l in client.locks(&at.project).unwrap_or_default().iter().filter(|l| l.branch_id == at.branch && !before.contains(&l.id)) {
-                        let _ = client.forget_lock(&at.project, &l.id);
-                    }
-                }
-                return Err(e);
+        let once = || client.lock(&at, &id, merge.map(|m| m.0));
+        // the answer was lost: the same request gives the same lock. Lost again, it may be there
+        let l = once().or_else(|e| if e.is_lost() { once() } else { Err(e) }).inspect_err(|e| {
+            if e.is_lost() {
+                let _ = client.forget_lock(&at.project, &id);
             }
-        };
-        let id = l.lock.id.clone();
+        })?;
         // from here on nobody needs the lock if it is not finished
         let made = || -> Result<Held, Trouble> {
             let base: BTreeMap<String, Is> = l.files.files.iter().map(|f| (f.path.clone(), Is { sha: f.sha256.clone(), executable: f.executable })).collect();
@@ -461,7 +488,10 @@ impl Held {
             let mut now = base.clone();
             let mut conflicts = Vec::new();
             if let Some(m) = &l.merge {
-                for f in &m.merged {
+                // where one side has a file and the other one a folder, nothing changes before
+                // somebody has decided which it is
+                let folder = |p: &str| m.conflicts.iter().position(|c| c.kind == Kind::Folder && p.strip_prefix(&c.path).is_some_and(|r| r.starts_with('/')));
+                for f in m.merged.iter().filter(|f| folder(&f.path).is_none()) {
                     match &f.sha256 {
                         Some(sha) => drop(now.insert(f.path.clone(), Is { sha: sha.clone(), executable: f.executable.unwrap_or(false) })),
                         None => drop(now.remove(&f.path)),
@@ -472,10 +502,17 @@ impl Held {
                         let executable = now.get(&c.path).is_some_and(|f| f.executable);
                         now.insert(c.path.clone(), Is { sha: sha.clone(), executable });
                     }
-                    conflicts.push(Open { conflict: c.clone(), picked: None });
+                    conflicts.push(Open { conflict: c.clone(), inside: BTreeMap::new(), picked: None });
+                }
+                let new = m.merged.iter().filter_map(|f| Some((&f.path, Is { sha: f.sha256.clone()?, executable: f.executable.unwrap_or(false) })));
+                let old = base.iter().map(|(p, f)| (p, f.clone()));
+                for (p, f, ours) in new.map(|(p, f)| (p, f, false)).chain(old.map(|(p, f)| (p, f, true))) {
+                    if let Some(i) = folder(p).filter(|i| conflicts[*i].conflict.ours.is_none() == ours) {
+                        conflicts[i].inside.insert(p.clone(), f);
+                    }
                 }
             }
-            let theirs = conflicts.iter().flat_map(|c| [c.conflict.ours.clone(), c.conflict.theirs.clone()]).flatten();
+            let theirs = conflicts.iter().flat_map(Open::contents).cloned().collect::<Vec<_>>();
             let contents = fetch(client, &at.project, now.values().map(|f| f.sha.clone()).chain(theirs).collect::<BTreeSet<_>>().into_iter(), known, say)?;
             // the code that is built then is also the one of the branch that is merged
             let of = merge.map_or_else(|| goal.clone(), |(_, b)| Goal { branch: b.clone(), ..goal.clone() });
@@ -489,10 +526,12 @@ impl Held {
                 lock: l.lock.clone(),
                 base,
                 folders: l.files.folders.clone(),
+                renamed: BTreeMap::new(),
                 merges: merge.map(|m| m.1.name.clone()),
                 conflicts,
                 publishing: None,
                 published: None,
+                gone: false,
             };
             say("writing the files".into());
             Held::write(note, goal.server.clone(), &now, &contents, tmp, locks).map_err(Trouble::Here)
@@ -514,7 +553,7 @@ impl Held {
             let to = kept.content(sha);
             write_whole(&to, contents.get(sha).ok_or("a content is missing")?, 0o600, true).map_err(|e| named(&to, e))?;
         }
-        for sha in note.conflicts.iter().flat_map(|c| [&c.conflict.ours, &c.conflict.theirs]).flatten() {
+        for sha in note.conflicts.iter().flat_map(Open::contents) {
             let to = kept.dir.join("sides").join(sha.to_string());
             write_whole(&to, contents.get(sha).ok_or("a content is missing")?, 0o600, true).map_err(|e| named(&to, e))?;
         }
@@ -551,7 +590,8 @@ impl Held {
         let mut missing: BTreeMap<&String, &Is> = note.base.iter().filter(|(p, _)| !changes.deleted.contains(*p)).collect();
         missing.extend(&changes.files);
         missing.retain(|p, _| !there.contains(*p));
-        if !missing.is_empty() {
+        let folders: Vec<String> = note.folders.iter().filter(|f| !changes.deleted_folders.contains(*f)).chain(&changes.folders).filter(|f| !work.dir.join(f).is_dir()).cloned().collect();
+        if !missing.is_empty() || !folders.is_empty() {
             let mut known = Known::new();
             for f in missing.values() {
                 if let Ok(b) = std::fs::read(kept.content(&f.sha))
@@ -563,7 +603,7 @@ impl Held {
             let wanted: BTreeSet<Sha> = missing.values().map(|f| f.sha.clone()).collect();
             let contents = fetch(client, &note.project.id, wanted.into_iter(), &known, say)?;
             say("writing the files".into());
-            work.put(missing.iter().filter_map(|(p, f)| Some((p.as_str(), &**contents.get(&f.sha)?, f.executable))), &note.folders).map_err(here)?;
+            work.put(missing.iter().filter_map(|(p, f)| Some((p.as_str(), &**contents.get(&f.sha)?, f.executable))), &folders).map_err(here)?;
         }
         Ok(Held::of(note, server, work, kept))
     }
@@ -619,36 +659,91 @@ impl Held {
 
     // Take one side of a conflict, or say that the file is right as it is.
     pub fn pick(&mut self, i: usize, pick: Pick) -> Result<(), String> {
-        let c = self.note.conflicts[i].conflict.clone();
-        let sha = match pick {
-            Pick::Ours => c.ours.as_ref(),
-            Pick::Theirs => c.theirs.as_ref(),
-            Pick::Mine => None,
-        };
         if pick != Pick::Mine {
-            names::check(&c.path, false)?;
-            match sha {
-                Some(s) => {
-                    let from = self.kept.dir.join("sides").join(s.to_string());
-                    let bytes = std::fs::read(&from).map_err(|e| named(&from, e))?;
-                    let executable = self.note.base.get(&c.path).is_some_and(|f| f.executable);
-                    self.work.put([(c.path.as_str(), &*bytes, executable)].into_iter(), &[])?;
-                }
-                None => {
-                    let p = self.work.dir.join(&c.path);
-                    if p.symlink_metadata().is_ok() {
-                        std::fs::remove_file(&p).map_err(|e| named(&p, e))?;
-                    }
-                }
-            }
+            self.take_side(i, pick)?;
         }
         self.note.conflicts[i].picked = Some(pick);
         self.write_note()
     }
 
-    // Conflicts that nobody has decided. A text with marks is one until they are gone.
+    fn take_side(&mut self, i: usize, pick: Pick) -> Result<(), String> {
+        let Open { conflict: c, inside, .. } = self.note.conflicts[i].clone();
+        let (side, other) = if pick == Pick::Ours { (&c.ours, &c.theirs) } else { (&c.theirs, &c.ours) };
+        let folder = c.kind == Kind::Folder;
+        let mut new: Vec<(&str, &Sha, bool)> = side.iter().map(|s| (s.path.as_str(), &s.sha256, s.executable)).collect();
+        if folder && side.is_none() {
+            new.extend(inside.iter().map(|(p, f)| (p.as_str(), &f.sha, f.executable)));
+        }
+        // what goes: the file of the other side, under the name it has there, or the folder's files
+        let mut old: BTreeSet<&str> = other.iter().map(|s| s.path.as_str()).chain(c.marked.is_some().then_some(c.path.as_str())).collect();
+        if folder && side.is_some() {
+            old.extend(inside.keys().map(String::as_str));
+        }
+        let ours = c.ours.as_ref().map(|s| s.path.as_str());
+        // the name may be that of quite another file in the locked branch
+        old.retain(|p| !new.iter().any(|n| n.0 == *p) && (ours == Some(*p) || inside.contains_key(*p) || !self.note.base.contains_key(*p)));
+
+        let mut contents = Vec::new();
+        for (p, sha, executable) in new {
+            names::check(p, false)?;
+            let from = self.kept.dir.join("sides").join(sha.to_string());
+            contents.push((p, std::fs::read(&from).map_err(|e| named(&from, e))?, executable));
+        }
+        let at = self.work.dir.join(&c.path);
+        if folder && side.is_some() && at.is_dir() {
+            let mine = |p: &String| !inside.contains_key(p) && !is_product(p);
+            if let Some(f) = upload::walk(&at).files.iter().map(|f| format!("{}/{}", c.path, f.path)).find(mine) {
+                return Err(format!("{f} would be lost: move it away first"));
+            }
+            std::fs::remove_dir_all(&at).map_err(|e| named(&at, e))?;
+        }
+        for p in old {
+            names::check(p, false)?;
+            let p = self.work.dir.join(p);
+            // the folder itself, when its side is taken already
+            if p.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                std::fs::remove_file(&p).map_err(|e| named(&p, e))?;
+            }
+        }
+        self.work.put(contents.iter().map(|(p, b, executable)| (*p, &**b, *executable)), &[])?;
+        // the other branch renamed it: it is the same file still
+        if let (Some(a), Some(b)) = (&c.ours, &c.theirs)
+            && a.path != b.path
+        {
+            self.note.renamed.remove(&b.path);
+            if pick == Pick::Theirs {
+                self.note.renamed.insert(b.path.clone(), a.path.clone());
+            }
+        }
+        Ok(())
+    }
+
+    // A file or folder was renamed or moved in MPSDE: at the server it stays the same file then.
+    pub fn renamed(&mut self, from: &Path, to: &Path) -> Result<(), String> {
+        let dir = self.work.dir.clone();
+        let of = |p: &Path| p.strip_prefix(&dir).ok().map(|p| names::nfc(&p.to_string_lossy()));
+        let (Some(from), Some(to)) = (of(from), of(to)) else { return Ok(()) };
+        let moved = |p: &str| p.strip_prefix(from.as_str()).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| format!("{to}{r}"));
+        let (mut going, mut now): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.note.renamed).into_iter().partition(|(p, _)| moved(p).is_some());
+        now.retain(|p, _| dir.join(p).is_file());
+        for p in self.note.base.keys().filter(|p| moved(p).is_some()) {
+            // what has this name now can be another file, whose own first name is known already
+            if !going.contains_key(p) && !going.values().chain(now.values()).any(|o| o == p) {
+                going.insert(p.clone(), p.clone());
+            }
+        }
+        for (p, first) in going {
+            if let Some(p) = moved(&p).filter(|p| *p != first && dir.join(p).is_file()) {
+                now.insert(p, first);
+            }
+        }
+        self.note.renamed = now;
+        self.write_note()
+    }
+
+    // Conflicts that nobody has decided.
     pub fn undecided(&self, marked: &[String]) -> usize {
-        self.note.conflicts.iter().filter(|c| if c.conflict.marked.is_some() { marked.contains(&c.conflict.path) } else { c.picked.is_none() }).count()
+        self.note.conflicts.iter().filter(|c| c.is_left(marked)).count()
     }
 
     pub fn goal(&self) -> Goal {
@@ -659,11 +754,26 @@ impl Held {
 
     // For the thread that publishes it. From now on nobody knows how far it got, until `published` or
     // `not_published`.
-    // `all`: the changes it was chosen from.
-    pub fn publishing(&mut self, what: &Changes, all: &Changes) -> Result<Sending, String> {
-        let before = self.note.publishing.replace(Publishing { what: what.clone(), all: all.clone() }).is_some();
+    // `all`: the changes it was chosen from. `into_branch`: a merge is finished in the locked branch.
+    pub fn publishing(&mut self, what: &Changes, all: &Changes, into_branch: bool) -> Result<Sending, String> {
+        let before = self.note.publishing.replace(Publishing { what: what.clone(), all: all.clone(), into_branch });
         self.write_note()?;
-        Ok(Sending { project: self.note.project.id.clone(), lock: self.note.lock.clone(), what: what.clone(), dir: self.work.dir.clone(), kept: self.kept.clone(), before })
+        let other = before.is_some_and(|b| b.what != *what);
+        let renamed = self.note.renamed.iter().filter(|(p, first)| !self.note.had(p) && what.deleted.contains(*first)).map(|(p, o)| (p.clone(), o.clone())).collect();
+        Ok(Sending { project: self.note.project.id.clone(), lock: self.note.lock.clone(), what: what.clone(), renamed, into_branch, dir: self.work.dir.clone(), kept: self.kept.clone(), other })
+    }
+
+    // May this person finish the merge in the locked branch, with these changes?
+    pub fn may_merge(&self, what: &Changes) -> bool {
+        let role = self.note.project.role;
+        let mpsde = what.files.keys().chain(&what.deleted).any(|p| names::is_project_name(p));
+        self.note.merges.is_some() && (role != Role::Contributor || self.note.lock.branch_id != self.note.project.main) && (role == Role::Admin || !mpsde)
+    }
+
+    // It was published, and the branch deleted before anybody here heard of it.
+    pub fn branch_gone(&mut self) {
+        (self.note.published, self.note.gone, self.note.publishing) = (Some(self.note.lock.name.clone()), true, None);
+        let _ = self.write_note();
     }
 
     pub fn not_published(&mut self) {
@@ -710,17 +820,22 @@ pub struct Sending {
     project: Uuid,
     lock: Lock,
     what: Changes,
+    // files that were renamed, and their names in the locked branch
+    renamed: BTreeMap<String, String>,
+    into_branch: bool,
     dir: PathBuf,
     kept: Arc<Kept>,
-    // it was tried before, and that may have worked
-    before: bool,
+    // it was tried before with other files, and that may have worked
+    other: bool,
 }
 
 pub enum Sent {
-    // the branch it is now
+    // the branch it is now, or the locked one with the merge in it
     Yes(Box<Branch>),
     // it was that already, and has these files
     Before(Box<Branch>, BTreeMap<String, Sha>),
+    // it was that already, and somebody has deleted it
+    Gone,
     // nothing happened at the server: it can be tried again
     No(Trouble),
     // nobody knows
@@ -729,50 +844,31 @@ pub enum Sent {
 
 impl Sending {
     pub fn send(&self, client: &Client, say: &dyn Fn(String)) -> Sent {
-        if self.before {
-            say("asking the server whether it is published already".into());
-            if let Some(s) = self.find(client) {
-                return s;
-            }
-        }
-        let files = match self.upload(client, say) {
-            Ok(f) => f,
+        let what = match self.upload(client, say) {
+            Ok(w) => w,
             Err(e) => return Sent::No(e),
         };
-        say("the server makes the branch".into());
-        let deleted: Vec<String> = self.what.deleted.iter().cloned().collect();
-        match client.publish(&self.project, &self.lock.id, &files, &deleted) {
-            Ok(b) => Sent::Yes(Box::new(b)),
-            // the lock is not there: perhaps it was published from here a moment ago
-            Err(e) if e.is_lost() || e.code() == "not_found" => {
-                say("the answer was lost: asking the server whether it is published".into());
-                self.find(client).unwrap_or(Sent::No(e))
-            }
+        say(if self.into_branch { "the server merges it" } else { "the server makes the branch" }.into());
+        let once = || client.publish(&self.project, &self.lock.id, &what);
+        // the answer was lost: the same again changes nothing when it is done
+        let done = once().or_else(|e| if e.is_lost() { once() } else { Err(e) });
+        let no = |e: Trouble| format!("Nobody knows whether it is published: {e}. Your files stay here. Publish again is safe: it is published only once");
+        match done {
+            Ok((None, _)) => Sent::Gone,
+            // from an earlier try, with what was changed then
+            Ok((Some(b), false)) if self.other => match client.snapshot(&Place { project: self.project.clone(), branch: b.id.clone() }) {
+                Ok(s) => Sent::Before(Box::new(b), s.files.into_iter().map(|f| (f.path, f.sha256)).collect()),
+                Err(e) => Sent::Perhaps(no(e)),
+            },
+            Ok((Some(b), _)) => Sent::Yes(Box::new(b)),
+            Err(e) if e.is_lost() => Sent::Perhaps(no(e)),
+            // or the project is closed to this person for now, and the lock is there again later
+            Err(e) if e.code() == "not_found" => Sent::No(Trouble::Here(format!("The server does not know the lock {} any more, or you cannot open the project just now. Your files stay here, in {}", self.lock.name, self.dir.display()))),
             Err(e) => Sent::No(e),
         }
     }
 
-    // Is it a branch? None: it is a lock still.
-    fn find(&self, client: &Client) -> Option<Sent> {
-        self.is_there(client).unwrap_or_else(|e| Some(Sent::Perhaps(e)))
-    }
-
-    fn is_there(&self, client: &Client) -> Result<Option<Sent>, String> {
-        let no = |e: Trouble| format!("Nobody knows whether the branch is published: {e}. Your files stay here, and MPSDE looks again when you publish the next time");
-        if client.locks(&self.project).map_err(no)?.iter().any(|l| l.id == self.lock.id) {
-            return Ok(None);
-        }
-        let all = client.branches(&self.project).map_err(no)?;
-        match all.into_iter().find(|b| b.name == self.lock.name) {
-            Some(b) => {
-                let s = client.snapshot(&Place { project: self.project.clone(), branch: b.id.clone() }).map_err(no)?;
-                Ok(Some(Sent::Before(Box::new(b), s.files.into_iter().map(|f| (f.path, f.sha256)).collect())))
-            }
-            None => Err(format!("The server has neither the lock {} nor a branch with this name. Your files stay here, in {}", self.lock.name, self.dir.display())),
-        }
-    }
-
-    fn upload(&self, client: &Client, say: &dyn Fn(String)) -> Result<Vec<Manifest>, Trouble> {
+    fn upload(&self, client: &Client, say: &dyn Fn(String)) -> Result<Publish, Trouble> {
         if self.what.count() > BRANCH_FILES {
             return Err(Trouble::Here(format!("More than {BRANCH_FILES} files were changed")));
         }
@@ -789,15 +885,27 @@ impl Sending {
         let contents: Vec<(Sha, Content)> = contents.into_iter().collect();
         say(format!("sending {} files", contents.len()));
         client.store(&self.project, &contents, |_| ())?;
-        Ok(self.what.files.iter().map(|(p, f)| Manifest { path: p.clone(), sha256: f.sha.clone(), executable: f.executable }).collect())
+        let list = |s: &BTreeSet<String>| s.iter().cloned().collect();
+        Ok(Publish {
+            files: self.what.files.iter().map(|(p, f)| (Manifest { path: p.clone(), sha256: f.sha.clone(), executable: f.executable }, self.renamed.get(p).cloned())).collect(),
+            deleted: list(&self.what.deleted),
+            folders: list(&self.what.folders),
+            deleted_folders: list(&self.what.deleted_folders),
+            into_branch: self.into_branch,
+        })
     }
 }
 
 // What a conflict is, for the list of them.
 pub fn describe(c: &Conflict, ours: &str, theirs: &str) -> String {
-    let gone = |s: &Option<Sha>, b: &str| s.is_none().then(|| format!("It was deleted in {b}."));
-    match c.kind {
-        Kind::Deleted => gone(&c.ours, ours).or_else(|| gone(&c.theirs, theirs)).map(|g| format!("{g} The other side changed it.")).unwrap_or_else(|| c.message.clone()),
+    let runs = |x: bool| if x { "can be run as a program" } else { "cannot be run" };
+    match (c.kind, &c.ours, &c.theirs) {
+        (Kind::Deleted, None, _) => format!("It was deleted in {ours}. The other side changed it."),
+        (Kind::Deleted, _, None) => format!("It was deleted in {theirs}. The other side changed it."),
+        (Kind::Folder, Some(_), None) => format!("It is a file in {ours} and a folder in {theirs}."),
+        (Kind::Folder, None, Some(_)) => format!("It is a folder in {ours} and a file in {theirs}."),
+        (Kind::Rename, Some(a), Some(b)) if a.path != b.path => format!("It is {} in {ours} and {} in {theirs}.", a.path, b.path),
+        (Kind::Mode, Some(a), Some(b)) if a.executable != b.executable => format!("It {} in {ours}, and it {} in {theirs}.", runs(a.executable), runs(b.executable)),
         _ => c.message.clone(),
     }
 }
@@ -907,7 +1015,8 @@ mod tests {
         put(&h, "motor.mpsde", "name = \"other\"\n");
         std::fs::create_dir(h.work.dir.join("empty")).unwrap();
         let l = now(&h);
-        assert!(l.problems.is_empty() && l.notes.len() == 2 && l.notes[0].contains("only admins") && l.notes[1].contains("1 new empty folder"), "{l:?}");
+        assert!(l.problems.is_empty() && l.notes.len() == 1 && l.notes[0].contains("only admins"), "{l:?}");
+        assert_eq!(l.changes.folders, BTreeSet::from(["empty".to_string()]));
         assert!(!l.changes.files.contains_key("motor.mpsde"));
         assert!(h.no_settings().is_some());
         // a name in other letters is the same file on a Mac, and another one on the server
@@ -994,15 +1103,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_answer_leaves_no_lock_behind() {
+    fn a_lost_answer_gives_the_same_lock_and_none_is_left_behind() {
         let d = Desk::new("lost", "contributor");
         // one of before stays
         let first = d.lock("ana");
-        d.t.state().lose.push(format!("branches/{}/locks", uuid(MAIN)));
+        let lose = || d.t.state().lose.push(format!("branches/{}/locks", uuid(MAIN)));
+        lose();
+        let second = d.lock("ana");
+        assert_eq!(d.t.state().locks.len(), 2);
+        assert_eq!(d.t.state().locks[1].id, second.note.lock.id.to_string());
+        lose();
+        lose();
         assert!(Held::make(&d.client("ana"), &d.goal("ana"), None, &d.tmp, &d.locks, &Known::new(), &quiet).is_err_and(|e| e.is_lost()));
-        assert_eq!(d.t.state().locks.len(), 1);
-        assert_eq!(all(&d.locks).len(), 1);
-        drop(first);
+        assert_eq!(d.t.state().locks.len(), 2);
+        assert_eq!(all(&d.locks).len(), 2);
+        drop((first, second));
     }
 
     #[test]
@@ -1016,22 +1131,18 @@ mod tests {
             let l = now(&h);
             let mut what = l.changes.clone();
             what.files.extend(l.products.clone());
-            let s = h.publishing(&what, &l.changes).unwrap();
+            let s = h.publishing(&what, &l.changes, false).unwrap();
             if lost {
                 d.t.state().lose.push("publish".into());
             }
             let before = d.t.state().twigs.len();
-            let (b, there) = match s.send(&d.client("ana"), &quiet) {
-                Sent::Yes(b) if !lost => (b, None),
-                Sent::Before(b, there) if lost => (b, Some(there)),
-                _ => panic!(),
-            };
+            let Sent::Yes(b) = s.send(&d.client("ana"), &quiet) else { panic!() };
             assert_eq!((b.name.as_str(), d.t.state().twigs.len()), (h.note.lock.name.as_str(), before + 1));
             let id = d.t.state().twigs.last().unwrap().id;
             let has = d.t.state().with(id, |s| (s.paths().join(" "), s.text("main.c").unwrap())).unwrap();
             assert_eq!(has, ("main.c motor.mpsde src/a.c src/a.o".into(), "mine\n".into()));
             let now = h.look().recv().unwrap();
-            assert!(h.published(&b.name, &now, there.as_ref()));
+            assert!(h.published(&b.name, &now, None));
             let dir = h.work.dir.clone();
             drop((h, s));
             assert!(!dir.exists() && all(&d.locks).is_empty());
@@ -1045,19 +1156,19 @@ mod tests {
         put(&h, "main.c", "mine\n");
         let l = now(&h);
         // it did not get there
-        let s = h.publishing(&l.changes, &l.changes).unwrap();
+        let s = h.publishing(&l.changes, &l.changes, false).unwrap();
         assert!(matches!(s.send(&d.away(), &quiet), Sent::No(_)));
         drop((h, s));
         let mut h = d.go_on("ana").unwrap();
         assert!(h.was_publishing());
-        let s = h.publishing(&l.changes, &l.changes).unwrap();
+        let s = h.publishing(&l.changes, &l.changes, false).unwrap();
         assert!(matches!(s.send(&d.client("ana"), &quiet), Sent::Yes(_)));
         // it did, and MPSDE ended before it knew; then something was changed here
         drop((h, s));
         let mut h = d.go_on("ana").unwrap();
         put(&h, "main.c", "later\n");
         let l = now(&h);
-        let s = h.publishing(&l.changes, &l.changes).unwrap();
+        let s = h.publishing(&l.changes, &l.changes, false).unwrap();
         let Sent::Before(b, there) = s.send(&d.client("ana"), &quiet) else { panic!() };
         assert_eq!(d.t.state().twigs.len(), 1);
         // the branch has the text of before: what was changed after that stays here
@@ -1068,14 +1179,144 @@ mod tests {
     }
 
     #[test]
+    fn renamed_files_stay_the_same_ones_and_empty_folders_are_published() {
+        let d = Desk::new("renamed", "contributor");
+        d.t.state().folders = vec!["docs".into(), "old".into()];
+        let ids = |s: &crate::remote::team::State| s.files.iter().map(|f| (f.path.clone(), f.id)).collect::<BTreeMap<_, _>>();
+        let before = ids(&d.t.state());
+        let mut h = d.lock("ana");
+        let mut to = |a: &str, b: &str| {
+            let (a, b) = (h.work.dir.join(a), h.work.dir.join(b));
+            std::fs::rename(&a, &b).unwrap();
+            h.renamed(&a, &b).unwrap();
+        };
+        // a whole folder, a file twice, and another one takes the name that is free then
+        to("src", "lib");
+        to("lib/a.c", "lib/b.c");
+        to("main.c", "first.c");
+        to("data.bin", "main.c");
+        to("main.c", "last.bin");
+        to("last.bin", "data.bin");
+        assert_eq!(h.note.renamed, BTreeMap::from([("lib/b.c".to_string(), "src/a.c".to_string()), ("first.c".into(), "main.c".into())]));
+        put(&h, "first.c", "changed too\n");
+        put(&h, "docs/a.txt", "not empty any more\n");
+        std::fs::remove_dir(h.work.dir.join("old")).unwrap();
+        std::fs::create_dir(h.work.dir.join("new")).unwrap();
+        // it is known after a restart too, with /tmp emptied
+        let l = now(&h);
+        assert_eq!((l.changes.folders.len(), l.changes.deleted_folders.len(), l.changes.count()), (1, 1, 7));
+        drop(h);
+        std::fs::remove_dir_all(&d.tmp).unwrap();
+        std::fs::create_dir(&d.tmp).unwrap();
+        let mut h = d.go_on("ana").unwrap();
+        assert!(h.work.dir.join("new").is_dir() && !h.work.dir.join("old").exists());
+        let l = now(&h);
+        let s = h.publishing(&l.changes, &l.changes, false).unwrap();
+        assert!(matches!(s.send(&d.client("ana"), &quiet), Sent::Yes(_)));
+        let id = d.t.state().twigs[0].id;
+        let (after, folders) = d.t.state().with(id, |s| (ids(s), s.folders.clone())).unwrap();
+        assert_eq!((after["lib/b.c"], after["first.c"], after["data.bin"]), (before["src/a.c"], before["main.c"], before["data.bin"]));
+        assert_eq!((after.len(), folders.last().map(String::as_str)), (5, Some("new")));
+        assert!(!folders.contains(&"old".to_string()));
+    }
+
+    #[test]
+    fn a_branch_that_was_published_and_deleted_keeps_the_files_here() {
+        let d = Desk::new("gone", "contributor");
+        let mut h = d.lock("ana");
+        put(&h, "main.c", "mine\n");
+        let l = now(&h);
+        let s = h.publishing(&l.changes, &l.changes, false).unwrap();
+        d.t.state().lose.extend(["publish".to_string(), "publish".into()]);
+        assert!(matches!(s.send(&d.client("ana"), &quiet), Sent::Perhaps(e) if e.contains("Publish again is safe")));
+        let id = d.t.state().twigs[0].id;
+        d.t.state().delete_twig(id);
+        assert!(matches!(s.send(&d.client("ana"), &quiet), Sent::Gone));
+        h.branch_gone();
+        assert_eq!((text(&h, "main.c").as_str(), h.note.gone), ("mine\n", true));
+        drop((h, s));
+        assert!(all(&d.locks)[0].note.gone);
+    }
+
+    // A conflict the simulated server does not make, with the contents of its sides.
+    fn conflict(h: &mut Held, kind: Kind, path: &str, ours: Option<(&str, &str, bool)>, theirs: Option<(&str, &str, bool)>) -> usize {
+        let side = |s: Option<(&str, &str, bool)>| {
+            s.map(|(p, t, executable)| {
+                let sha = Sha::of(t.as_bytes());
+                write_whole(&h.kept.dir.join("sides").join(sha.to_string()), t.as_bytes(), 0o600, true).unwrap();
+                crate::remote::branches::Whole { path: p.into(), sha256: sha, executable }
+            })
+        };
+        let conflict = Conflict { path: path.into(), kind, message: "?".into(), ours: side(ours), theirs: side(theirs), marked: None };
+        h.note.conflicts.push(Open { conflict, inside: BTreeMap::new(), picked: None });
+        h.note.conflicts.len() - 1
+    }
+
+    #[test]
+    fn one_side_of_a_renamed_file_or_of_its_mode_can_be_taken_and_the_other_one_after_it() {
+        let d = Desk::new("sides", "maintainer");
+        let mut h = d.lock("ana");
+        let i = conflict(&mut h, Kind::Rename, "first.c", Some(("main.c", "one\n", false)), Some(("start.c", "theirs\n", false)));
+        assert_eq!(describe(&h.note.conflicts[i].conflict, "main", "b"), "It is main.c in main and start.c in b.");
+        h.pick(i, Pick::Theirs).unwrap();
+        assert_eq!((text(&h, "start.c").as_str(), h.work.dir.join("main.c").exists()), ("theirs\n", false));
+        assert_eq!(h.note.renamed["start.c"], "main.c");
+        h.pick(i, Pick::Ours).unwrap();
+        assert_eq!((text(&h, "main.c").as_str(), h.work.dir.join("start.c").exists()), ("one\n", false));
+        assert_eq!(now(&h).changes, Changes::default());
+        assert!(h.note.renamed.is_empty());
+        let i = conflict(&mut h, Kind::Mode, "src/a.c", Some(("src/a.c", "two\n", false)), Some(("src/a.c", "two\n", true)));
+        h.pick(i, Pick::Theirs).unwrap();
+        assert!(now(&h).changes.files["src/a.c"].executable);
+        h.pick(i, Pick::Ours).unwrap();
+        assert_eq!(now(&h).changes, Changes::default());
+        // their name for it is that of another file here: that one stays, and is not lost
+        let i = conflict(&mut h, Kind::Rename, "main.c", Some(("main.c", "one\n", false)), Some(("src/a.c", "theirs\n", false)));
+        h.pick(i, Pick::Ours).unwrap();
+        assert_eq!((text(&h, "main.c").as_str(), text(&h, "src/a.c").as_str()), ("one\n", "two\n"));
+    }
+
+    #[test]
+    fn a_file_against_a_folder_is_solved_by_either_side() {
+        for ours_is_the_file in [true, false] {
+            let d = Desk::new(if ours_is_the_file { "file-folder" } else { "folder-file" }, "maintainer");
+            let one = {
+                let mut s = d.t.state();
+                let (file, folder) = (&[("lib", "file\n")][..], &[("lib/a.c", "a\n"), ("lib/deep/b.c", "b\n")][..]);
+                let (here, there) = if ours_is_the_file { (file, folder) } else { (folder, file) };
+                let one = s.publish_as("eva", there);
+                here.iter().for_each(|(p, t)| s.put(p, t.as_bytes()));
+                one
+            };
+            let c = d.client("ana");
+            let goal = d.goal("ana");
+            let hers = c.branches(&goal.project.id).unwrap().into_iter().find(|b| b.id.to_string() == uuid(one)).unwrap();
+            let v = c.version(&Place { project: goal.project.id.clone(), branch: hers.id.clone() }).unwrap().0.id;
+            let mut h = Held::make(&c, &goal, Some((&v, &hers)), &d.tmp, &d.locks, &Known::new(), &quiet).unwrap();
+            let there = |h: &Held| (h.work.dir.join("lib").is_file(), text(h, "lib/a.c") == "a\n" && text(h, "lib/deep/b.c") == "b\n");
+            assert_eq!((there(&h), h.undecided(&[])), ((ours_is_the_file, !ours_is_the_file), 1));
+            h.pick(0, Pick::Theirs).unwrap();
+            assert_eq!(there(&h), (!ours_is_the_file, ours_is_the_file));
+            h.pick(0, Pick::Ours).unwrap();
+            assert_eq!((there(&h), now(&h).changes), ((ours_is_the_file, !ours_is_the_file), Changes::default()));
+            // a file of one's own in the folder is not deleted with it
+            let (file, folder) = if ours_is_the_file { (Pick::Ours, Pick::Theirs) } else { (Pick::Theirs, Pick::Ours) };
+            h.pick(0, folder).unwrap();
+            put(&h, "lib/mine.c", "mine\n");
+            assert!(h.pick(0, file).unwrap_err().contains("lib/mine.c would be lost"));
+            assert_eq!((there(&h).1, text(&h, "lib/mine.c").as_str()), (true, "mine\n"));
+        }
+    }
+
+    #[test]
     fn a_lock_the_server_does_not_know_any_more_keeps_the_files() {
         let d = Desk::new("unknown", "contributor");
         let mut h = d.lock("ana");
         put(&h, "main.c", "mine\n");
         d.t.state().locks.clear();
         let l = now(&h);
-        let s = h.publishing(&l.changes, &l.changes).unwrap();
-        assert!(matches!(s.send(&d.client("ana"), &quiet), Sent::Perhaps(e) if e.contains("neither the lock")));
+        let s = h.publishing(&l.changes, &l.changes, false).unwrap();
+        assert!(matches!(s.send(&d.client("ana"), &quiet), Sent::No(e) if e.to_string().contains("does not know the lock")));
         assert_eq!(text(&h, "main.c"), "mine\n");
     }
 }

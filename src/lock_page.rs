@@ -15,6 +15,7 @@ use crate::remote::names;
 use crate::remote::servers::{Commands, Server};
 use crate::remote::session;
 use crate::remote::store::Goal;
+use crate::merge_page::admins_only;
 use crate::remote_page::window;
 use crate::theme;
 use crate::widgets::{self, Btn};
@@ -240,7 +241,11 @@ impl Gui {
     pub(crate) fn make_lock(&mut self, goal: Goal, merge: Option<(Uuid, Branch)>, known: lock::Known) {
         let Some(locks) = self.locks() else { return self.say("The project was not locked", "MPSDE has no settings folder to keep your changes in.".into()) };
         let (tmp, g) = (self.build_in.clone(), goal.clone());
-        self.begin(&goal.server, "locking", "The project was not locked", move |c, say| Held::make(c, &g, merge.as_ref().map(|(v, b)| (v, b)), &tmp, &locks, &known, say).map(|h| Done::Locked(Box::new(h))));
+        self.begin(&goal.server, "locking", "The project was not locked", move |c, say| match Held::make(c, &g, merge.as_ref().map(|(v, b)| (v, b)), &tmp, &locks, &known, say) {
+            // an admin changed the .mpsde file since this person looked
+            Err(e) if e.code() == "mpsde_admin_only" && let Some((_, from)) = &merge => Err(Trouble::Here(admins_only(from, &g.branch, g.project.role))),
+            r => r.map(|h| Done::Locked(Box::new(h))),
+        });
     }
 
     pub fn go_on_with(&mut self, id: Uuid) {
@@ -302,7 +307,7 @@ impl Gui {
             u.look = session::arrived(&u.rx).map(|r| r.and_then(|r| r));
         }
         let c = theme::c();
-        let (mut publish, mut delete, mut stay) = (false, false, false);
+        let (mut merge, mut publish, mut delete, mut stay) = (false, false, false, false);
         let what = u.look.as_ref().and_then(|l| l.as_ref().ok()).map(|l| u.chosen(l, &h.note));
         let changed = u.look.as_ref().map(|l| l.as_ref().map_or(1, |l| l.changes.count()));
         if u.sure {
@@ -329,11 +334,13 @@ impl Gui {
             None => Some(String::new()),
             Some(Err(e)) => Some(format!("{e}.")),
             Some(Ok(l)) if !l.problems.is_empty() => Some("Put these right first, then it can be published.".into()),
+            Some(Ok(_)) if h.note.gone => Some(format!("{} was published, and somebody has deleted it since. What you changed is only here now: copy it from {} if you need it.", h.note.lock.name, h.work.dir.display())),
             Some(Ok(_)) if h.note.published.is_some() => Some(format!("{} is published already. What you changed after that is only here: copy it from {} if you need it.", h.note.published.as_deref().unwrap_or_default(), h.work.dir.display())),
             Some(Ok(l)) if h.undecided(&l.marked) > 0 => Some("Some conflicts are not solved yet.".into()),
             Some(Ok(_)) if h.note.merges.is_none() && what.as_ref().is_some_and(|w| w.count() == 0) => Some("Nothing to publish: no file is changed.".into()),
             Some(Ok(_)) => None,
         };
+        let may_merge = what.as_ref().is_some_and(|w| h.may_merge(w));
         window(ui, "unlock", |ui| {
             title(ui, &format!("Unlock {}?", h.note.project.name));
             let from = &h.note.lock.branch;
@@ -341,6 +348,10 @@ impl Gui {
                 Some(m) => format!("that has both {from} and {m} in it. {from} stays as it is until you merge the new branch into it"),
                 None => "with what you changed".into(),
             };
+            if let Some(m) = h.note.merges.as_ref().filter(|_| may_merge) {
+                text(ui, &format!("Merge puts {m} into {from}, as it is here: everybody gets it at once."));
+                ui.add_space(6.0);
+            }
             text(ui, &format!("Publish makes the branch {} for everyone in the project, {what}. Delete throws your copy away and shows {from} as it is now.", h.note.lock.name));
             ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 match &u.look {
@@ -364,6 +375,7 @@ impl Gui {
                         // the new ones can be left out
                         let rows = l.changes.files.keys().map(|p| (p, if h.note.had(p) { ("changed", None) } else { ("new", Some(true)) }));
                         let rows = rows.chain(l.changes.deleted.iter().map(|p| (p, ("deleted", None)))).chain(l.products.keys().map(|p| (p, ("new, made by a build", Some(false)))));
+                        let rows = rows.chain(l.changes.folders.iter().map(|p| (p, ("new empty folder", None)))).chain(l.changes.deleted_folders.iter().map(|p| (p, ("deleted folder", None))));
                         for (p, (how, tick)) in rows.take(1000) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -386,7 +398,12 @@ impl Gui {
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                publish = Btn::new("Publish branch").ink().enabled(why.is_none()).show(ui).clicked();
+                if may_merge {
+                    let into = if h.note.lock.branch_id == h.note.project.main { "Merge into main" } else { "Merge into the branch" };
+                    merge = Btn::new(into).ink().enabled(why.is_none()).show(ui).on_hover_text(&h.note.lock.branch).clicked();
+                }
+                let b = Btn::new("Publish branch");
+                publish = if may_merge { b.line() } else { b.ink() }.enabled(why.is_none()).show(ui).clicked();
                 delete = Btn::new("Delete branch").line().enabled(changed.is_some()).show(ui).clicked();
                 stay = Btn::new("Stay locked").line().show(ui).clicked();
             });
@@ -397,11 +414,11 @@ impl Gui {
             (u.sure, self.branches.wrong) = (true, None);
         } else if delete {
             self.delete_lock();
-        } else if publish && let (Some(what), Some(Ok(l))) = (what, &u.look) {
-            match h.publishing(&what, &l.changes) {
+        } else if (merge || publish) && let (Some(what), Some(Ok(l))) = (what, &u.look) {
+            match h.publishing(&what, &l.changes, merge) {
                 Ok(s) => {
                     let server = h.server.clone();
-                    self.begin(&server, "publishing", "The branch was not published", move |c, say| Ok(Done::Sent(s.send(c, say))));
+                    self.begin(&server, if merge { "merging" } else { "publishing" }, "The branch was not published", move |c, say| Ok(Done::Sent(s.send(c, say))));
                 }
                 Err(e) => self.branches.wrong = Some(format!("The branch was not published. {e}.")),
             }
@@ -413,22 +430,34 @@ impl Gui {
         let (b, there) = match s {
             Sent::Yes(b) => (b, None),
             Sent::Before(b, there) => (b, Some(there)),
+            Sent::Gone => return h.branch_gone(),
             Sent::No(e) => {
+                let from = &h.note.lock.branch;
+                let why = match e.code() {
+                    "moved_on" => format!("It was not merged: {from} was changed after you locked it. Publish it as a branch, and merge that one."),
+                    "conflict" => format!("It was not merged: {from} is deleted. Publish it as a branch of its own."),
+                    _ => format!("Nothing was published. {e}."),
+                };
                 h.not_published();
-                return self.branches.wrong = Some(format!("The branch was not published. {e}."));
+                return self.branches.wrong = Some(why);
             }
             Sent::Perhaps(e) => return self.branches.wrong = Some(format!("{e}.")),
         };
         // another program may have written into the folder meanwhile: that is not lost either
         let now = h.look().recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string()).and_then(|r| r);
         self.branches.win = None;
+        // the merge went into the locked branch itself
+        let merged = h.note.merges.clone().filter(|_| b.id == h.note.lock.branch_id);
         if !h.published(&b.name, &now, there.as_ref()) {
-            let text = format!("{} is published now, but files in {} were changed after that. They are kept until you unlock the project again.", b.name, h.work.dir.display());
+            let text = format!("{} is {} now, but files in {} were changed after that. They are kept until you unlock the project again.", if merged.is_some() { &h.note.lock.name } else { &b.name }, if merged.is_some() { "merged" } else { "published" }, h.work.dir.display());
             return self.say("Some changes are not in the branch", text);
         }
         let mut goal = h.goal();
         goal.branch = *b;
-        self.branches.published = Some(goal.branch.clone());
+        match merged {
+            Some(m) => self.branches.merged = Some(format!("{m} is merged into {}", goal.branch.name)),
+            None => self.branches.published = Some(goal.branch.clone()),
+        }
         self.open_after_lock(goal);
     }
 
@@ -647,6 +676,9 @@ mod tests {
         assert!(w.turn().iter().any(|s| s.starts_with("mpsde-lock/")));
         w.change("main.c", "bobs\n");
         w.app().create(&crate::app::Creating { dir: dir.clone(), folder: false, name: "new.c".into() });
+        w.app().rename_path(&dir.join("main.c"), "start.c");
+        assert!(w.app().status.contains("renamed main.c to start.c;"), "{}", w.app().status);
+        w.app().rename_path(&dir.join("start.c"), "main.c");
         // others change main meanwhile
         t.state().put("src/a.c", b"others\n");
         // the yes for main counts here

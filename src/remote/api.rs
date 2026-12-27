@@ -134,7 +134,7 @@ pub struct Me {
     pub projects: Vec<Project>,
 }
 
-#[derive(Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Person {
     pub username: String,
     pub display_name: String,
@@ -164,6 +164,9 @@ pub struct FileEntry {
 pub struct Snapshot {
     pub files: Vec<FileEntry>,
     pub folders: Vec<String>,
+    // everybody who changed the branch since it was published
+    #[serde(default)]
+    pub people: Vec<Person>,
 }
 
 // One file to upload.
@@ -241,8 +244,9 @@ impl Client {
 
     // C17. Every path in it keeps the rules, and no two are the same file on some disk.
     pub fn snapshot(&self, at: &Place) -> Result<Snapshot, Trouble> {
-        let s: Snapshot = read(self.call(&Request::new("POST", at.path("snapshot")).limit(32))?)?;
+        let mut s: Snapshot = read(self.call(&Request::new("POST", at.path("snapshot")).limit(32))?)?;
         s.check().map_err(wrong)?;
+        s.people = s.people.into_iter().map(super::branches::person).collect();
         Ok(s)
     }
 

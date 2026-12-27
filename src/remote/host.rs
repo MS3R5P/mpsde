@@ -7,7 +7,7 @@ use crate::remote::live::Give;
 use crate::remote::team::uuid;
 use data_encoding::BASE64;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use yrs::updates::decoder::Decode;
 use yrs::{ClientID, StateVector, Update};
 
@@ -58,6 +58,8 @@ pub struct Host {
     pub pulls: Value,
     pub edits: usize,
     pub carries: usize,
+    // everybody who changed something here
+    pub wrote: BTreeSet<String>,
 }
 
 const HOST: u64 = 999;
@@ -68,7 +70,7 @@ unsafe impl Send for Host {}
 
 impl Host {
     pub fn new(files: &[(u32, &str, &str)]) -> Host {
-        let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, list: Vec::new(), branch: json!(uuid(901)), branches: json!([]), pulls: json!([]), edits: 0, carries: 0 };
+        let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, list: Vec::new(), branch: json!(uuid(901)), branches: json!([]), pulls: json!([]), edits: 0, carries: 0, wrote: BTreeSet::new() };
         files.iter().for_each(|(id, path, text)| h.add(*id, path, text));
         h
     }
@@ -306,6 +308,7 @@ impl Host {
                     return c.end(&file, "refused", Some(code), number);
                 }
                 self.edits += 1;
+                self.wrote.insert(c.who.clone());
                 let u = &m[9..];
                 allowed(u, c.client, &s.doc);
                 s.doc.apply(u).unwrap_or_else(|e| panic!("a bad edit: {e}"));
@@ -322,6 +325,7 @@ impl Host {
             }
             2 => {
                 assert!(!reads);
+                self.wrote.insert(c.who.clone());
                 let (id, u) = (m[9..25].to_vec(), &m[25..]);
                 let mut ok = true;
                 if !s.carried.contains(&id) {

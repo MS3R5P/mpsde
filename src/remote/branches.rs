@@ -73,7 +73,7 @@ pub fn clean_branches(all: Vec<Branch>) -> Vec<Branch> {
     all.into_iter().map(Branch::clean).collect()
 }
 
-fn person(p: Person) -> Person {
+pub(super) fn person(p: Person) -> Person {
     Person { username: plain(&p.username, 32), display_name: plain(&p.display_name, 64) }
 }
 
@@ -154,16 +154,25 @@ pub struct Conflict {
     pub path: String,
     pub kind: Kind,
     pub message: String,
-    // the contents on each side; None: the file is not there
-    pub ours: Option<Sha>,
-    pub theirs: Option<Sha>,
+    // the file on each side; None: it is not there, or it is a folder there
+    pub ours: Option<Whole>,
+    pub theirs: Option<Whole>,
     // with <<<<<<<, ======= and >>>>>>> around the places
     pub marked: Option<Sha>,
 }
 
+// A file as one side of a merge has it. It may have another name there.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Whole {
+    pub path: String,
+    pub sha256: Sha,
+    pub executable: bool,
+}
+
 impl Merge {
     fn check(mut self) -> Result<Merge, Trouble> {
-        for p in self.merged.iter().map(|m| &m.path).chain(self.conflicts.iter().map(|c| &c.path)) {
+        let sides = self.conflicts.iter().flat_map(|c| [&c.ours, &c.theirs]).flatten().map(|s| &s.path);
+        for p in self.merged.iter().map(|m| &m.path).chain(self.conflicts.iter().map(|c| &c.path)).chain(sides) {
             names::check(p, false).map_err(|e| wrong(format!("{}: {e}", plain(p, 100))))?;
         }
         self.conflicts.iter_mut().for_each(|c| c.message = plain(&c.message, 300));
@@ -251,6 +260,19 @@ impl Pull {
     }
 }
 
+// What becomes of a lock (C26).
+#[derive(Default)]
+pub struct Publish {
+    // with the path a file had before it was renamed
+    pub files: Vec<(Manifest, Option<String>)>,
+    pub deleted: Vec<String>,
+    // empty ones
+    pub folders: Vec<String>,
+    pub deleted_folders: Vec<String>,
+    // the merge it was made for is finished in the locked branch itself
+    pub into_branch: bool,
+}
+
 #[derive(Deserialize)]
 struct Page<T> {
     items: Vec<T>,
@@ -265,6 +287,13 @@ struct OnePull {
 #[derive(Deserialize)]
 struct OneVersion {
     version: Version,
+}
+
+// A merge that was made.
+#[derive(Deserialize)]
+struct Done {
+    #[serde(default)]
+    newer_edits: bool,
 }
 
 impl Client {
@@ -306,8 +335,9 @@ impl Client {
         Ok((read::<OneVersion>(body)?.version, status == 201))
     }
 
-    // C23. `merge_from`: a version whose merge into this branch is to be solved.
-    pub fn lock(&self, at: &Place, merge_from: Option<&Uuid>) -> Result<Locked, Trouble> {
+    // C23. `id`: made here, so the same request again gives the same lock. `merge_from`: a version
+    // whose merge into this branch is to be solved.
+    pub fn lock(&self, at: &Place, id: &Uuid, merge_from: Option<&Uuid>) -> Result<Locked, Trouble> {
         #[derive(Deserialize)]
         struct Made {
             lock: Lock,
@@ -315,10 +345,10 @@ impl Client {
             folders: Vec<String>,
             merge: Option<Merge>,
         }
-        let m: Made = read(self.call(&Request::new("POST", at.path("locks")).json(json!({ "merge_from": merge_from.map(Uuid::to_string) })).limit(64))?)?;
-        let files = Snapshot { files: m.files, folders: m.folders };
+        let m: Made = read(self.call(&Request::new("POST", at.path("locks")).json(json!({ "id": id.to_string(), "merge_from": merge_from.map(Uuid::to_string) })).limit(64))?)?;
+        let files = Snapshot { files: m.files, folders: m.folders, people: Vec::new() };
         files.check().map_err(wrong)?;
-        if m.merge.is_some() != merge_from.is_some() {
+        if m.merge.is_some() != merge_from.is_some() || m.lock.id != *id {
             return Err(wrong("the lock is not the one asked for"));
         }
         Ok(Locked { lock: m.lock.clean(), files, merge: m.merge.map(Merge::check).transpose()? })
@@ -342,29 +372,45 @@ impl Client {
         }
     }
 
-    // C26. The contents have to be there already (C5).
-    pub fn publish(&self, project: &Uuid, lock: &Uuid, files: &[Manifest], deleted: &[String]) -> Result<Branch, Trouble> {
+    // C26. The contents have to be there already (C5). False: it was published before, and not now.
+    // None: and that branch was deleted since.
+    pub fn publish(&self, project: &Uuid, lock: &Uuid, p: &Publish) -> Result<(Option<Branch>, bool), Trouble> {
         #[derive(Deserialize)]
         struct Made {
-            branch: Branch,
+            branch: Option<Branch>,
         }
-        let files: Vec<Value> = files.iter().map(|f| json!({ "path": f.path, "sha256": f.sha256.to_string(), "executable": f.executable })).collect();
-        let r = Request::new("POST", format!("/projects/{project}/locks/{lock}/publish")).json(json!({ "files": files, "deleted": deleted })).limit(32);
-        Ok(read::<Made>(self.call(&r)?)?.branch.clean())
+        let file = |(f, from): &(Manifest, Option<String>)| {
+            let mut v = json!({ "path": f.path, "sha256": f.sha256.to_string(), "executable": f.executable });
+            if let Some(from) = from {
+                v["from"] = json!(from);
+            }
+            v
+        };
+        let mut v = json!({ "files": p.files.iter().map(file).collect::<Vec<Value>>(), "deleted": p.deleted, "folders": p.folders, "deleted_folders": p.deleted_folders });
+        if p.into_branch {
+            v["into_branch"] = json!(true);
+        }
+        let (status, body) = self.ask(&Request::new("POST", format!("/projects/{project}/locks/{lock}/publish")).json(v).limit(32))?;
+        let branch = read::<Made>(body)?.branch.map(Branch::clean);
+        if branch.is_none() && status == 201 {
+            return Err(wrong("it does not say what it published"));
+        }
+        Ok((branch, status == 201))
     }
 
     // C27
     pub fn compare(&self, project: &Uuid, from: &Uuid, into: &Uuid) -> Result<Compared, Trouble> {
         #[derive(Deserialize)]
         struct Part {
-            result: Merge,
+            // on the first page
+            result: Option<Merge>,
             #[serde(flatten)]
             page: Page<FileChange>,
         }
         let mut merge = None;
         let (changes, more) = self.pages(&format!("/projects/{project}/compare?from={from}&into={into}&"), |body| {
             let p: Part = read(body)?;
-            merge.get_or_insert(p.result);
+            merge = merge.take().or(p.result);
             Ok(p.page)
         })?;
         for c in &changes {
@@ -376,10 +422,10 @@ impl Client {
         Ok(Compared { merge, changes, more })
     }
 
-    // C28: into the branch `at`.
-    pub fn merge(&self, at: &Place, from: &Uuid, version: &Uuid) -> Result<Version, Trouble> {
+    // C28: into the branch `at`. True: the branch has edits that are not in it.
+    pub fn merge(&self, at: &Place, from: &Uuid, version: &Uuid) -> Result<bool, Trouble> {
         let r = Request::new("POST", at.path("merge")).json(json!({ "from_branch": from.to_string(), "from_version": version.to_string() })).limit(1);
-        Ok(read::<OneVersion>(self.call(&r)?)?.version)
+        Ok(read::<Done>(self.call(&r)?)?.newer_edits)
     }
 
     // C29. None: all of them.
@@ -412,10 +458,10 @@ impl Client {
         Ok(read::<OnePull>(self.call(&Request::new("POST", format!("/projects/{project}/pulls/{number}/close")))?)?.pull.clean())
     }
 
-    // C33
-    pub fn merge_pull(&self, project: &Uuid, number: u32, version: &Uuid) -> Result<Version, Trouble> {
+    // C33, as C28.
+    pub fn merge_pull(&self, project: &Uuid, number: u32, version: &Uuid) -> Result<bool, Trouble> {
         let r = Request::new("POST", format!("/projects/{project}/pulls/{number}/merge")).json(json!({ "from_version": version.to_string() })).limit(1);
-        Ok(read::<OneVersion>(self.call(&r)?)?.version)
+        Ok(read::<Done>(self.call(&r)?)?.newer_edits)
     }
 }
 
@@ -447,9 +493,14 @@ mod tests {
         assert_eq!(code(c.delete_branch(&hers)), "forbidden");
         let v = c.version(&hers).unwrap().0;
         assert_eq!(code(c.merge(&main, &hers.branch, &v.id).map(|_| ())), "forbidden");
-        assert_eq!(code(c.lock(&hers, Some(&v.id)).map(|_| ())), "nothing_to_merge");
-        let l = c.lock(&main, Some(&v.id)).unwrap();
+        assert_eq!(code(c.lock(&hers, &Uuid::random(), Some(&v.id)).map(|_| ())), "nothing_to_merge");
+        let id = Uuid::random();
+        let l = c.lock(&main, &id, Some(&v.id)).unwrap();
         assert_eq!(l.merge.unwrap().merged[0].path, "main.c");
+        // the same request again gives the same lock, and the id is of no use for another one
+        assert_eq!(c.lock(&main, &id, Some(&v.id)).unwrap().lock, l.lock);
+        assert_eq!(code(c.lock(&main, &id, None).map(|_| ())), "conflict");
+        assert_eq!(t.state().locks.len(), 1);
         c.forget_lock(&main.project, &l.lock.id).unwrap();
         c.forget_lock(&main.project, &l.lock.id).unwrap();
     }
@@ -466,9 +517,10 @@ mod tests {
         for m in [merge(json!([{ "path": bad, "sha256": sha, "size": 0, "executable": false }]), json!([])), merge(json!([]), json!([{ "path": bad, "kind": "content", "message": "", "base": null, "ours": null, "theirs": null, "marked": null }]))] {
             t.state().instead.push(("limit=100".into(), http(200, json!({ "result": m, "items": [], "next": null }).to_string())));
             assert!(matches!(c.compare(&main.project, &one, &one), Err(Trouble::Answer(_))));
-            let lock = json!({ "id": uuid(1), "name": "x", "branch_id": uuid(MAIN), "branch": "main", "version": uuid(501), "merge_from": uuid(501), "created_at": "" });
+            let id = Uuid::random();
+            let lock = json!({ "id": id.to_string(), "name": "x", "branch_id": uuid(MAIN), "branch": "main", "version": uuid(501), "merge_from": uuid(501), "created_at": "" });
             t.state().instead.push(("locks".into(), http(201, json!({ "lock": lock, "files": [], "folders": [], "merge": m }).to_string())));
-            assert!(matches!(c.lock(&main, Some(&one)), Err(Trouble::Answer(_))));
+            assert!(matches!(c.lock(&main, &id, Some(&one)), Err(Trouble::Answer(_))));
         }
         t.state().instead.push(("limit=100".into(), http(200, json!({ "result": ok, "items": [{ "change": "added", "path": bad, "old_path": null, "old": null, "new": null }], "next": null }).to_string())));
         assert!(matches!(c.compare(&main.project, &one, &one), Err(Trouble::Answer(_))));

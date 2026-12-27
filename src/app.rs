@@ -1308,6 +1308,7 @@ impl App {
             self.status = format!("{} not moved: {e}", name_of(from));
             return;
         }
+        let kept = self.locked.as_mut().map_or(Ok(()), |h| h.renamed(from, to));
         // the open file, unsaved changes and breakpoints go along
         self.source.relocate(|p| files::moved(p, from, to));
         self.tree_file = self.tree_file.take().map(|p| files::moved(&p, from, to));
@@ -1318,7 +1319,10 @@ impl App {
         }
         self.scan_files();
         self.git.stale();
-        self.status = format!("{done}; #include lines and the build files are not changed");
+        self.status = match kept {
+            Ok(()) => format!("{done}; #include lines and the build files are not changed"),
+            Err(e) => format!("{done}, but at the server it will be a new file: {e}"),
+        };
     }
 
     // ---- git
