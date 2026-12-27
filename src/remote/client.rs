@@ -676,7 +676,8 @@ mod tests {
         assert!(matches!(get(&c), Err(Trouble::Connection { sent: false, .. })));
         let said = t.join().unwrap();
         assert!(!said.windows(6).any(|w| w == b"S3cret" || w == b"Bearer"));
-        // and now nobody is there
+        // and where nobody is. Not on the same port: another test may have it by now
+        c.address.port = 1;
         let e = get(&c).unwrap_err();
         assert!(e.to_string().contains("nothing answers on port") && !e.is_lost(), "{e}");
     }

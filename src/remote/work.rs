@@ -287,6 +287,8 @@ impl Drop for Work {
         if self.is_over() && self.is_ours() {
             delete(&self.base, &self.name);
         }
+        // closing it is not enough: a program that is just being started can have it open too
+        let _ = self.lock.unlock();
     }
 }
 
