@@ -101,7 +101,8 @@ impl App {
         let running = target == Target::Running;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let r = Btn::new(&self.cfg.name).bold().chevron().max_width(180.0).show(ui).on_hover_text(self.cfg.path.to_string_lossy());
+            let place = self.remote.as_ref().map_or(self.cfg.path.to_string_lossy().into_owned(), |r| format!("{} on {}, you are {}", r.store.project.name, r.server.address, r.store.role().name().to_lowercase()));
+            let r = Btn::new(&self.cfg.name).bold().chevron().max_width(180.0).show(ui).on_hover_text(place);
             egui::Popup::menu(&r).show(|ui| {
                 if ui.button("New project…").clicked() {
                     self.request = Some(Request::New);
@@ -115,7 +116,11 @@ impl App {
                     self.status = format!("no new window: {e}");
                 }
                 ui.separator();
-                if ui.button(if cfg!(target_os = "macos") { "Reveal project file in Finder" } else { "Show project folder" }).clicked() {
+                if self.remote.is_some() {
+                    if ui.button("Close project").on_hover_text("Back to the start page. The folder it was built in is deleted").clicked() {
+                        self.request = Some(Request::Close);
+                    }
+                } else if ui.button(if cfg!(target_os = "macos") { "Reveal project file in Finder" } else { "Show project folder" }).clicked() {
                     crate::files::open_external(self.cfg.path.as_os_str(), true);
                 }
             });
@@ -202,6 +207,7 @@ impl App {
                 Offer::CopyProject(_) => "Copy it and open",
                 Offer::OpenWorktree(_) => "Open it",
                 Offer::DropStash(_) => "Delete it",
+                Offer::Delete(_) if self.remote.is_some() => "Delete",
                 Offer::Delete(_) => "Move to Trash",
                 Offer::StopDebugging => "Stop debugging",
             });
@@ -363,6 +369,9 @@ impl App {
             },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
+                if let Some(d) = self.remote.as_ref().and_then(|r| r.doing()) {
+                    ui.label(widgets::small(format!("Server: {d}"))).on_hover_text("What MPSDE and the server are doing now");
+                }
                 if self.cfg.power_target {
                     ui.label(RichText::new(format!("Probe power, {} V", self.cfg.voltage)).font(theme::semibold(12.0)).color(c.err));
                 } else {
@@ -393,13 +402,16 @@ impl App {
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
         let mut top = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min + vec2(12.0, 0.0), row.max - vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
         top.spacing_mut().item_spacing.x = 4.0;
-        if Btn::icon_only(Icon::Rescan, "Rescan").quiet().show(&mut top).on_hover_text("Read the folder, the open file and the ELF again (also done on its own every second, less often for a huge folder)").clicked() {
+        if Btn::icon_only(Icon::Rescan, "Rescan").quiet().show(&mut top).on_hover_text(if self.remote.is_some() { "Get what others changed on the server" } else { "Read the folder, the open file and the ELF again (also done on its own every second, less often for a huge folder)" }).clicked() {
             rescan = true;
         }
         let w = top.available_width();
         top.add(widgets::field(&mut self.file_filter, "Filter files", w));
         if rescan {
             self.rescan();
+        }
+        if let Some(p) = crate::dialog::picked(ui.ctx(), put_id()) {
+            self.put_file(&p);
         }
         // open the folders down to a file that was just shown (a stop, a breakpoint, ...)
         let reveal = self.source.path != self.tree_file;
@@ -409,11 +421,12 @@ impl App {
         let root = self.cfg.source_root.clone();
         let dirty = self.source.dirty_files();
         let mut acts = Vec::new();
+        let store = self.remote.as_ref().map(|r| r.store.clone());
         let mut renaming = self.renaming.take();
         // a filter shows no folders to make something in
         let mut creating = self.creating.take().filter(|_| f.is_empty());
         ScrollArea::vertical().id_salt("files").auto_shrink(false).show(ui, |ui| {
-            let mut cx = TreeCx { current: current.as_deref(), reveal, dirty: &dirty, repo: repo.as_deref(), can_git: !self.git.busy, renaming: &mut renaming, creating: &mut creating, acts: &mut acts };
+            let mut cx = TreeCx { remote: store.as_deref(), no: self.no_changes(), current: current.as_deref(), reveal, dirty: &dirty, repo: repo.as_deref(), can_git: !self.git.busy, renaming: &mut renaming, creating: &mut creating, acts: &mut acts };
             if f.is_empty() {
                 let name = TreeName { text: &self.tree.name, icon: Icon::FolderOpen, color: theme::c().folder };
                 let r = tree_row(ui, 0, Some(true), name, false, false, cx.mark(&self.tree.path, true));
@@ -480,6 +493,15 @@ impl App {
                 }
                 TreeAct::Save(p) => {
                     self.save_file(&p, false);
+                }
+                TreeAct::Rescan => self.rescan(),
+                TreeAct::Put(p) => {
+                    if self.may_change(&format!("Cannot change {}", file_name(&p)))
+                        && let Some(r) = &mut self.remote
+                    {
+                        crate::dialog::open(ui.ctx(), put_id(), crate::dialog::Kind::File, rfd::AsyncFileDialog::new());
+                        r.putting = Some(p);
+                    }
                 }
                 TreeAct::Reload(p) => self.reload_file(&p),
                 TreeAct::ReloadFolder(p) => self.reload_folder(&p),
@@ -1207,7 +1229,7 @@ impl App {
                 if let Some(m) = self.mods.list.get(i) {
                     Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        place = mod_body(ui, m, &mut self.sample.on, &mut actions);
+                        place = mod_body(ui, m, self.remote.is_some(), &mut self.sample.on, &mut actions);
                     });
                 }
                 for a in actions {
@@ -1301,11 +1323,12 @@ impl App {
                 }
             }
             ui.separator();
-            if ui.button("New mod").clicked() {
+            let no = self.no_changes();
+            if ui.add_enabled(no.is_none(), egui::Button::new("New mod")).on_disabled_hover_text(no.unwrap_or("")).clicked() {
                 new_mod = true;
                 ui.close();
             }
-            if ui.button(if cfg!(target_os = "macos") { "Reveal mods folder in Finder" } else { "Show mods folder" }).on_hover_text(self.mods.dir.to_string_lossy()).clicked() {
+            if self.remote.is_none() && ui.button(if cfg!(target_os = "macos") { "Reveal mods folder in Finder" } else { "Show mods folder" }).on_hover_text(self.mods.dir.to_string_lossy()).clicked() {
                 let _ = self.files.create_folders(&self.mods.dir);
                 crate::files::open_external(self.mods.dir.as_os_str(), false);
             }
@@ -1329,7 +1352,9 @@ impl App {
                 Ok(folder) => {
                     self.status = format!("new mod in {}", folder.display());
                     reload = true;
-                    crate::files::open_external(folder.as_os_str(), false);
+                    if self.remote.is_none() {
+                        crate::files::open_external(folder.as_os_str(), false);
+                    }
                 }
                 Err(e) => self.status = format!("new mod: {e}"),
             }
@@ -1356,7 +1381,7 @@ impl App {
                 .open(&mut open)
                 .default_size([560.0, 440.0])
                 .default_pos([theme::LEFT_W + 40.0 + 24.0 * i as f32, theme::TOOLBAR_H + 60.0 + 24.0 * i as f32])
-                .show(&ctx, |ui| mod_body(ui, m, &mut self.sample.on, &mut actions));
+                .show(&ctx, |ui| mod_body(ui, m, self.remote.is_some(), &mut self.sample.on, &mut actions));
             if let Some(p) = r.and_then(|r| r.inner).flatten() {
                 placed.push((i, p));
             } else if !open {
@@ -1731,7 +1756,7 @@ impl App {
         let mut run_to = None;
         let mut add_watch = None;
         let id = source_id(&path);
-        let locked = self.debugging();
+        let locked = self.debugging() || self.no_typing().is_some();
         if ui.memory(|m| m.has_focus(id)) {
             if !locked {
                 type_help(ui, id, &mut self.source);
@@ -2140,6 +2165,10 @@ impl App {
     // May the open file's text change now? Says why not.
     pub fn may_edit_source(&mut self) -> bool {
         let name = self.source.path.as_deref().map_or(String::new(), file_name);
+        if let Some(why) = self.no_typing() {
+            self.message = Some(crate::app::Message { title: format!("Cannot edit {name}"), text: format!("{why}."), offer: None });
+            return false;
+        }
         self.may_change(&format!("Cannot edit {name}"))
     }
 
@@ -2285,9 +2314,17 @@ enum TreeAct {
     Unstage(PathBuf),
     // a click on a file that is only in the last commit
     Gone(PathBuf),
+    // of a remote project: a file of this PC into this folder, or in the place of this file
+    Put(PathBuf),
+    // ask the server again
+    Rescan,
 }
 
 struct TreeCx<'a> {
+    // the project is on a server
+    remote: Option<&'a crate::remote::store::Remote>,
+    // why this person may not change files
+    no: Option<&'static str>,
     current: Option<&'a Path>,
     reveal: bool,
     dirty: &'a [PathBuf],
@@ -2312,7 +2349,23 @@ pub enum Mark {
     Inside,
 }
 
+// What the file dialog for a remote project's file returns.
+fn put_id() -> Id {
+    Id::unique("put-file")
+}
+
 impl TreeCx<'_> {
+    // A menu item that changes files: grey with the reason when this person may not.
+    fn change_item(&self, ui: &mut Ui, name: &str, no: Option<&'static str>) -> bool {
+        let no = self.no.or(no);
+        ui.add_enabled(no.is_none(), egui::Button::new(name)).on_disabled_hover_text(no.unwrap_or("")).clicked()
+    }
+
+    fn drag(&self, r: &egui::Response, p: &Path) {
+        if self.no.is_none() {
+            r.dnd_set_drag_payload(Dragged(p.to_path_buf()));
+        }
+    }
     fn mark(&self, p: &Path, folder: bool) -> Mark {
         match self.repo {
             None => Mark::Off,
@@ -2394,13 +2447,14 @@ fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
     let mark = cx.mark(f, false);
     let r = tree_row(ui, depth, None, TreeName { text, icon: file_icon(f), color: theme::file_color(f) }, selected, dirty, mark);
     let change = if let Mark::Changed(c) = mark { Some(c) } else { None };
+    let can_git = cx.can_git;
     let git_menu = |ui: &mut Ui, acts: &mut Vec<TreeAct>| {
         let Some(c) = change else { return };
         ui.separator();
-        if ui.add_enabled(cx.can_git && c.staged != Staged::Yes, egui::Button::new("Git add")).clicked() {
+        if ui.add_enabled(can_git && c.staged != Staged::Yes, egui::Button::new("Git add")).clicked() {
             acts.push(TreeAct::Stage(f.to_path_buf()));
         }
-        if ui.add_enabled(cx.can_git && c.staged != Staged::No, egui::Button::new("Git unstage")).on_hover_text("Take it out of the next commit again. The file itself stays as it is.").clicked() {
+        if ui.add_enabled(can_git && c.staged != Staged::No, egui::Button::new("Git unstage")).on_hover_text("Take it out of the next commit again. The file itself stays as it is.").clicked() {
             acts.push(TreeAct::Unstage(f.to_path_buf()));
         }
     };
@@ -2417,13 +2471,25 @@ fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
     if r.clicked() {
         cx.acts.push(TreeAct::Open(f.to_path_buf()));
     }
-    r.dnd_set_drag_payload(Dragged(f.to_path_buf()));
+    cx.drag(&r, f);
+    let project = (cx.remote.is_some() && crate::remote::names::is_project_name(text)).then_some("The project file stays: change it in Settings, Project");
     r.context_menu(|ui| {
-        if ui.button("Rename…").clicked() {
+        if cx.change_item(ui, "Rename…", project) {
             cx.acts.push(TreeAct::Rename(f.to_path_buf()));
         }
-        if ui.button("Delete…").clicked() {
+        if cx.change_item(ui, "Delete…", project) {
             cx.acts.push(TreeAct::Delete(f.to_path_buf()));
+        }
+        if let Some(store) = cx.remote {
+            let text = (!store.is_binary(f)).then_some("Only for files that are not text. Texts are changed in the editor, which comes with live editing");
+            if cx.change_item(ui, "Replace with a file from this PC…", project.or(text)) {
+                cx.acts.push(TreeAct::Put(f.to_path_buf()));
+            }
+            ui.separator();
+            if ui.button("Get changes from the server").clicked() {
+                cx.acts.push(TreeAct::Rescan);
+            }
+            return;
         }
         if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
             cx.acts.push(TreeAct::Save(f.to_path_buf()));
@@ -2443,7 +2509,7 @@ fn file_row(ui: &mut Ui, depth: usize, f: &Path, text: &str, cx: &mut TreeCx) {
 // A folder's menu, and dropping files and folders on it.
 fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut TreeCx) {
     if !root {
-        r.dnd_set_drag_payload(Dragged(d.path.clone()));
+        cx.drag(r, &d.path);
     }
     let fits = |x: &Dragged| !d.path.starts_with(&x.0) && x.0.parent() != Some(d.path.as_path());
     if r.dnd_hover_payload::<Dragged>().is_some_and(|x| fits(&x)) {
@@ -2454,18 +2520,27 @@ fn folder_actions(ui: &Ui, r: &egui::Response, d: &Dir, root: bool, cx: &mut Tre
         cx.acts.push(TreeAct::Move(x.0.clone(), d.path.clone()));
     }
     r.context_menu(|ui| {
-        if ui.button("New file…").clicked() {
+        if cx.change_item(ui, "New file…", None) {
             cx.acts.push(TreeAct::New(d.path.clone(), false));
         }
-        if ui.button("New folder…").clicked() {
+        if cx.change_item(ui, "New folder…", None) {
             cx.acts.push(TreeAct::New(d.path.clone(), true));
         }
+        if cx.remote.is_some() && cx.change_item(ui, "Add a file from this PC…", None) {
+            cx.acts.push(TreeAct::Put(d.path.clone()));
+        }
         ui.separator();
-        if !root && ui.button("Rename…").clicked() {
+        if !root && cx.change_item(ui, "Rename…", None) {
             cx.acts.push(TreeAct::Rename(d.path.clone()));
         }
-        if !root && ui.button("Delete…").clicked() {
+        if !root && cx.change_item(ui, "Delete…", None) {
             cx.acts.push(TreeAct::Delete(d.path.clone()));
+        }
+        if cx.remote.is_some() {
+            if ui.button("Get changes from the server").clicked() {
+                cx.acts.push(TreeAct::Rescan);
+            }
+            return;
         }
         let label = match cx.dirty.iter().filter(|p| p.starts_with(&d.path)).count() {
             0 => "Reload all children".to_string(),
@@ -2606,7 +2681,7 @@ pub fn status_mark(p: &egui::Painter, at: egui::Pos2, mark: Mark) -> String {
 
 // A mod's header (title, Live switch, Reveal, Pop out or Dock, Hide), its error if any, and its
 // widgets. Returns where the mod should go when a header button moved it.
-fn mod_body(ui: &mut Ui, m: &mods::Mod, live_on: &mut bool, actions: &mut Vec<mods::Action>) -> Option<mods::Place> {
+fn mod_body(ui: &mut Ui, m: &mods::Mod, remote: bool, live_on: &mut bool, actions: &mut Vec<mods::Action>) -> Option<mods::Place> {
     let mut place = None;
     widgets::bar(
         ui,
@@ -2630,7 +2705,7 @@ fn mod_body(ui: &mut Ui, m: &mods::Mod, live_on: &mut bool, actions: &mut Vec<mo
             if Btn::new(text).small().quiet().show(ui).on_hover_text(tip).clicked() {
                 place = Some(mods::Place { shown: true, window: !m.place.window });
             }
-            if Btn::new("Reveal").small().quiet().show(ui).on_hover_text(m.dir.to_string_lossy()).clicked() {
+            if !remote && Btn::new("Reveal").small().quiet().show(ui).on_hover_text(m.dir.to_string_lossy()).clicked() {
                 crate::files::open_external(m.dir.as_os_str(), false);
             }
             if m.manifest.live {

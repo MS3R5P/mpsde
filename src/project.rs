@@ -258,9 +258,13 @@ impl ProjectFile {
         self.save_to(&Workspace::default(), path)
     }
 
-    pub fn save_to(&self, files: &Workspace, path: &Path) -> Result<(), String> {
+    pub fn to_text(&self) -> Result<String, String> {
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let text = format!("# MPSDE project. Relative paths are relative to this file.\n{body}");
+        Ok(format!("# MPSDE project. Relative paths are relative to this file.\n{body}"))
+    }
+
+    pub fn save_to(&self, files: &Workspace, path: &Path) -> Result<(), String> {
+        let text = self.to_text()?;
         files.write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 }

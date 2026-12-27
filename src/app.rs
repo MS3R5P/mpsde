@@ -4,6 +4,7 @@ use crate::egui;
 use crate::cond;
 use crate::files;
 use crate::git::{self, Git};
+use crate::remote::session::Then;
 use crate::project::{Config, DebugWith, VOLTAGE_RANGE};
 use crate::settings::Action;
 use crate::device::{self, Breakpoints, Sfr};
@@ -145,7 +146,7 @@ pub struct LogView {
 pub struct Build {
     pub running: bool,
     pub lines: Arc<Mutex<Vec<String>>>,
-    result: Arc<Mutex<Option<bool>>>,
+    pub(crate) result: Arc<Mutex<Option<bool>>>,
 }
 
 // Debug (Cmd+D): build, connect if needed, program, run. Each step starts when the one before succeeds.
@@ -182,6 +183,8 @@ pub enum Request {
     // the quick menu, at one of its lists
     Menu(crate::palette::Mode),
     OpenPath(PathBuf),
+    // back to the start page
+    Close,
     // software breakpoints were turned on outside the Settings window
     SoftwareBreakpointsOn,
 }
@@ -236,6 +239,8 @@ pub struct App {
     pub cfg: Config,
     // where the project's files are; `source` and `mods` have the same one (set_files)
     pub files: Workspace,
+    // the project is on a server
+    pub remote: Option<crate::remote::session::Session>,
     // MDB or the OPEN-ICSP box
     pub mdb: Option<Probe<Tag>>,
     pub target: Target,
@@ -334,7 +339,7 @@ pub struct App {
     // the time base of value history (seconds since this project was opened)
     started: Instant,
     next_id: u64,
-    ctx: egui::Context,
+    pub(crate) ctx: egui::Context,
 }
 
 impl App {
@@ -346,6 +351,7 @@ impl App {
         let mut app = App {
             cfg,
             files: files.clone(),
+            remote: None,
             mdb: None,
             target: Target::Off,
             busy: None,
@@ -487,6 +493,10 @@ impl App {
 
     // Read everything from disk again: the folder, the open file, the ELF, the SFR and syslog headers.
     pub fn rescan(&mut self) {
+        // the server too: what is new there comes a moment later
+        if let Some(r) = &self.remote {
+            r.store.refresh();
+        }
         let status = self.status.clone();
         self.status.clear();
         self.load_project_files();
@@ -783,7 +793,11 @@ impl App {
         self.watch_disk();
         self.poll_cond();
         self.poll_mods();
-        self.poll_git();
+        // the folder of a remote project is only for building
+        if self.remote.is_none() {
+            self.poll_git();
+        }
+        self.poll_remote();
     }
 
     fn handle(&mut self, o: Out<Tag>) {
@@ -1034,6 +1048,10 @@ impl App {
     // are during a session. Says so, with `title`, when that is why something is not done. Saving is
     // no change here: it writes what the editor already shows.
     pub fn may_change(&mut self, title: &str) -> bool {
+        if let Some(why) = self.no_changes() {
+            self.cannot(title, format!("{why}."));
+            return false;
+        }
         if !self.debugging() {
             return true;
         }
@@ -1213,6 +1231,11 @@ impl App {
             return;
         }
         let what = match self.files.kind(p) {
+            k if self.remote.is_some() => {
+                let what = if k == Some(Kind::Folder) { "The folder and everything in it are" } else { "It is" };
+                self.message = Some(Message { title: format!("Delete {}?", name_of(p)), text: format!("{what} deleted on the server, for everyone in the project."), offer: Some(Offer::Delete(p.to_path_buf())) });
+                return;
+            }
             Some(Kind::Folder) => "The folder and everything in it, hidden files too, go to the Trash.",
             Some(k) if k.is_link() => "It is a link: the link goes to the Trash, what it leads to stays.",
             _ => "It goes to the Trash.",
@@ -1242,7 +1265,8 @@ impl App {
         }
         self.scan_files();
         self.git.stale();
-        self.status = format!("{} is in the Trash; #include lines and the build files are not changed", name_of(p));
+        let gone = if self.remote.is_some() { "is deleted" } else { "is in the Trash" };
+        self.status = format!("{} {gone}; #include lines and the build files are not changed", name_of(p));
     }
 
     pub fn move_into(&mut self, from: &Path, dir: &Path) {
@@ -1478,12 +1502,15 @@ impl App {
         if self.built_first {
             self.chain = Some(Chain::FlashBuild);
             self.start_build_with(clean);
+        } else if self.remote.is_some() {
+            self.chain = Some(Chain::FlashBuild);
+            self.build_remote(false, Then::Program);
         } else {
             self.flash();
         }
     }
 
-    fn flash(&mut self) {
+    pub(crate) fn flash(&mut self) {
         self.chain = None;
         let image = self.cfg.image();
         if image.as_os_str().is_empty() {
@@ -1568,7 +1595,10 @@ impl App {
             self.status = why;
             return;
         }
-        if self.cfg.build.command.is_empty() {
+        if self.cfg.build.command.is_empty() && self.remote.is_some() {
+            self.chain = Some(Chain::Build);
+            self.build_remote(false, Then::Debug);
+        } else if self.cfg.build.command.is_empty() {
             self.debug_next();
         } else {
             self.chain = Some(Chain::Build);
@@ -1576,7 +1606,7 @@ impl App {
         }
     }
 
-    fn debug_next(&mut self) {
+    pub(crate) fn debug_next(&mut self) {
         if self.mdb.is_some() && (self.bp_stuck || self.session_outdated()) {
             self.disconnect();
         }
@@ -1611,6 +1641,13 @@ impl App {
         if self.build.running || self.cfg.build.command.is_empty() || self.chain.is_some_and(Chain::flashing) {
             return;
         }
+        if self.remote.is_some() {
+            return self.build_remote(clean, Then::Build);
+        }
+        self.run_build(clean);
+    }
+
+    pub(crate) fn run_build(&mut self, clean: bool) {
         if self.cfg.file.build.is_automatic() && !crate::autobuild::has_code(&self.cfg.dir) {
             self.status = format!("nothing to build: no .c file in {}", self.cfg.dir.display());
             self.chain = None;
@@ -1632,6 +1669,8 @@ impl App {
         let done = self.build.result.clone();
         let ctx = self.ctx.clone();
         let wake = ctx.clone();
+        // a remote project's folder stays until the build is over, also when the project is closed
+        let folder = self.remote.as_ref().map(|r| r.work.clone());
         let run = move |cmd: &str| {
             lines.lock().unwrap().push(format!("$ {cmd}"));
             let child = Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).current_dir(&dir).env("PATH", build_path()).stdout(Stdio::piped()).spawn();
@@ -1652,6 +1691,7 @@ impl App {
         std::thread::spawn(move || {
             // a build after a failed clean would not be a clean one
             let ok = commands.iter().all(|c| run(c));
+            drop(folder);
             *done.lock().unwrap() = Some(ok);
             wake.request_repaint();
         });
@@ -1680,9 +1720,17 @@ impl App {
         }
         let Some(ok) = *self.build.result.lock().unwrap() else { return };
         self.build.running = false;
+        self.remote_built(ok);
         if ok {
             self.status = "build OK".into();
             self.reload_elf();
+            // a remote project has no ELF when it is opened: main() shows after the first build
+            if self.remote.is_some()
+                && self.source.path.is_none()
+                && let Some((f, l)) = self.symbols.get("main").and_then(|s| self.lines.location(s.address))
+            {
+                self.source.show_line(&f, l);
+            }
             match self.chain {
                 Some(Chain::Build) => self.debug_next(),
                 Some(Chain::FlashBuild) => self.flash(),
@@ -1715,6 +1763,11 @@ impl App {
 
     // The notice's button: on in the project file, and with the next session in MDB.
     pub fn enable_software_breakpoints(&mut self) {
+        if self.remote.is_some() {
+            self.enable_remote_software_breakpoints();
+            self.notice = self.session_outdated().then_some(Notice::NewSession);
+            return;
+        }
         let mut file = self.cfg.file.clone();
         file.tool.software_breakpoints = true;
         if let Err(e) = file.save_to(&self.files, &self.cfg.path) {

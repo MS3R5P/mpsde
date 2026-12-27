@@ -26,7 +26,7 @@ impl<T: Send + 'static> Job<T> {
         match self.0.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(Trouble::Answer("reading it failed".into()))),
+            Err(TryRecvError::Disconnected) => Some(Err(Trouble::Here("It was broken off".into()))),
         }
     }
 }
@@ -62,8 +62,8 @@ impl Looks {
         self.list.retain(|l| servers.iter().any(|s| same(s, &l.server)));
         for s in servers {
             match self.list.iter_mut().find(|l| same(s, &l.server)) {
-                // the tool paths of its projects
-                Some(l) => l.server.projects = s.projects.clone(),
+                // the tool paths and commands of its projects
+                Some(l) => l.server = s.clone(),
                 None => {
                     self.list.push(Look { server: s.clone(), job: None, said: None });
                     self.ask(ctx, s);

@@ -1,11 +1,12 @@
 // The settings page: the theme and keyboard shortcuts, the open project's .mpsde file, and the servers.
 
+use crate::app::App;
 use crate::dialog;
 use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use crate::gui::{Gui, short_home};
 use crate::icons::{self, Icon};
 use crate::project::{self, Build, Config, DebugWith, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
-use crate::remote::servers::{Fingerprint, Pat, Server};
+use crate::remote::servers::{Fingerprint, Pat, Server, Servers};
 use crate::settings::{self, Action, Stroke};
 use crate::theme::{self, Appearance};
 use crate::widgets::{self, Btn, Tab as PageTab};
@@ -27,6 +28,8 @@ pub struct Page {
     pub tab: Tab,
     // the project file being edited; None = not started (or saved)
     pub draft: Option<ProjectFile>,
+    // of a remote project: the file the draft was made from, and the server's revision of it
+    base: Option<(ProjectFile, u64)>,
     recording: Option<Recording>,
     texts: HashMap<Action, String>,
     message: Option<String>,
@@ -56,7 +59,10 @@ impl ServerForm {
             _ => Pat::try_from(self.pat.clone())?,
         };
         let projects = self.old.as_ref().map(|o| o.projects.clone()).unwrap_or_default();
-        Ok(Server { address: self.address.parse()?, pat, fingerprint, projects })
+        let address = self.address.parse()?;
+        // what was let run for one server is not for another
+        let approved = self.old.as_ref().filter(|o| o.address == address).map(|o| o.approved.clone()).unwrap_or_default();
+        Ok(Server { address, pat, fingerprint, projects, approved })
     }
 }
 
@@ -413,8 +419,26 @@ impl Gui {
             return;
         };
         let cfg = app.cfg.clone();
-        let draft = self.page.draft.get_or_insert_with(|| cfg.file.clone());
+        // why the project itself is not changed here, only the paths of this PC
+        let locked = app.no_settings();
         let message = &mut self.page.message;
+        if let Some(r) = &mut app.remote {
+            // somebody saved another one: a draft without changes follows, one with changes stays
+            // and the server refuses it
+            if self.page.base.as_ref().is_none_or(|(f, rev)| (*rev != r.rev || *f != cfg.file) && self.page.draft.as_ref().is_none_or(|d| d == f || *d == cfg.file)) {
+                self.page.draft = None;
+                self.page.base = Some((cfg.file.clone(), r.rev));
+            }
+            match r.saved.take() {
+                Some(Ok(())) => {
+                    self.page.draft = None;
+                    *message = Some("Saved.".into());
+                }
+                Some(Err(e)) => *message = Some(e),
+                None => {}
+            }
+        }
+        let draft = self.page.draft.get_or_insert_with(|| cfg.file.clone());
         let dirty = *draft != cfg.file;
         // a failed save keeps its reason on screen; "Saved." goes once there is something to save again
         let text = match message.as_deref() {
@@ -432,7 +456,11 @@ impl Gui {
                     ui.add(egui::Label::new(widgets::small(text)).truncate());
                 },
                 |ui| {
-                    if Btn::new("Save").ink().enabled(dirty).show(ui).clicked() {
+                    let busy = app.remote.as_ref().is_some_and(|r| r.is_saving());
+                    let save = Btn::new("Save").ink().busy(busy).enabled(dirty && !busy).show(ui).clicked();
+                    if save && app.remote.is_some() {
+                        *message = save_remote(app, &mut self.servers, draft, &cfg, self.page.base.as_ref().map_or(0, |b| b.1)).err();
+                    } else if save {
                         match draft.save_to(&app.files, &cfg.path) {
                             Ok(()) => {
                                 app.set_config(Config::resolve(draft.clone(), &cfg.path));
@@ -444,6 +472,7 @@ impl Gui {
                     }
                     if Btn::new("Revert").enabled(dirty).show(ui).clicked() {
                         *draft = cfg.file.clone();
+                        self.page.base = app.remote.as_ref().map(|r| (cfg.file.clone(), r.rev));
                         *message = None;
                     }
                 },
@@ -458,15 +487,22 @@ impl Gui {
                         28.0,
                         (0.0, 0.0),
                         |ui| {
-                            ui.add(egui::Label::new(RichText::new(short_home(&cfg.path)).font(theme::mono(12.0)).color(c.tx2)).truncate()).on_hover_text("Relative paths below are relative to this file's folder.");
+                            let place = app.remote.as_ref().map_or(short_home(&cfg.path), |r| format!("{} on {}", r.store.project.name, r.server.address));
+                            ui.add(egui::Label::new(RichText::new(place).font(theme::mono(12.0)).color(c.tx2)).truncate()).on_hover_text("Relative paths below are relative to this file's folder.");
                         },
                         |ui| {
-                            if Btn::new(if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show folder" }).small().quiet().show(ui).clicked() {
+                            if app.remote.is_none() && Btn::new(if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show folder" }).small().quiet().show(ui).clicked() {
                                 crate::files::open_external(cfg.path.as_os_str(), true);
                             }
                         },
                     );
-                    project_form(ui, draft, &cfg, &mut self.page.new_option);
+                    if let Some(e) = app.remote.as_ref().and_then(|r| r.wrong.as_deref()) {
+                        widgets::warning(ui, e);
+                    }
+                    if let Some(why) = locked {
+                        hint(ui, &format!("{why}. The paths at the end are yours."));
+                    }
+                    project_form(ui, draft, &cfg, &mut self.page.new_option, locked.is_some());
                 });
             });
         });
@@ -477,7 +513,47 @@ impl Gui {
     }
 }
 
-fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String)) {
+// The paths of this PC go to servers.toml, all else to the server. Its answer comes later.
+fn save_remote(app: &mut App, servers: &mut Servers, draft: &ProjectFile, cfg: &Config, base: u64) -> Result<(), String> {
+    let Some(r) = &app.remote else { return Ok(()) };
+    if draft.paths != cfg.file.paths {
+        if crate::remote::session::has_relative(&draft.paths) {
+            return Err("Not saved: the paths have to be full ones, from / on.".into());
+        }
+        let (slug, paths) = (r.store.project.slug.clone(), draft.paths.clone());
+        let now = servers.keep(&r.server, |s| {
+            s.projects.insert(slug, paths);
+        })?;
+        app.server_changed(now);
+    }
+    if (ProjectFile { paths: cfg.file.paths.clone(), ..draft.clone() }) != cfg.file {
+        app.save_remote_project(draft.clone(), base);
+    }
+    Ok(())
+}
+
+// `locked`: only the paths of this PC can be changed.
+fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String), locked: bool) {
+    ui.add_enabled_ui(!locked, |ui| own_form(ui, draft, cfg, new_option));
+    let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
+    let missing = [("MDB", cfg.mdb.is_none() && cfg.debugger == DebugWith::Mdb), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
+    let missing: Vec<&str> = missing.into_iter().filter(|(_, m)| *m).map(|(n, _)| n).collect();
+    let note = if missing.is_empty() { "All found".to_string() } else { format!("Not found: {}", missing.join(", ")) };
+    fold(ui, "Paths", &note, |ui| {
+        hint(ui, "Found automatically when empty.");
+        let p = &mut draft.paths;
+        opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
+        opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
+        opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
+        opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
+        opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
+        opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
+        opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
+    });
+}
+
+// What the .mpsde file says.
+fn own_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String)) {
     let c = theme::c();
     let icsp = draft.tool.debugger == DebugWith::OpenIcsp;
     section(ui, "Device", false);
@@ -694,21 +770,6 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
                 ui.add(widgets::mono_field(&mut s.module_enum, "", 260.0));
             });
         }
-    });
-    let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
-    let missing = [("MDB", cfg.mdb.is_none() && cfg.debugger == DebugWith::Mdb), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
-    let missing: Vec<&str> = missing.into_iter().filter(|(_, m)| *m).map(|(n, _)| n).collect();
-    let note = if missing.is_empty() { "All found".to_string() } else { format!("Not found: {}", missing.join(", ")) };
-    fold(ui, "Paths", &note, |ui| {
-        hint(ui, "Found automatically when empty.");
-        let p = &mut draft.paths;
-        opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
-        opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
-        opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
-        opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
-        opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
-        opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
-        opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
     });
 }
 

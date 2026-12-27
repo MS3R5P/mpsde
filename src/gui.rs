@@ -8,12 +8,13 @@ use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile};
 use crate::remote::look::Looks;
 use crate::remote::servers::{Fingerprint, Server, Servers};
+use crate::remote_page::Opening;
 use crate::settings::{self, Action, Matcher, Settings, Stroke};
 use crate::settings_page::Page;
 use crate::theme;
 use crate::widgets::{self, Btn};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Gui {
     pub ctx: egui::Context,
@@ -23,6 +24,10 @@ pub struct Gui {
     pub looks: Looks,
     // a server's certificate that the user is asked about
     pub certificate: Option<(Server, Fingerprint)>,
+    // the project that is being read from one, or put there
+    pub opening: Option<Opening>,
+    // where the folders for building remote projects are
+    pub build_in: PathBuf,
     pub app: Option<App>,
     pub page: Page,
     pub menu: Option<crate::palette::Menu>,
@@ -48,8 +53,10 @@ fn new_id() -> egui::Id {
 
 impl Gui {
     pub fn new(ctx: egui::Context, project: Option<PathBuf>) -> Gui {
+        // a slow disk does not hold up the window
+        std::thread::spawn(crate::remote::work::delete_left_over);
         let bridge = crate::mcp::listen(ctx.clone()).map_err(|e| eprintln!("MCP socket: {e}")).ok();
-        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
+        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, opening: None, build_in: "/tmp".into(), app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
@@ -111,7 +118,7 @@ impl Gui {
         r
     }
 
-    fn set_title(&self) {
+    pub fn set_title(&self) {
         let title = match &self.app {
             Some(a) => format!("MPSDE - {}", a.cfg.name),
             None => "MPSDE".into(),
@@ -127,13 +134,7 @@ impl Gui {
                 return;
             }
         };
-        if let Some(mut old) = self.app.take() {
-            old.source.write_backup();
-            old.disconnect();
-        }
-        self.terminal = None;
-        self.error = None;
-        self.page.draft = None;
+        self.leave_project();
         let path = cfg.path.clone();
         let mut app = App::new(cfg, self.ctx.clone());
         app.restore_unsaved();
@@ -142,9 +143,21 @@ impl Gui {
         self.set_title();
     }
 
+    // Ends what the window shows, before another project or the start page.
+    pub fn leave_project(&mut self) {
+        if let Some(mut old) = self.app.take() {
+            old.source.write_backup();
+            old.disconnect();
+        }
+        self.terminal = None;
+        self.error = None;
+        self.opening = None;
+        self.page.draft = None;
+    }
+
     pub fn open_dialog(&mut self) {
         let mut d = rfd::AsyncFileDialog::new().set_title("Open MPSDE project").add_filter("MPSDE project", &[project::EXTENSION]);
-        if let Some(dir) = self.app.as_ref().map(|a| a.cfg.dir.clone()) {
+        if let Some(dir) = self.app.as_ref().filter(|a| a.remote.is_none()).map(|a| a.cfg.dir.clone()) {
             d = d.set_directory(dir);
         }
         dialog::open(&self.ctx, open_id(), dialog::Kind::File, d);
@@ -428,7 +441,14 @@ impl eframe::App for Gui {
         if let Some(app) = &mut self.app {
             app.source.write_backup();
             app.disconnect();
+            // what was changed here a moment ago still goes to the server, if that is quick
+            let start = Instant::now();
+            while app.remote.as_ref().is_some_and(|r| r.store.has_unsent()) && start.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
+        // the folder it was built in goes now
+        self.app = None;
     }
 }
 
@@ -436,7 +456,7 @@ impl Gui {
     // The window around one project, without the user's settings and without the MCP socket.
     #[cfg(test)]
     pub fn bare(ctx: egui::Context, app: App) -> Gui {
-        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
+        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, opening: None, build_in: std::env::temp_dir(), app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
         g.shortcuts_changed();
         g
     }
@@ -462,7 +482,8 @@ impl Gui {
             None => self.start_page(ui),
         }
         self.settings_window(ui);
-        self.certificate_window(ui);
+        self.poll_opening();
+        self.remote_windows(ui);
         self.quick_menu(ui);
         if let Some(r) = self.app.as_mut().and_then(|a| a.request.take()) {
             match r {
@@ -474,6 +495,10 @@ impl Gui {
                     self.page.tab = crate::settings_page::Tab::Project;
                 }
                 Request::Menu(m) => self.open_menu(m),
+                Request::Close => {
+                    self.leave_project();
+                    self.set_title();
+                }
                 Request::OpenPath(p) => {
                     self.open_project(&p);
                     // it could not be opened: the one that was open stays, and says why
@@ -499,7 +524,7 @@ impl Gui {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn frame(g: &mut Gui) {
@@ -541,7 +566,7 @@ mod tests {
     }
 
     // One frame, and the texts in it.
-    fn draw(g: &mut Gui, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+    pub fn draw(g: &mut Gui, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
         fn walk(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match s {
                 egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
@@ -558,7 +583,7 @@ mod tests {
     }
 
     // The first text that starts like this.
-    fn click(g: &mut Gui, text: &str) {
+    pub fn click(g: &mut Gui, text: &str) {
         let texts = draw(g, vec![]);
         let r = texts.iter().find(|(t, _)| t.starts_with(text)).unwrap_or_else(|| panic!("no `{text}`: {texts:?}")).1;
         let pos = pos2(r.left() + 5.0, r.center().y);

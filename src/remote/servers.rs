@@ -153,6 +153,17 @@ pub struct Server {
     // they name programs to run.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<String, Paths>,
+    // the commands of a project that the user has seen and lets run on this PC, by the project's id
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approved: BTreeMap<String, Commands>,
+}
+
+// What a build runs. It comes from the server, so the user is asked when it is another one.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+pub struct Commands {
+    pub build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -218,6 +229,17 @@ impl Servers {
         })
     }
 
+    // Change what is kept about one project of a server. Another window may have changed the rest of
+    // the entry meanwhile, so it is found by what it is. Gives back the entry as it is now.
+    pub fn keep(&mut self, of: &Server, f: impl FnOnce(&mut Server)) -> Result<Server, String> {
+        let same = |s: &Server| s.address == of.address && s.pat == of.pat;
+        self.change(|list| {
+            f(list.iter_mut().find(|s| same(s)).ok_or("this server is not in the list any more")?);
+            Ok(())
+        })?;
+        self.list.iter().find(|s| same(s)).cloned().ok_or("this server is not in the list any more".into())
+    }
+
     // Change what is in the file now, not what this window read earlier.
     fn change(&mut self, f: impl FnOnce(&mut Vec<Server>) -> Result<(), String>) -> Result<(), String> {
         self.read();
@@ -277,7 +299,7 @@ pub mod tests {
     }
 
     pub fn server(address: &str, pat: &str) -> Server {
-        Server { address: address.parse().unwrap(), pat: Pat::try_from(pat.to_string()).unwrap(), fingerprint: None, projects: BTreeMap::new() }
+        Server { address: address.parse().unwrap(), pat: Pat::try_from(pat.to_string()).unwrap(), fingerprint: None, projects: BTreeMap::new(), approved: BTreeMap::new() }
     }
 
     fn mode(p: &Path) -> u32 {
