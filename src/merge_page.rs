@@ -248,6 +248,12 @@ fn stretch(p: &Pull) -> String {
     format!("{} opened it {}, {end}", p.author.display_name, p.opened_at.since())
 }
 
+// The end of a long name says whose it is.
+fn short(name: &str) -> String {
+    let n = name.chars().count();
+    if n > 26 { format!("…{}", name.chars().skip(n - 20).collect::<String>()) } else { name.into() }
+}
+
 // One line of the list at the left; the whole row can be clicked.
 fn file_row(ui: &mut Ui, on: bool, r: &Row) -> bool {
     let c = theme::c();
@@ -347,8 +353,9 @@ impl Gui {
             } else {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    ui.allocate_ui(vec2(270.0, 340.0), |ui| {
+                    ui.allocate_ui_with_layout(vec2(270.0, 340.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_min_size(vec2(270.0, 340.0));
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         ScrollArea::vertical().id_salt("files").auto_shrink(false).show(ui, |ui| {
                             for (i, r) in l.rows.iter().enumerate() {
                                 if file_row(ui, i == l.at, r) {
@@ -361,9 +368,9 @@ impl Gui {
                         });
                     });
                     Frame::new().fill(c.code).corner_radius(6.0).inner_margin(Margin::same(10)).show(ui, |ui| {
-                        ui.set_min_size(vec2(ui.available_width(), 320.0));
                         let r = &l.rows[l.at.min(l.rows.len() - 1)];
-                        ScrollArea::both().id_salt(("lines", l.at)).max_height(320.0).auto_shrink(false).show(ui, |ui| match &r.lines {
+                        let size = vec2(ui.available_width(), 320.0);
+                        let lines = |ui: &mut Ui| match &r.lines {
                             Err(e) => {
                                 ui.label(widgets::small(*e));
                             }
@@ -384,7 +391,8 @@ impl Gui {
                                     ui.label(widgets::faint(format!("and {} more lines", r.cut)));
                                 }
                             }
-                        });
+                        };
+                        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| ScrollArea::both().id_salt(("lines", l.at)).max_height(size.y).auto_shrink(false).show(ui, lines));
                     });
                 });
             }
@@ -424,7 +432,8 @@ impl Gui {
             self.begin(&goal.server, "merging", "It was not merged", move |c, _| match l.merge(c, &goal.project.id) {
                 Ok(()) => Ok(Done::Merged(Box::new(l.from), Box::new(l.into))),
                 // look at it again: that is what is merged then
-                Err(e) if e.code() == "moved_on" => match &l.pull {
+                // or the target went on, or somebody else merged or closed the request
+                Err(e) if matches!(e.code(), "moved_on" | "not_clean" | "nothing_to_merge") || e.code() == "conflict" && l.pull.is_some() => match &l.pull {
                     Some(p) => Look::of_pull(c, &goal.project, p.number),
                     None => Look::of_branches(c, &goal.project.id, l.from.clone(), l.into.clone()),
                 }
@@ -544,7 +553,7 @@ impl Gui {
         let mut open = p.open;
         window(ui, "pulls", |ui| {
             title(ui, "Pull requests");
-            widgets::tabs(ui, "pulls-tabs", &mut open, &[Tab::new(true, "Open"), Tab::new(false, "All")], 30.0);
+            ui.horizontal(|ui| widgets::tabs(ui, "pulls-tabs", &mut open, &[Tab::new(true, "Open"), Tab::new(false, "All")], 30.0));
             ui.add_space(8.0);
             ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                 if p.list.is_empty() {
@@ -675,10 +684,10 @@ impl Gui {
                             if k.marked.is_some() && Btn::new("Show it").small().line().show(ui).clicked() {
                                 show = Some(k.path.clone());
                             }
-                            let side = |s: &Option<Sha>, b: &str| if s.is_some() { format!("Take that of {b}") } else { format!("Delete it, as in {b}") };
+                            let side = |s: &Option<Sha>, b: &str| if s.is_some() { format!("Take that of {}", short(b)) } else { format!("Delete it, as in {}", short(b)) };
                             for (s, b, p) in [(&k.ours, &into, Pick::Ours), (&k.theirs, &from, Pick::Theirs)] {
                                 let label = side(s, b);
-                                if Btn::new(&label).small().line().max_width(230.0).show(ui).on_hover_text(&label).clicked() {
+                                if Btn::new(&label).small().line().show(ui).on_hover_text(b).clicked() {
                                     pick = Some((i, p));
                                 }
                             }
@@ -698,7 +707,8 @@ impl Gui {
             self.branches.win = None;
         } else if let Some(p) = show {
             let p = app.cfg.dir.join(p);
-            app.source.open(&p);
+            let line = std::fs::read_to_string(&p).unwrap_or_default().lines().position(|l| l.starts_with("<<<<<<<"));
+            app.source.show_line(&p, line.map_or(1, |n| n as u32 + 1));
             self.branches.win = None;
         } else if let Some((i, p)) = pick {
             let done = match &mut app.locked {
@@ -755,14 +765,18 @@ mod tests {
         let mut w = Window::person("merge-own", &t, "ana");
         w.lock();
         w.change("main.c", "anas\n");
+        w.change("src/b.c", "new\n");
         click(&mut w.g, "Unlock…");
         w.wait_for("changed");
         click(&mut w.g, "Publish branch");
         w.wait_for("The branch is published");
         click(&mut w.g, "Merge into main");
         w.wait_for("into main?");
-        let all = w.turn();
-        assert!(all.contains(&"- one".into()) && all.contains(&"+ anas".into()), "{all:?}");
+        // the files are below each other at the left, and so are the lines beside them
+        let all = crate::gui::tests::draw(&mut w.g, vec![]);
+        let at = |t: &str| all.iter().rfind(|(s, _)| s == t).unwrap_or_else(|| panic!("no `{t}`: {all:?}")).1;
+        assert!(at("- one").bottom() <= at("+ anas").top() && (at("- one").left() - at("+ anas").left()).abs() < 3.0, "{all:?}");
+        assert!(at("main.c").bottom() <= at("src/b.c").top() && at("src/b.c").right() < at("- one").left(), "{all:?}");
         // the answer is lost, and it is not merged twice
         t.state().lose.push("merge".into());
         w.click_last("Merge");
@@ -792,6 +806,21 @@ mod tests {
         let (hers, main) = (w.branch(one), w.branch(MAIN));
         w.ask(Ask::Merge(hers, main));
         w.wait_for("main has all of this already");
+    }
+
+    #[test]
+    fn a_target_that_went_on_shows_the_conflicts_it_has_now() {
+        let t = Team::new("maintainer", &FILES);
+        let one = t.state().publish_as("eva", &[("main.c", "evas\n")]);
+        let mut w = Window::person("merge-target", &t, "ana");
+        let (hers, main) = (w.branch(one), w.branch(MAIN));
+        w.ask(Ask::Merge(hers, main));
+        w.wait_for("+ evas");
+        t.state().put("main.c", b"mains\n");
+        w.click_last("Merge");
+        w.wait_for("Both branches changed the same places in 1 file.");
+        assert!(w.turn().iter().any(|s| s.contains("since you looked")));
+        assert_eq!(t.state().text("main.c").unwrap(), "mains\n");
     }
 
     #[test]
