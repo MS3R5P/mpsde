@@ -221,9 +221,76 @@ fn pieces(text: &str) -> Vec<&str> {
 // All that is different, from the start to the end. One key gives one; a command that changed many
 // lines, such as Replace all, gives one for each place, so that what others type in between stays.
 pub fn hunks<'a>(old: &str, new: &'a str, cursor: Option<usize>) -> Vec<Hunk<'a>> {
-    let Some(one) = stretch(old, new, cursor) else { return Vec::new() };
-    if one.gone.min(one.with.len()) < 8 {
+    pieces_of(old, new, cursor, false)
+}
+
+// Where each of them starts, and where the last one ends.
+fn starts(all: &[&str]) -> Vec<usize> {
+    let ends = all.iter().scan(0, |n, t| {
+        *n += t.len();
+        Some(*n)
+    });
+    std::iter::once(0).chain(ends).collect()
+}
+
+// The differences of two lists of words as places in the text, which starts at `at`.
+fn cut<'a>(at: usize, a: &[&str], b: &[&str], with: &'a str, all: &[[usize; 4]]) -> Vec<Hunk<'a>> {
+    let (sa, sb) = (starts(a), starts(b));
+    all.iter().map(|[a0, a1, b0, b1]| Hunk { at: at + sa[*a0], gone: sa[*a1] - sa[*a0], with: &with[sb[*b0]..sb[*b1]] }).collect()
+}
+
+// "b_ a" put into "a_ c" after the a is the same as "a_ b_ " before it, or "b_ " after the space: the
+// one that starts with a word is what somebody did, and what others type then does not cut the word.
+fn whole_words<'a>(old: &str, new: &'a str, h: &mut Hunk<'a>) {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let what = if h.gone == 0 { h.with } else { &old[h.at..h.at + h.gone] };
+    if h.gone > 0 && !h.with.is_empty() || !what.contains(|c| !word(c)) {
+        return;
+    }
+    let (n, mut at) = (what.len(), h.at);
+    let all = if h.gone == 0 { new } else { old };
+    // as far to the right as it goes, and then back: each step to the left takes a letter from the
+    // end to the start
+    while let Some(c) = all[at + n..].chars().next().filter(|c| all[at..].starts_with(*c)) {
+        at += c.len_utf8();
+    }
+    let right = at;
+    loop {
+        let Some(before) = all[..at].chars().next_back() else { break };
+        if before == '\n' || !word(before) && all[at..].starts_with(word) {
+            break;
+        }
+        if all[..at + n].chars().next_back() != Some(before) {
+            at = right;
+            break;
+        }
+        at -= before.len_utf8();
+    }
+    if h.gone == 0 {
+        h.with = &new[at..at + n];
+    }
+    h.at = at;
+}
+
+// `fine`: rather many small ones than something that is gone at one place and new at another.
+fn pieces_of<'a>(old: &str, new: &'a str, cursor: Option<usize>, fine: bool) -> Vec<Hunk<'a>> {
+    let Some(mut one) = stretch(old, new, cursor) else { return Vec::new() };
+    if cursor.is_none() {
+        whole_words(old, new, &mut one);
+    }
+    if one.gone.min(one.with.len()) < if fine { 1 } else { 8 } {
         return vec![one];
+    }
+    // word by word, unless it is mostly another text. A word that only starts or ends alike is
+    // another one.
+    let word = |c: &char| c.is_alphanumeric() || *c == '_';
+    let start = one.at - old[..one.at].chars().rev().take_while(word).map(char::len_utf8).sum::<usize>();
+    let tail = &old[one.at + one.gone..];
+    let end = tail.len() - tail.chars().take_while(word).map(char::len_utf8).sum::<usize>();
+    let one = Hunk { at: start, gone: old.len() - end - start, with: &new[start..new.len() - end] };
+    let (wa, wb) = (pieces(&old[one.at..one.at + one.gone]), pieces(one.with));
+    if let Some(all) = differences(&wa, &wb, if fine { 1500 } else { 1000.min((wa.len() + wb.len()) / 4) }) {
+        return cut(one.at, &wa, &wb, one.with, &all);
     }
     // whole lines from here on
     let start = old[..one.at].rfind('\n').map_or(0, |i| i + 1);
@@ -231,8 +298,6 @@ pub fn hunks<'a>(old: &str, new: &'a str, cursor: Option<usize>) -> Vec<Hunk<'a>
     let end = tail.find('\n').map_or(0, |i| tail.len() - i - 1);
     let (was, with) = (&old[start..old.len() - end], &new[start..new.len() - end]);
     let (a, b): (Vec<&str>, Vec<&str>) = (was.split_inclusive('\n').collect(), with.split_inclusive('\n').collect());
-    // where each of them starts
-    let starts = |all: &[&str]| -> Vec<usize> { std::iter::once(0).chain(all.iter().scan(0, |n, t| { *n += t.len(); Some(*n) })).collect() };
     let (sa, sb) = (starts(&a), starts(&b));
     let mut lines = Vec::new();
     for [a0, a1, b0, b1] in differences(&a, &b, 1500).unwrap_or(vec![[0, a.len(), 0, b.len()]]) {
@@ -250,10 +315,7 @@ pub fn hunks<'a>(old: &str, new: &'a str, cursor: Option<usize>) -> Vec<Hunk<'a>
         let (wa, wb) = (pieces(&was[h.at..h.at + h.gone]), pieces(h.with));
         let small = a1 - a0 == b1 - b0 && !wa.is_empty() && !wb.is_empty();
         match small.then(|| differences(&wa, &wb, 200)).flatten() {
-            Some(words) => {
-                let (sa, sb) = (starts(&wa), starts(&wb));
-                out.extend(words.iter().map(|[a0, a1, b0, b1]| Hunk { at: at + sa[*a0], gone: sa[*a1] - sa[*a0], with: &h.with[sb[*b0]..sb[*b1]] }));
-            }
+            Some(words) => out.extend(cut(at, &wa, &wb, h.with, &words)),
             None => out.push(Hunk { at, ..h }),
         }
     }
@@ -276,12 +338,24 @@ pub fn moved(hunks: &[Hunk], at: usize) -> usize {
     (at as isize + by) as usize
 }
 
+// In how many words and signs they are different.
+pub fn distance(a: &str, b: &str) -> usize {
+    // the words as they are, and each space: something put into the middle of a word or of some spaces
+    // would count twice otherwise
+    let split = |t| pieces(t).into_iter().flat_map(|p: &str| p.split_inclusive(' ')).collect::<Vec<_>>();
+    let (a, b) = (split(a), split(b));
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[start..], &b[start..]);
+    let end = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - end], &b[..b.len() - end]);
+    differences(a, b, 1500).map_or(a.len() + b.len(), |all| all.iter().map(|[a0, a1, b0, b1]| a1 - a0 + b1 - b0).sum())
+}
+
 // What two people made of `base`, letter by letter.
 pub fn merged(base: &str, mine: &str, theirs: &str) -> String {
     let make = |client: u64, state: &[u8], text: &str| -> Option<Doc> {
         let mut d = Doc::new(client, state).ok()?;
-        d.change(text, None);
-        Some(d)
+        (d.take_in(text) == Typed::Taken).then_some(d)
     };
     let all = || {
         let first = make(1, EMPTY, base)?.state();
@@ -346,6 +420,8 @@ pub struct Doc {
     shown: String,
     // goes up with every change of the text
     pub version: u64,
+    // how many letters were typed or deleted here
+    pub letters: usize,
 }
 
 impl Drop for Doc {
@@ -382,7 +458,7 @@ impl Doc {
         let mut undo = UndoManager::<()>::new();
         undo.include_origin(ME);
         undo.expand_scope(&doc, &text);
-        let mut d = Doc { broken: false, inner: ManuallyDrop::new(Inner { doc, text, undo, out }), shown: String::new(), version: 0 };
+        let mut d = Doc { broken: false, inner: ManuallyDrop::new(Inner { doc, text, undo, out }), shown: String::new(), version: 0, letters: 0 };
         d.apply(state)?;
         Ok(d)
     }
@@ -434,6 +510,17 @@ impl Doc {
         Typed::Taken
     }
 
+    // Make this of the text, which came from putting two texts together: as few letters as possible
+    // go and come again.
+    pub fn take_in(&mut self, new: &str) -> Typed {
+        if new.len() as u64 > TEXT_SIZE {
+            return Typed::TooLong;
+        }
+        let old = std::mem::take(&mut self.shown);
+        self.replace(&old, new, &pieces_of(&old, new, None, true));
+        Typed::Taken
+    }
+
     fn change(&mut self, new: &str, cursor: Option<usize>) {
         // a server has only \n, and no NUL
         let clean;
@@ -443,10 +530,18 @@ impl Doc {
         } else {
             (new, cursor)
         };
-        let all = hunks(&self.shown, new, cursor);
+        let old = std::mem::take(&mut self.shown);
+        self.replace(&old, new, &hunks(&old, new, cursor));
+    }
+
+    // `all` makes `new` of `old`, which is the text until now.
+    fn replace(&mut self, old: &str, new: &str, all: &[Hunk]) {
+        self.shown = new.into();
         if all.is_empty() {
             return;
         }
+        self.version += 1;
+        self.letters += all.iter().map(|h| h.with.chars().count() + old[h.at..h.at + h.gone].chars().count()).sum::<usize>();
         let i = &self.inner;
         let mut t = i.doc.transact_mut_with(ME);
         // from the end, so that the places before stay right
@@ -458,8 +553,6 @@ impl Doc {
                 i.text.insert(&mut t, h.at as u32, h.with);
             }
         }
-        drop(t);
-        self.show(new.into());
     }
 
     // Take back one's own last change, or make it again. Where that was in the text.
@@ -469,7 +562,10 @@ impl Doc {
             return None;
         }
         let new = self.inner.text.get_string(&self.inner.doc.transact());
-        let at = stretch(&self.shown, &new, None).map(|h| h.at + h.with.len());
+        let mut h = stretch(&self.shown, &new, None);
+        h.iter_mut().for_each(|h| whole_words(&self.shown, &new, h));
+        self.letters += h.as_ref().map_or(0, |h| h.with.chars().count() + self.shown[h.at..h.at + h.gone].chars().count());
+        let at = h.map(|h| h.at + h.with.len());
         self.show(new);
         at
     }
@@ -482,10 +578,6 @@ impl Doc {
     // The updates of what was changed here since the last time.
     pub fn take_out(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.inner.out.lock().unwrap())
-    }
-
-    pub fn has_out(&self) -> bool {
-        !self.inner.out.lock().unwrap().is_empty()
     }
 
     // All of it, as an update.
@@ -540,11 +632,21 @@ impl Doc {
 }
 
 // Several updates that follow each other, as one.
-pub fn joined(updates: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+pub fn joined(updates: &[&[u8]]) -> Result<Vec<u8>, String> {
     match updates {
-        [one] => Ok(one.clone()),
+        [one] => Ok(one.to_vec()),
         all => yrs::merge_updates_v1(all).map_err(|e| e.to_string()),
     }
+}
+
+// Does somebody with this vector have what `client` typed in this update? Then they have all of it,
+// and all from before. Of one that only deletes nobody can tell: no.
+pub fn is_in(update: &[u8], vector: &[u8], client: u64) -> bool {
+    let (Ok(u), Ok(v)) = (Update::decode_v1(update), StateVector::decode_v1(vector)) else { return false };
+    let client = ClientID::new(client);
+    // not `state_vector`: that knows only updates which start with the client's first letter
+    let end = u.insertions(true).get(&client).and_then(|r| r.clock_end());
+    end.is_some_and(|e| e <= v.get(&client))
 }
 
 #[cfg(test)]
@@ -601,7 +703,7 @@ pub mod tests {
         let old: String = (0..50).map(|i| format!("line {i}\n")).collect();
         let new = old.replace("line 5\n", "").replace("line 40\n", "line 40\nnew one\n");
         let all = hunks(&old, &new, None);
-        assert_eq!(all.iter().map(|h| (h.gone, h.with)).collect::<Vec<_>>(), [(7, ""), (0, "new one\n")]);
+        assert_eq!(all.iter().map(|h| (h.gone, h.with.len())).collect::<Vec<_>>(), [(7, 0), (0, 8)]);
         // whatever it is, it gives the new text
         let mut r = StdRng::seed_from_u64(1);
         for _ in 0..3000 {
@@ -730,5 +832,20 @@ pub mod tests {
         // much from little
         assert!(check(&[255, 255, 255, 15, 1]).is_err());
         assert!(Doc::new(1, &s).unwrap().since(&[255, 255, 255, 15, 1]).is_err());
+    }
+
+    #[test]
+    fn what_arrived_is_told_from_the_rest() {
+        let mut d = Doc::new(7, &first("abc")).unwrap();
+        d.typed("abc one", None);
+        let one = d.take_out();
+        let after_one = d.vector();
+        d.typed("abc two", None);
+        let two = d.take_out();
+        d.typed("abc", None);
+        let less = d.take_out();
+        assert!(one.iter().all(|u| is_in(u, &after_one, 7)) && !two.iter().any(|u| is_in(u, &after_one, 7)));
+        // also when it does not start with the first letter, and when it deletes something too
+        assert!(two.iter().all(|u| is_in(u, &d.vector(), 7)) && !less.iter().any(|u| is_in(u, &d.vector(), 7)));
     }
 }

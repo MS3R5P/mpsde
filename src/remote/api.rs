@@ -51,7 +51,7 @@ impl fmt::Display for Sha {
 }
 
 // An id of the server. It goes into addresses, so it is nothing but digits and dashes.
-#[derive(Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[serde(try_from = "String")]
 pub struct Uuid(Arc<str>);
 
@@ -61,6 +61,21 @@ impl TryFrom<String> for Uuid {
     fn try_from(s: String) -> Result<Uuid, String> {
         let ok = s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { matches!(b, b'0'..=b'9' | b'a'..=b'f') });
         if ok { Ok(Uuid(s.into())) } else { Err("an id is wrong".into()) }
+    }
+}
+
+impl Uuid {
+    // Made up here, for a window or a text on its way.
+    pub fn random() -> Uuid {
+        let mut b: [u8; 16] = rand::random();
+        (b[6], b[8]) = (b[6] & 15 | 64, b[8] & 63 | 128);
+        let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+        Uuid(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]).into())
+    }
+
+    pub fn bytes(&self) -> [u8; 16] {
+        let hex = self.0.replace('-', "");
+        std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0))
     }
 }
 

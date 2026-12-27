@@ -5,6 +5,9 @@ pub mod client;
 pub mod doc;
 #[cfg(test)]
 pub mod fake;
+#[cfg(test)]
+pub mod host;
+pub mod live;
 pub mod look;
 pub mod names;
 pub mod servers;
