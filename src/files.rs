@@ -38,7 +38,7 @@ pub fn scan(root: &Path) -> Dir {
     scan_in(&Workspace::default(), root, false)
 }
 
-fn name_of(p: &Path) -> String {
+pub fn name_of(p: &Path) -> String {
     p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
 }
 

@@ -41,6 +41,8 @@ pub enum Trouble {
     Refused(Box<Refusal>),
     // What came is not what API.md says.
     Answer(String),
+    // Something on this PC, before the server was asked.
+    Here(String),
     // The project was closed meanwhile.
     Stopped,
 }
@@ -94,6 +96,7 @@ impl fmt::Display for Trouble {
                 }
             }
             Trouble::Answer(e) => write!(f, "The server's answer cannot be used: {e}"),
+            Trouble::Here(e) => f.write_str(e),
             Trouble::Stopped => f.write_str("Stopped"),
         }
     }
