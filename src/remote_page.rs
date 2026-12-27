@@ -7,13 +7,13 @@ use crate::egui::{self, Frame, Margin, RichText, Ui, vec2};
 use crate::gui::{Gui, start_note, start_row};
 use crate::icons::Icon;
 use crate::remote::api::{Me, Project, Role};
-use crate::lock_page::{Asked, Carry};
+use crate::lock_page::Carry;
 use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
 use crate::remote::look::Job;
 use crate::remote::names::is_invisible;
 use crate::remote::servers::{Commands, Fingerprint, Server};
-use crate::remote::session::Session;
+use crate::remote::session::{Asked, Session, approvals};
 use crate::remote::store::{Goal, Opened, Remote};
 use crate::remote::upload::{self, Plan};
 use crate::remote::work::Work;
@@ -337,15 +337,14 @@ impl Gui {
     // The commands of a remote project run on this PC, so the user sees them first.
     fn commands_window(&mut self, ui: &mut Ui) {
         let Some(app) = &mut self.app else { return };
-        let Some(Asked { commands, before, place, author }) = app.commands_asked() else { return };
-        let author = author.map(|(branch, who)| format!(" The branch {branch} was written by {who}: it is their code that runs then. A yes counts for this branch only.")).unwrap_or_default();
+        let Some(Asked { commands, before, place, about }) = app.commands_asked() else { return };
         let c = theme::c();
         let (mut yes, mut no) = (false, false);
         window(ui, "commands", |ui| {
             let title = if before.is_some() { "The project's commands have changed" } else { "Run this project's commands?" };
             ui.label(RichText::new(title).font(theme::semibold(15.0)));
             ui.add_space(10.0);
-            let text = format!("They come from {place} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.{author}");
+            let text = format!("They come from {place} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.{about}");
             ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap());
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 let old = before.unwrap_or_default();
@@ -383,8 +382,8 @@ impl Gui {
     pub fn let_run(&mut self, commands: Commands) {
         let Some(app) = &mut self.app else { return };
         if let Some(h) = &app.locked {
-            let (server, id) = (h.server.clone(), h.approval().to_string());
-            let kept = self.servers.keep(&server, |s| drop(s.approved.insert(id, commands)));
+            let (server, ids) = (h.server.clone(), approvals(&h.note.project.id, &h.note.coders));
+            let kept = self.servers.keep(&server, |s| s.approved.extend(ids.into_iter().map(|k| (k, commands.clone()))));
             app.commands_seen(kept.as_ref().ok().cloned());
             if let Err(e) = kept {
                 app.status = e;
@@ -392,12 +391,13 @@ impl Gui {
             return;
         }
         let Some(r) = &app.remote else { return };
-        let id = r.store.goal.approval();
+        let Some((_, coders)) = &r.ask else { return };
+        let ids = approvals(&r.store.goal.project.id, coders);
         // those for branches that are gone are of no use any more
         let (others, there) = (format!("{} ", r.store.goal.project.id), r.branches.iter().map(|b| b.id.to_string()).collect::<Vec<_>>());
         match self.servers.keep(&r.server, |s| {
             s.approved.retain(|k, _| there.is_empty() || k.strip_prefix(&others).is_none_or(|k| there.iter().any(|b| k.starts_with(b))));
-            s.approved.insert(id, commands);
+            s.approved.extend(ids.into_iter().map(|k| (k, commands.clone())));
         }) {
             Ok(s) => app.commands_seen(Some(s)),
             Err(e) => {

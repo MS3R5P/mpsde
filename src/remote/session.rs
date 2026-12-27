@@ -6,6 +6,7 @@ use crate::app::{App, BottomTab, Chain, Message, Where};
 use crate::egui;
 use crate::files::{self, name_of};
 use crate::project::{Config, Paths, ProjectFile};
+use crate::remote::api::{Person, Project, Uuid};
 use crate::remote::branches::{Branch, Pull};
 use crate::remote::client::Trouble;
 use crate::remote::names;
@@ -14,10 +15,21 @@ use crate::remote::store::{Event, Goal, Remote, Tree};
 use crate::remote::typing::{Later, Typing};
 use crate::remote::work::Work;
 use crate::workspace::Workspace;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+// The question before the first build.
+pub struct Asked {
+    pub commands: Commands,
+    // what was allowed until now
+    pub before: Option<Commands>,
+    pub place: String,
+    // whose code it is, when it is somebody else's
+    pub about: String,
+}
 
 pub struct Session {
     pub store: Arc<Remote>,
@@ -36,7 +48,7 @@ pub struct Session {
     software: bool,
     ready: Option<Ready>,
     // what the window has to ask about before the build goes on
-    pub ask: Option<Commands>,
+    pub ask: Option<(Commands, Vec<Coder>)>,
     // the state that is being built
     building: Option<Arc<Tree>>,
     saving: Option<Receiver<Result<(), Trouble>>>,
@@ -111,14 +123,69 @@ pub fn config(server: &Server, slug: &str, path: &Path, text: &str) -> Result<Co
     Ok(Config::resolve(file, path))
 }
 
-impl Goal {
-    // What a yes to the project's commands counts for. In main and in one's own branches it is the
-    // project; in somebody else's branch it is that branch and its author, whose code runs then.
-    pub fn approval(&self) -> String {
-        match self.branch.created_by.as_ref().filter(|p| p.username != self.me) {
-            Some(p) => format!("{} {} {}", self.project.id, self.branch.id, p.username),
-            None => self.project.id.to_string(),
+// Somebody else whose code runs when a branch is built.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Coder {
+    pub branch: Uuid,
+    pub name: String,
+    pub person: Person,
+}
+
+// Those of a branch. `people`: who has changed it. In main nobody is asked about.
+pub fn coders(branch: &Branch, me: &str, people: &[Person]) -> Vec<Coder> {
+    let mut out: Vec<Coder> = Vec::new();
+    for p in branch.created_by.iter().chain(people).filter(|p| !branch.main && p.username != me) {
+        if !out.iter().any(|c| c.person.username == p.username) {
+            out.push(Coder { branch: branch.id.clone(), name: branch.name.clone(), person: p.clone() });
         }
+    }
+    out
+}
+
+impl Coder {
+    fn approval(&self, project: &Uuid) -> String {
+        format!("{project} {} {}", self.branch, self.person.username)
+    }
+}
+
+// What a yes to the project's commands counts for: the project, and where others have changed a
+// branch, each of them in this branch. So somebody new in it is a new question.
+pub fn approvals(project: &Uuid, coders: &[Coder]) -> Vec<String> {
+    if coders.is_empty() { vec![project.to_string()] } else { coders.iter().map(|c| c.approval(project)).collect() }
+}
+
+// The user has seen these on this PC, and let them run with the code of these people.
+pub fn approved(server: &Server, project: &Uuid, coders: &[Coder], c: &Commands) -> bool {
+    approvals(project, coders).iter().all(|k| server.approved.get(k) == Some(c))
+}
+
+impl Asked {
+    pub fn new(server: &Server, project: &Project, commands: Commands, coders: &[Coder]) -> Asked {
+        let old = |k: &String| server.approved.get(k);
+        let before = approvals(&project.id, coders).iter().filter_map(old).find(|b| **b != commands).cloned();
+        let known = |c: &&Coder| old(&c.approval(&project.id)).is_some();
+        let mut about = String::new();
+        let mut branches: Vec<&Coder> = Vec::new();
+        for c in coders {
+            if !branches.iter().any(|b| b.branch == c.branch) {
+                branches.push(c);
+            }
+        }
+        for b in branches {
+            let all: Vec<&Coder> = coders.iter().filter(|c| c.branch == b.branch).collect();
+            // when the commands are the old ones, only the new people are a question
+            let new: Vec<&str> = all.iter().filter(|c| before.is_some() || !known(c)).map(|c| c.person.display_name.as_str()).collect();
+            let list = match &new[..] {
+                [] => continue,
+                [one] => one.to_string(),
+                [most @ .., last] => format!("{} and {last}", most.join(", ")),
+            };
+            about += &if new.len() < all.len() { format!(" The branch {} was changed by {list} since you let it run.", b.name) } else { format!(" The branch {} was written by {list}.", b.name) };
+        }
+        if !about.is_empty() {
+            about += " It is their code that runs then. A yes counts for this branch and these people only: MPSDE asks again when somebody else has changed it.";
+        }
+        Asked { commands, before, place: format!("{} on {}", project.name, server.address), about }
     }
 }
 
@@ -136,9 +203,9 @@ impl Session {
         Ok(cfg)
     }
 
-    // The user has seen these on this PC, and let them run.
-    fn approved(&self, c: &Commands) -> bool {
-        self.server.approved.get(&self.store.goal.approval()) == Some(c)
+    // Whose code this state of the branch has.
+    fn coders(&self, t: &Tree) -> Vec<Coder> {
+        coders(&self.store.branch(), &self.store.goal.me, &t.people)
     }
 
     pub fn is_saving(&self) -> bool {
@@ -404,10 +471,12 @@ impl App {
             let why = self.cfg.no_build().unwrap_or_else(|| "there is no build command".into());
             return self.not_ready(why);
         }
-        if then == Then::Build && !r.approved(&commands) {
-            if r.ask.as_ref() != Some(&commands) {
-                r.ask = Some(commands);
-                self.build.lines.lock().unwrap().push("The project's commands are new here: MPSDE asks before it runs them".into());
+        let coders = r.coders(&tree);
+        if then == Then::Build && !approved(&r.server, &r.store.goal.project.id, &coders, &commands) {
+            let ask = Some((commands, coders));
+            if r.ask != ask {
+                r.ask = ask;
+                self.build.lines.lock().unwrap().push("The project's commands, or the people who changed this branch, are new here: MPSDE asks before it runs them".into());
             }
             return self.wait(clean, then, Step::Ask(tree));
         }

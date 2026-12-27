@@ -11,6 +11,7 @@ use crate::remote::api::{BRANCH_FILES, Content, FILE_SIZE, Manifest, Place, Proj
 use crate::remote::branches::{Branch, Conflict, Kind, Lock, Publish};
 use crate::remote::client::{Client, Trouble};
 use crate::remote::servers::{Address, Commands, Server};
+use crate::remote::session::Coder;
 use crate::remote::store::Goal;
 use crate::remote::work::Work;
 use crate::remote::{names, session, upload};
@@ -77,10 +78,8 @@ pub struct Note {
     pub project: Project,
     pub me: String,
     pub lock: Lock,
-    // what a yes to its commands counts for (session.rs)
-    approval: String,
-    // whose code that is, when it is somebody else's
-    pub author: Option<String>,
+    // the others whose code is in it
+    pub coders: Vec<Coder>,
     // the name of the folder in /tmp/mpsde-<uid>
     folder: String,
     // the branch's files when it was locked
@@ -514,14 +513,23 @@ impl Held {
             }
             let theirs = conflicts.iter().flat_map(Open::contents).cloned().collect::<Vec<_>>();
             let contents = fetch(client, &at.project, now.values().map(|f| f.sha.clone()).chain(theirs).collect::<BTreeSet<_>>().into_iter(), known, say)?;
-            // the code that is built then is also the one of the branch that is merged
-            let of = merge.map_or_else(|| goal.clone(), |(_, b)| Goal { branch: b.clone(), ..goal.clone() });
+            // the code that is built then is also the one of the branch that is merged. Asked for after
+            // the lock is made, so nobody whose code is in it is missing
+            let mut coders = Vec::new();
+            for b in [Some(&goal.branch), merge.map(|m| m.1)].into_iter().flatten().filter(|b| !b.main) {
+                let people = match client.snapshot(&Place { project: at.project.clone(), branch: b.id.clone() }) {
+                    Ok(s) => s.people,
+                    // deleted a moment ago: its author is known
+                    Err(e) if e.code() == "not_found" => Vec::new(),
+                    Err(e) => return Err(e),
+                };
+                coders.extend(session::coders(b, &goal.me, &people));
+            }
             let note = Note {
                 address: goal.server.address.clone(),
                 project: goal.project.clone(),
                 me: goal.me.clone(),
-                approval: of.approval(),
-                author: of.branch.created_by.as_ref().filter(|p| p.username != goal.me).map(|p| p.display_name.clone()),
+                coders,
                 folder: format!("{}-{}-lock-{}", goal.server.address.host, goal.project.slug, &id.to_string()[..8]),
                 lock: l.lock.clone(),
                 base,
@@ -623,11 +631,7 @@ impl Held {
     }
 
     pub fn approved(&self, c: &Commands) -> bool {
-        self.server.approved.get(&self.note.approval) == Some(c)
-    }
-
-    pub fn approval(&self) -> &str {
-        &self.note.approval
+        session::approved(&self.server, &self.note.project.id, &self.note.coders, c)
     }
 
     pub fn no_settings(&self) -> Option<&'static str> {

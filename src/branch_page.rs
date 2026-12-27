@@ -461,6 +461,54 @@ pub mod tests {
     }
 
     #[test]
+    fn somebody_new_in_a_branch_is_asked_about_and_nobody_in_main() {
+        let t = Team::new("maintainer", &FILES);
+        let (hers, own) = {
+            let mut s = t.state();
+            (s.publish_as("eva", &[("main.c", "evas\n")]), s.publish_as("bob", &[("main.c", "own\n")]))
+        };
+        let wrote = |id: u32, who: &str| assert!(t.state().with(id, |s| s.host.wrote.insert(who.into())).unwrap());
+        let mut w = Window::person("twig-people", &t, "bob");
+        w.build_with_a_yes();
+        wrote(MAIN, "cora");
+        w.app().start_build();
+        assert!(w.built(), "main is everybody's");
+        w.go(hers);
+        w.app().start_build();
+        w.wait_for("written by eva K.");
+        click(&mut w.g, "Let them run");
+        assert!(w.built());
+        // while it is open: only the new ones are named, and a no is no yes
+        wrote(hers, "cora");
+        wrote(hers, "dan");
+        for answer in ["Cancel", "Let them run"] {
+            w.app().start_build();
+            w.wait_for("was changed by cora K. and dan K. since you let it run");
+            assert!(w.turn().iter().any(|s| s == "Run this project's commands?"));
+            click(&mut w.g, answer);
+            assert_eq!(w.built(), answer == "Let them run");
+        }
+        w.app().start_build();
+        assert!(w.built(), "asked once");
+        // one's own is asked about once others have changed it, also in a locked copy
+        w.go(own);
+        w.app().start_build();
+        assert!(w.built());
+        wrote(own, "eva");
+        w.lock();
+        w.app().start_build();
+        w.wait_for("written by eva K.");
+        click(&mut w.g, "Let them run");
+        assert!(w.built());
+        click(&mut w.g, "Unlock…");
+        w.wait_for("no file is changed");
+        click(&mut w.g, "Delete branch");
+        w.until("live", |g| g.opening.is_none() && g.app.as_ref().is_some_and(|a| a.remote.as_ref().is_some_and(|r| !r.branches.is_empty())));
+        w.app().start_build();
+        assert!(w.built(), "the yes counts for the branch too");
+    }
+
+    #[test]
     fn text_for_a_branch_that_was_deleted_is_offered_in_main() {
         let t = Team::new("contributor", &FILES);
         let one = t.state().publish_as("eva", &[("main.c", "evas\n")]);

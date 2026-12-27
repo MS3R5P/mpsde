@@ -12,8 +12,8 @@ use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
 use crate::remote::lock::{self, Changes, Found, Held, Look, Note, Sent, without_paths};
 use crate::remote::names;
-use crate::remote::servers::{Commands, Server};
-use crate::remote::session;
+use crate::remote::servers::Server;
+use crate::remote::session::{self, Asked};
 use crate::remote::store::Goal;
 use crate::merge_page::admins_only;
 use crate::remote_page::window;
@@ -32,15 +32,6 @@ const LOOK: Duration = Duration::from_secs(2);
 pub struct Shown {
     at: Option<Instant>,
     pub list: Vec<Found>,
-}
-
-pub struct Asked {
-    pub commands: Commands,
-    // what was allowed until now
-    pub before: Option<Commands>,
-    pub place: String,
-    // the branch and its author, when it is somebody else's code
-    pub author: Option<(String, String)>,
 }
 
 // The question that unlocks.
@@ -97,13 +88,11 @@ impl App {
     // The commands of the project that the user has to see first.
     pub fn commands_asked(&self) -> Option<Asked> {
         if let Some(h) = &self.locked {
-            let place = format!("{} on {}", h.note.project.name, h.server.address);
-            let of = h.note.merges.as_ref().unwrap_or(&h.note.lock.branch);
-            return Some(Asked { commands: h.ask.clone()?.0, before: h.server.approved.get(h.approval()).cloned(), place, author: h.note.author.clone().map(|a| (of.clone(), a)) });
+            return Some(Asked::new(&h.server, &h.note.project, h.ask.clone()?.0, &h.note.coders));
         }
         let r = self.remote.as_ref()?;
-        let author = r.store.goal.branch.created_by.as_ref().filter(|p| p.username != r.store.goal.me).map(|p| (r.store.branch().name, p.display_name.clone()));
-        Some(Asked { commands: r.ask.clone()?, before: r.server.approved.get(&r.store.goal.approval()).cloned(), place: format!("{} on {}", r.store.name(), r.server.address), author })
+        let (commands, coders) = r.ask.clone()?;
+        Some(Asked::new(&r.server, &r.goal_now().project, commands, &coders))
     }
 
     // True: the build waits for the person's answer.

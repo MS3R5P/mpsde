@@ -6,7 +6,7 @@
 // and said. `confirmed` is what the server has, `shown` is that with the changes on their way.
 
 use crate::egui;
-use crate::remote::api::{Content, FileEntry, FileKind, Place, Project, Role, Sha, Snapshot, Uuid};
+use crate::remote::api::{Content, FileEntry, FileKind, Person, Place, Project, Role, Sha, Snapshot, Uuid};
 use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
 use crate::remote::live::{Change, LiveFile};
@@ -38,13 +38,15 @@ pub struct Tree {
     pub files: BTreeMap<String, File>,
     // the empty ones
     pub folders: BTreeSet<String>,
+    // everybody who had changed the branch by then, as the server says
+    pub people: Vec<Person>,
     // each folder with what is in it; "" is the project's own
     inside: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Tree {
     fn new(files: BTreeMap<String, File>, folders: BTreeSet<String>) -> Tree {
-        let mut t = Tree { files, folders, inside: BTreeMap::from([(String::new(), BTreeSet::new())]) };
+        let mut t = Tree { files, folders, people: Vec::new(), inside: BTreeMap::from([(String::new(), BTreeSet::new())]) };
         for p in t.files.keys().chain(&t.folders) {
             let mut p = p.as_str();
             while !p.is_empty() {
@@ -122,7 +124,7 @@ impl Tree {
         for (p, folder) in files.keys().map(|p| (p, false)).chain(folders.iter().map(|p| (p, true))) {
             c.add(p, folder)?;
         }
-        Ok(Tree::new(files, folders))
+        Ok(Tree { people: self.people.clone(), ..Tree::new(files, folders) })
     }
 
     // Is this already so? For a change whose answer never came.
@@ -638,7 +640,7 @@ fn tree_of(s: Snapshot, contents: &HashMap<Sha, Content>, known: &Tree) -> Resul
         let f = file_of(&e, content.clone(), known.files.get(&e.path), now);
         files.insert(e.path, f);
     }
-    Ok(Tree::new(files, s.folders.into_iter().collect()))
+    Ok(Tree { people: s.people, ..Tree::new(files, s.folders.into_iter().collect()) })
 }
 
 // The time stays as long as the content does: else every reading would look like a change.
