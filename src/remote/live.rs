@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
-// typing is collected this long
+// edits of one text are this far apart: the first key goes at once, what follows is collected
 const COLLECT: Duration = Duration::from_millis(50);
 const CURSOR: Duration = Duration::from_millis(60);
 // for an answer to hello, join and text.open
@@ -154,7 +154,6 @@ struct Unsent {
     // how many of those may have arrived all the same: one of these numbers
     perhaps: Vec<usize>,
     letters: usize,
-    since: Option<Instant>,
 }
 
 impl Unsent {
@@ -219,8 +218,9 @@ pub struct Text {
     pub epoch: Option<u32>,
     channel: Channel,
     opened: Option<Opened>,
-    // the number of the last EDIT in this channel
+    // the number of the last EDIT in this channel, and when any was sent
     n: u32,
+    sent: Option<Instant>,
     unsent: Unsent,
     carries: Vec<Carry>,
     write: bool,
@@ -240,7 +240,7 @@ pub struct Text {
 
 impl Text {
     fn new(path: &str) -> Text {
-        Text { path: path.into(), doc: None, epoch: None, channel: Channel::Closed, opened: None, n: 0, unsent: Unsent::default(), carries: Vec::new(), write: false, cursors: BTreeMap::new(), mine: None, told: true, told_at: None, wanted: true, wrong: None, again: 0 }
+        Text { path: path.into(), doc: None, epoch: None, channel: Channel::Closed, opened: None, n: 0, sent: None, unsent: Unsent::default(), carries: Vec::new(), write: false, cursors: BTreeMap::new(), mine: None, told: true, told_at: None, wanted: true, wrong: None, again: 0 }
     }
 
     pub fn has_unsent(&self) -> bool {
@@ -397,8 +397,8 @@ impl Live {
     }
 
     // The editor has this text now. `step`: a command did it, which is undone on its own.
-    pub fn typed(&mut self, file: &Uuid, new: &str, cursor: Option<usize>, step: bool, now: Instant) -> Typed {
-        self.change(file, now, |d| {
+    pub fn typed(&mut self, file: &Uuid, new: &str, cursor: Option<usize>, step: bool) -> Typed {
+        self.change(file, |d| {
             if step {
                 d.step();
             }
@@ -412,10 +412,10 @@ impl Live {
     }
 
     // Put in what did not get to the server. False: the text is not here, or too long then.
-    pub fn put_in(&mut self, file: &Uuid, o: &Offer, now: Instant) -> bool {
+    pub fn put_in(&mut self, file: &Uuid, o: &Offer) -> bool {
         let Some(t) = self.texts.get(file) else { return false };
         let Some(new) = t.doc.as_ref().map(|d| o.onto(d.text())) else { return false };
-        let done = self.change(file, now, |d| {
+        let done = self.change(file, |d| {
             d.step();
             let r = d.take_in(&new);
             d.step();
@@ -425,11 +425,11 @@ impl Live {
     }
 
     // Where that was.
-    pub fn undo(&mut self, file: &Uuid, redo: bool, now: Instant) -> Option<usize> {
-        self.change(file, now, |d| d.undo(redo)).flatten()
+    pub fn undo(&mut self, file: &Uuid, redo: bool) -> Option<usize> {
+        self.change(file, |d| d.undo(redo)).flatten()
     }
 
-    fn change<R>(&mut self, file: &Uuid, now: Instant, f: impl FnOnce(&mut Doc) -> R) -> Option<R> {
+    fn change<R>(&mut self, file: &Uuid, f: impl FnOnce(&mut Doc) -> R) -> Option<R> {
         let t = self.texts.get_mut(file)?;
         let d = t.doc.as_mut()?;
         let first = !t.unsent.any();
@@ -442,7 +442,6 @@ impl Live {
         for u in d.take_out() {
             self.mark += 1;
             t.unsent.waiting.push((self.mark, u));
-            t.unsent.since.get_or_insert(now);
         }
         if !t.unsent.any() {
             t.unsent = Unsent::default();
@@ -521,14 +520,14 @@ impl Live {
             }
             return None;
         }
-        if let Some(due) = t.unsent.since.filter(|_| !t.unsent.waiting.is_empty()).map(|s| s + COLLECT) {
-            if now < due {
+        if !t.unsent.waiting.is_empty() {
+            if let Some(due) = t.sent.map(|s| s + COLLECT).filter(|d| now < *d) {
                 return Some(due);
             }
             let all: Vec<&[u8]> = t.unsent.waiting.iter().map(|w| w.1.as_slice()).collect();
             match doc::joined(&all) {
                 Ok(u) if u.len() <= EDIT_SIZE => {
-                    t.unsent.since = None;
+                    t.sent = Some(now);
                     t.n += 1;
                     let n = t.n;
                     t.unsent.flying.push_back((n, std::mem::take(&mut t.unsent.waiting)));
@@ -969,7 +968,6 @@ impl Live {
                 let open = stored.split_off(stored.iter().rposition(|w| doc::is_in(&w.1, &o.vector, client)).map_or(0, |i| i + 1));
                 t.unsent.log.extend(stored.into_iter().map(|w| w.1));
                 t.unsent.log.push(state.to_vec());
-                t.unsent.since = None;
                 t.unsent.perhaps.clear();
                 t.unsent.flying.push_back((1, open));
                 t.n = 1;
@@ -1148,8 +1146,7 @@ mod tests {
         fn types(&mut self, i: usize, file: u32, at: usize, what: &str) {
             let t = self.text(i, file);
             let new = format!("{}{what}{}", &t[..at], &t[at..]);
-            let now = self.now;
-            assert_eq!(self.all[i].live.typed(&id(file), &new, Some(at + what.len()), false, now), Typed::Taken);
+            assert_eq!(self.all[i].live.typed(&id(file), &new, Some(at + what.len()), false), Typed::Taken);
         }
 
         fn same(&self, file: u32, what: &str) {
@@ -1174,10 +1171,9 @@ mod tests {
                     0..60 => {
                         let old = w.text(i, f).to_string();
                         let (new, c) = edit(&old, &mut w.r);
-                        let now = w.now;
-                        w.all[i].live.typed(&id(f), &new, Some(c), false, now);
+                        w.all[i].live.typed(&id(f), &new, Some(c), false);
                     }
-                    60..66 => drop(w.all[i].live.undo(&id(f), w.r.random_bool(0.4), w.now)),
+                    60..66 => drop(w.all[i].live.undo(&id(f), w.r.random_bool(0.4))),
                     66..70 if !w.all[i].cut => {
                         w.cut(i);
                         cuts += 1;
@@ -1258,8 +1254,7 @@ mod tests {
             // what was refused is put in again by the person
             for i in 0..n {
                 for o in std::mem::take(&mut w.all[i].offers) {
-                    let now = w.now;
-                    assert!(w.all[i].live.put_in(&id(1), &o, now));
+                    assert!(w.all[i].live.put_in(&id(1), &o));
                     w.settle();
                 }
             }
@@ -1342,7 +1337,7 @@ mod tests {
             let o: Offer = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
             w.types(1, 1, w.text(1, 1).len(), "// more\n");
             w.settle();
-            assert!(w.all[0].live.put_in(&id(1), &o, w.now));
+            assert!(w.all[0].live.put_in(&id(1), &o));
             w.settle();
             assert_eq!(w.host.text(1), format!("// refused\n// kept\n{MAIN}// more\n"));
         }
@@ -1422,18 +1417,18 @@ mod tests {
         w.run(1000);
         w.types(1, 1, 0, "// theirs\n");
         w.settle();
-        assert_eq!(w.all[0].live.undo(&id(1), false, w.now), Some(10));
+        assert_eq!(w.all[0].live.undo(&id(1), false), Some(10));
         w.settle();
         w.same(1, "undone");
         assert_eq!(w.host.text(1), format!("// theirs\n{MAIN}"));
-        w.all[0].live.undo(&id(1), true, w.now);
+        w.all[0].live.undo(&id(1), true);
         w.settle();
         assert!(w.host.text(1).contains("// mine\n"));
         // the others' typing cannot be taken back
         let mut w = world(2);
         w.types(1, 1, 0, "// theirs\n");
         w.settle();
-        w.all[0].live.undo(&id(1), false, w.now);
+        w.all[0].live.undo(&id(1), false);
         w.settle();
         assert!(w.host.text(1).starts_with("// theirs"));
     }

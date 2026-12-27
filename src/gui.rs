@@ -28,6 +28,10 @@ pub struct Gui {
     pub opening: Option<Opening>,
     // where the folders for building remote projects are
     pub build_in: PathBuf,
+    // the copies of what was typed and a server does not have yet. None: nowhere
+    pub keep_in: Option<PathBuf>,
+    // waiting for the server to have what was typed, before this is done
+    pub leaving: Option<Leaving>,
     pub app: Option<App>,
     pub page: Page,
     pub menu: Option<crate::palette::Menu>,
@@ -41,6 +45,24 @@ pub struct Gui {
     // tool calls from AI sessions (`mpsde mcp`)
     bridge: Option<crate::mcp::Bridge>,
 }
+
+// What ends the project that is open.
+#[derive(Clone)]
+pub enum Leave {
+    Quit,
+    Close,
+    Open(PathBuf),
+}
+
+pub struct Leaving {
+    pub to: Leave,
+    since: Instant,
+    // the person said that it is to be done all the same
+    pub now: bool,
+}
+
+// So long without a word: usually the server has everything by then.
+const GRACE: Duration = Duration::from_millis(1500);
 
 // the dialogs' ids
 fn open_id() -> egui::Id {
@@ -56,7 +78,7 @@ impl Gui {
         // a slow disk does not hold up the window
         std::thread::spawn(crate::remote::work::delete_left_over);
         let bridge = crate::mcp::listen(ctx.clone()).map_err(|e| eprintln!("MCP socket: {e}")).ok();
-        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, opening: None, build_in: "/tmp".into(), app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
+        let mut g = Gui { ctx, settings: Settings::load(), servers: Servers::load(), looks: Looks::new(true), certificate: None, opening: None, build_in: "/tmp".into(), keep_in: crate::settings::config_dir().map(|d| d.join("unsaved")), leaving: None, app: None, page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge };
         theme::apply(&g.ctx, g.settings.appearance);
         theme::sync(&g.ctx);
         g.shortcuts_changed();
@@ -134,6 +156,9 @@ impl Gui {
                 return;
             }
         };
+        if !self.may_leave(Leave::Open(path.to_path_buf())) {
+            return;
+        }
         self.leave_project();
         let path = cfg.path.clone();
         let mut app = App::new(cfg, self.ctx.clone());
@@ -143,9 +168,97 @@ impl Gui {
         self.set_title();
     }
 
+    // May the project be closed now? If the server does not have all that was typed it is done a
+    // moment later, or the person is asked.
+    pub fn may_leave(&mut self, to: Leave) -> bool {
+        if self.leaving.as_ref().is_some_and(|l| l.now) {
+            return true;
+        }
+        let since = self.leaving.take().map_or_else(Instant::now, |l| l.since);
+        if !self.app.as_mut().is_some_and(|a| a.has_unsent()) {
+            return true;
+        }
+        self.leaving = Some(Leaving { to, since, now: false });
+        false
+    }
+
+    fn leave(&mut self, to: Leave) {
+        match to {
+            Leave::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Leave::Close => {
+                if let Some(app) = &mut self.app {
+                    app.request = Some(Request::Close);
+                }
+            }
+            Leave::Open(p) => self.open_project(&p),
+        }
+        self.ctx.request_repaint();
+    }
+
+    pub fn leaving_window(&mut self, ui: &mut Ui) {
+        let Some(l) = &self.leaving else { return };
+        if l.now {
+            return;
+        }
+        let (to, late) = (l.to.clone(), l.since.elapsed() > GRACE);
+        let sent = !self.app.as_mut().is_some_and(|a| a.has_unsent());
+        let Some(app) = self.app.as_ref().filter(|_| !sent) else {
+            self.leaving = None;
+            return self.leave(to);
+        };
+        if !late {
+            return ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        let (texts, letters) = app.remote.as_ref().map_or((0, 0), |r| r.typing.live.unsent());
+        let what = if letters == 1 { "1 letter".into() } else if letters > 0 { format!("{letters} letters") } else { "Changes".to_string() };
+        let kept = app.remote.as_ref().is_some_and(|r| r.typing.keep.is_some());
+        let (mut yes, mut no) = (false, false);
+        crate::remote_page::window(ui, "leaving", |ui| {
+            ui.label(RichText::new("Not everything you typed is on the server").font(theme::semibold(15.0)));
+            ui.add_space(10.0);
+            let after = if kept { "It is kept on this PC, and offered to you when you open this project again." } else { "It would be lost." };
+            let text = format!("{what} in {texts} file{} did not get there yet. {after}", if texts == 1 { "" } else { "s" });
+            ui.add(egui::Label::new(RichText::new(text).color(theme::c().tx2)).wrap());
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                no = Btn::new("Stay").ink().show(ui).clicked();
+                yes = Btn::new(if matches!(to, Leave::Quit) { "Quit all the same" } else { "Close all the same" }).line().show(ui).clicked();
+            });
+        });
+        if no || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.leaving = None;
+        } else if yes {
+            if let Some(l) = &mut self.leaving {
+                l.now = true;
+            }
+            self.leave(to);
+        }
+    }
+
+    // The window is to be closed, or MPSDE quit from the Dock or with Cmd+Q.
+    fn watch_closing(&mut self, ui: &Ui) {
+        let window = ui.input(|i| i.viewport().close_requested());
+        #[cfg(target_os = "macos")]
+        let quit = crate::mac::quit_asked();
+        #[cfg(not(target_os = "macos"))]
+        let quit = false;
+        if !window && !quit {
+            return;
+        }
+        if !self.may_leave(Leave::Quit) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if quit {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     // Ends what the window shows, before another project or the start page.
     pub fn leave_project(&mut self) {
+        self.leaving = None;
         if let Some(mut old) = self.app.take() {
+            old.push_typing();
+            old.keep_typing(true);
             old.source.write_backup();
             old.disconnect();
         }
@@ -246,6 +359,7 @@ impl Gui {
         match a {
             Action::Build => app.start_build(),
             Action::Debug => app.debug(),
+            Action::Save if app.remote.is_some() => app.make_version(),
             Action::Save => app.save_open(false),
             Action::Program => app.program(),
             Action::DuplicateUp | Action::DuplicateDown => {
@@ -440,12 +554,17 @@ impl eframe::App for Gui {
     fn on_exit(&mut self) {
         if let Some(app) = &mut self.app {
             app.source.write_backup();
+            app.push_typing();
+            app.keep_typing(true);
             app.disconnect();
             // what was changed here a moment ago still goes to the server, if that is quick
             let start = Instant::now();
-            while app.remote.as_ref().is_some_and(|r| r.store.has_unsent()) && start.elapsed() < Duration::from_secs(4) {
+            let patience = Duration::from_secs(if self.leaving.as_ref().is_some_and(|l| l.now) { 0 } else { 4 });
+            while (app.has_unsent() || app.remote.as_ref().is_some_and(|r| r.store.has_unsent())) && start.elapsed() < patience {
+                app.poll_live();
                 std::thread::sleep(Duration::from_millis(20));
             }
+            app.keep_typing(true);
         }
         // the folder it was built in goes now
         self.app = None;
@@ -456,7 +575,7 @@ impl Gui {
     // The window around one project, without the user's settings and without the MCP socket.
     #[cfg(test)]
     pub fn bare(ctx: egui::Context, app: App) -> Gui {
-        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, opening: None, build_in: std::env::temp_dir(), app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
+        let mut g = Gui { ctx, settings: Settings::default(), servers: Servers::default(), looks: Looks::new(false), certificate: None, opening: None, build_in: std::env::temp_dir(), keep_in: None, leaving: None, app: Some(app), page: Page::default(), menu: None, refocus: None, terminal: None, keys: Matcher::default(), table: Vec::new(), error: None, bridge: None };
         g.shortcuts_changed();
         g
     }
@@ -476,6 +595,9 @@ impl Gui {
         if let Some(p) = dialog::picked(&self.ctx, new_id()) {
             self.new_project(p);
         }
+        self.watch_closing(ui);
+        #[cfg(target_os = "macos")]
+        crate::mac::may_quit(!self.app.as_mut().is_some_and(|a| a.has_unsent()));
         self.handle_keys(ui);
         match &mut self.app {
             Some(app) => app.draw(ui),
@@ -496,8 +618,10 @@ impl Gui {
                 }
                 Request::Menu(m) => self.open_menu(m),
                 Request::Close => {
-                    self.leave_project();
-                    self.set_title();
+                    if self.may_leave(Leave::Close) {
+                        self.leave_project();
+                        self.set_title();
+                    }
                 }
                 Request::OpenPath(p) => {
                     self.open_project(&p);

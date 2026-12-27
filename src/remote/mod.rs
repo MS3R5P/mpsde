@@ -17,6 +17,7 @@ pub mod store;
 #[cfg(test)]
 #[allow(dead_code)]
 pub mod team;
+pub mod offers;
 pub mod typing;
 pub mod upload;
 pub mod work;

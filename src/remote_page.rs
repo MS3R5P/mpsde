@@ -220,8 +220,11 @@ impl Gui {
             session.server = s.clone();
         }
         match App::open_remote(session, self.ctx.clone()) {
-            Ok(app) => {
+            Ok(mut app) => {
                 self.leave_project();
+                if let Some(dir) = &self.keep_in {
+                    app.restore_kept(dir);
+                }
                 self.app = Some(app);
                 self.shortcuts_changed();
                 self.set_title();
@@ -360,6 +363,8 @@ impl Gui {
         self.certificate_window(ui);
         self.upload_window(ui);
         self.commands_window(ui);
+        self.offer_window(ui);
+        self.leaving_window(ui);
     }
 
     // In Settings, below a server: did it answer, and as whom?
@@ -429,7 +434,7 @@ impl Gui {
 }
 
 // In front of everything until it is answered.
-fn window(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn window(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     let c = theme::c();
     egui::Modal::new(egui::Id::unique(id)).frame(Frame::new().fill(c.panel).stroke(egui::Stroke::new(1.0, c.line2)).corner_radius(10.0).shadow(ui.visuals().window_shadow).inner_margin(Margin::same(24))).show(ui.ctx(), |ui| {
         ui.set_width(560.0);
@@ -530,7 +535,7 @@ pub(crate) mod tests {
             theme::sync(&ctx);
             let mut g = Gui::bare(ctx.clone(), App::new(Config::resolve(Default::default(), &dir.join("none.mpsde")), ctx));
             g.app = None;
-            (g.servers, g.looks.on, g.build_in) = (servers, true, dir.clone());
+            (g.servers, g.looks.on, g.build_in, g.keep_in) = (servers, true, dir.clone(), Some(dir.join("unsaved")));
             Window { g, dir }
         }
 

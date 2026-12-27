@@ -370,7 +370,7 @@ impl Gui {
             Action::Run | Action::Step | Action::StepOver | Action::RunToCursor if !halted => Some("target not halted"),
             Action::Halt if app.target != Target::Running => Some("target not running"),
             Action::Reset if app.mdb.is_none() => Some("not connected"),
-            Action::Save if !app.source.buf.dirty() => Some("nothing to save"),
+            Action::Save if app.remote.is_none() && !app.source.buf.dirty() => Some("nothing to save"),
             Action::Find | Action::Replace if app.source.path.is_none() || app.source.error.is_some() => Some("no file is open"),
             Action::RunToCursor | Action::DuplicateUp | Action::DuplicateDown if app.source.cursor.is_none() => Some("no cursor in the source"),
             _ => None,
@@ -433,7 +433,12 @@ impl Gui {
         for a in now.into_iter().chain(later) {
             let keys = self.table.iter().find(|(b, _)| *b == a).map_or(String::new(), |(_, s)| settings::symbols(s));
             let why = self.missing(a);
-            let name = if a == Action::OpenProject { "Open project…" } else { a.label() };
+            let name = match a {
+                Action::OpenProject => "Open project…",
+                // what is typed is saved already there
+                Action::Save if self.app.as_ref().is_some_and(|a| a.remote.is_some()) => "Make a version",
+                _ => a.label(),
+            };
             v.push(Item { on: why.is_none(), right: why.map_or(keys, String::from), ..Item::new(name, Act::Do(a)) });
             let clean = match a {
                 Action::Build => ("Clean and build", Act::CleanBuild),

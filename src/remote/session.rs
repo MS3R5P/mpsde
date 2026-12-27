@@ -10,11 +10,12 @@ use crate::remote::client::Trouble;
 use crate::remote::names;
 use crate::remote::servers::{Commands, Server};
 use crate::remote::store::{Event, Remote, Tree};
-use crate::remote::typing::Typing;
+use crate::remote::typing::{Later, Typing};
 use crate::remote::work::Work;
 use crate::workspace::Workspace;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub struct Session {
@@ -42,6 +43,9 @@ pub struct Session {
     pub saved: Option<Result<(), String>>,
     // a file to choose in a dialog goes to this folder, or in the place of this file
     pub putting: Option<PathBuf>,
+    // versions and deleted files that wait for what was typed
+    pub later: Vec<Later>,
+    pub version: Option<Receiver<Result<(u64, bool), Trouble>>>,
 }
 
 // A build, or a Program or Debug without one, on its way to having its files in the folder.
@@ -59,12 +63,14 @@ pub enum Then {
 }
 
 enum Step {
+    // the server gets what was typed up to this mark first
+    Typed(u64, Instant),
     Read(Receiver<Result<Arc<Tree>, Trouble>>),
     Ask(Arc<Tree>),
     Write(Arc<Tree>, Receiver<Result<usize, String>>),
 }
 
-fn arrived<T>(rx: &Receiver<T>) -> Option<Result<T, String>> {
+pub fn arrived<T>(rx: &Receiver<T>) -> Option<Result<T, String>> {
     match rx.try_recv() {
         Ok(r) => Some(Ok(r)),
         Err(TryRecvError::Empty) => None,
@@ -97,7 +103,7 @@ impl Session {
     pub fn new(store: Remote, work: Work, ctx: &egui::Context) -> Session {
         let server = store.server.clone();
         let typing = Typing::new(&store, ctx);
-        Session { store: Arc::new(store), typing, server, work: Arc::new(work), text: String::new(), rev: 0, wrong: None, software: false, ready: None, ask: None, building: None, saving: None, saved: None, putting: None }
+        Session { store: Arc::new(store), typing, server, work: Arc::new(work), text: String::new(), rev: 0, wrong: None, software: false, ready: None, ask: None, building: None, saving: None, saved: None, putting: None, later: Vec::new(), version: None }
     }
 
     // The .mpsde file the server has, for this PC.
@@ -299,10 +305,11 @@ impl App {
     pub(crate) fn build_remote(&mut self, clean: bool, then: Then) {
         // only the button Build, while the chip runs: the code it has is built again
         let same = self.mdb.is_some() && self.chain.is_none();
+        self.push_typing();
         let Some(r) = &mut self.remote else { return };
         let step = match r.store.built().filter(|_| same) {
             Some(t) => Step::Ask(t),
-            None => Step::Read(r.store.snapshot()),
+            None => Step::Typed(r.typing.live.marks().0, Instant::now()),
         };
         r.ready = Some(Ready { clean, then, step });
         r.ask = None;
@@ -328,6 +335,17 @@ impl App {
     fn get_ready(&mut self) {
         let Some(Ready { clean, then, step }) = self.remote.as_mut().and_then(|r| r.ready.take()) else { return };
         let tree = match step {
+            Step::Typed(mark, since) => {
+                let Some(r) = &self.remote else { return };
+                if r.typing.live.marks().1 >= mark {
+                    let step = Step::Read(r.store.snapshot());
+                    return self.wait(clean, then, step);
+                }
+                return match r.typing.late(since) {
+                    Some(why) => self.not_ready(why),
+                    None => self.wait(clean, then, Step::Typed(mark, since)),
+                };
+            }
             Step::Read(rx) => match arrived(&rx) {
                 None => return self.wait(clean, then, Step::Read(rx)),
                 Some(Ok(Ok(tree))) => {

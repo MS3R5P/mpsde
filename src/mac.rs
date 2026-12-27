@@ -7,10 +7,14 @@ use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // Files Finder asked to open that the window has not taken yet, and the window to wake for them.
 static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+// Quitting has to wait: something typed is not on the server yet. And somebody wanted to quit.
+static WAIT: AtomicBool = AtomicBool::new(false);
+static QUIT: AtomicBool = AtomicBool::new(false);
 static WINDOW: OnceLock<egui::Context> = OnceLock::new();
 
 // What eframe::run_native does, with `receive_files` between making the event loop and running it: a
@@ -42,7 +46,14 @@ fn receive_files() {
         let method = std::mem::transmute::<OpenUrls, Imp>(open_urls);
         ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), sel!(application:openURLs:), method, c"v@:@@".as_ptr())
     };
-    if !added.as_bool() {
+    // Cmd+Q and Quit in the Dock end the app without a word to the window, except for this question
+    type MayEnd = extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> usize;
+    // SAFETY: as above; applicationShouldTerminate: gives back an NSUInteger.
+    let asks = unsafe {
+        let method = std::mem::transmute::<MayEnd, Imp>(may_end);
+        ffi::class_addMethod(std::ptr::from_ref(class).cast_mut(), sel!(applicationShouldTerminate:), method, c"Q@:@".as_ptr())
+    };
+    if !added.as_bool() && !asks.as_bool() {
         return;
     }
     // NSApplication asks a delegate only once what it can do: when it is set
@@ -59,6 +70,28 @@ extern "C-unwind" fn open_urls(_: &AnyObject, _: Sel, _: &NSApplication, urls: &
     if let Some(w) = WINDOW.get() {
         w.request_repaint();
     }
+}
+
+extern "C-unwind" fn may_end(_: &AnyObject, _: Sel, _: &NSApplication) -> usize {
+    const CANCEL: usize = 0;
+    const NOW: usize = 1;
+    if !WAIT.load(Ordering::Relaxed) {
+        return NOW;
+    }
+    QUIT.store(true, Ordering::Relaxed);
+    if let Some(w) = WINDOW.get() {
+        w.request_repaint();
+    }
+    CANCEL
+}
+
+// False: the window wants to be asked first, with `quit_asked`.
+pub fn may_quit(yes: bool) {
+    WAIT.store(!yes, Ordering::Relaxed);
+}
+
+pub fn quit_asked() -> bool {
+    QUIT.swap(false, Ordering::Relaxed)
 }
 
 // The window is there: wake it for files from now on.

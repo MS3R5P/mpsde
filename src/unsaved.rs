@@ -3,6 +3,7 @@
 // as it has the project open, and the system lets go of it when the window crashes. So a copy whose
 // lock is free was left over. The empty .lock files stay: deleting one that another window is just
 // opening would give two windows the same copy.
+// Text that a server does not have yet has copies too (remote/offers.rs), with live-<project>.
 //
 // Up to 0.4.1 all windows had one copy, <project>.json, without a lock. It counts as left over.
 

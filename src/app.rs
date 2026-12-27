@@ -1248,7 +1248,7 @@ impl App {
         self.message = Some(Message { title: format!("Delete {}?", name_of(p)), text: format!("{what}{lost}"), offer: Some(Offer::Delete(p.to_path_buf())) });
     }
 
-    fn delete_path(&mut self, p: &Path) {
+    pub(crate) fn delete_path(&mut self, p: &Path) {
         // a session may have started since the question
         if !self.may_change(&format!("Cannot delete {}", name_of(p))) {
             return;
@@ -1450,6 +1450,8 @@ impl App {
             Offer::OpenWorktree(path) => self.open_worktree(&path),
             Offer::DropStash(s) if !self.git.busy => self.git_job(git::Job::DropStash(s)),
             Offer::DropStash(_) => {}
+            // what was typed in it goes to the server first
+            Offer::Delete(p) if self.has_unsent() => self.delete_later(&p),
             Offer::Delete(p) => self.delete_path(&p),
             Offer::StopDebugging => {
                 self.disconnect();

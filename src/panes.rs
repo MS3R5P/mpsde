@@ -370,6 +370,21 @@ impl App {
             },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
+                if let Some(r) = &mut self.remote {
+                    let (bad, short, more) = r.typing.state();
+                    let text = RichText::new(short).font(theme::ui(12.0)).color(if bad { c.warn } else { c.tx2 });
+                    let l = ui.add(egui::Label::new(text).sense(if bad { Sense::click() } else { Sense::hover() })).on_hover_text(more);
+                    if l.clicked() {
+                        r.typing.live.try_again(std::time::Instant::now());
+                    }
+                    if !r.typing.offers.is_empty() {
+                        let n = r.typing.offers.len();
+                        let text = RichText::new(format!("{n} text{} of yours not on the server", if n == 1 { "" } else { "s" })).font(theme::semibold(12.0)).color(c.warn);
+                        if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_text("Click to look at what you typed").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            r.typing.asked = true;
+                        }
+                    }
+                }
                 if let Some(d) = self.remote.as_ref().and_then(|r| r.doing()) {
                     ui.label(widgets::small(format!("Server: {d}"))).on_hover_text("What MPSDE and the server are doing now");
                 }

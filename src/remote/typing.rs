@@ -9,10 +9,11 @@ use crate::remote::api::Uuid;
 use crate::remote::doc::{self, Place, Typed};
 use crate::remote::line::Line;
 use crate::remote::live::{Event, Live, Offer};
+use crate::remote::offers::{Kept, Look, Trying};
 use crate::remote::store::Remote;
 use crate::theme;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,10 @@ const RECENT: usize = 8;
 const STORE: Duration = Duration::from_millis(500);
 // Text in the making (an accent, a Chinese word) is not touched for so long.
 const COMPOSING: Duration = Duration::from_secs(5);
+// What the server does not have after this long is written to the settings folder, and as often.
+const KEEP: Duration = Duration::from_millis(600);
+// A build or a version waits so long for the server to have what was typed.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Typing {
     pub live: Live,
@@ -36,6 +41,29 @@ pub struct Typing {
     kept: HashMap<Uuid, u64>,
     // what did not get to the server, until the person decides
     pub offers: Vec<Offer>,
+    // the window with them is open
+    pub asked: bool,
+    pub trying: Option<Trying>,
+    pub look: Option<Look>,
+    // the file for that and for what is not sent yet
+    pub keep: Option<Kept>,
+    // since when something is not sent, and what the file has: the marks, and the offers' count
+    unsent: Option<Instant>,
+    written: ((u64, u64), u64),
+    wrote: Instant,
+    rev: u64,
+}
+
+// Something for when the server has all that was typed up to this mark.
+pub struct Later {
+    what: What,
+    mark: u64,
+    since: Instant,
+}
+
+enum What {
+    Version,
+    Delete(PathBuf),
 }
 
 // Places in the text that stay where they are while others type.
@@ -76,11 +104,81 @@ impl Typing {
     pub fn new(store: &Remote, ctx: &egui::Context) -> Typing {
         let c = ctx.clone();
         let line = Line::new(store.client(), Arc::new(move || c.request_repaint()));
-        Typing { live: Live::new(store.project.id.clone(), store.project.main.clone(), Instant::now()), line, wanted: Vec::new(), shown: None, told: None, composing: None, stored: Instant::now(), kept: HashMap::new(), offers: Vec::new() }
+        Typing { live: Live::new(store.project.id.clone(), store.project.main.clone(), Instant::now()), line, wanted: Vec::new(), shown: None, told: None, composing: None, stored: Instant::now(), kept: HashMap::new(), offers: Vec::new(), asked: false, trying: None, look: None, keep: None, unsent: None, written: Default::default(), wrote: Instant::now(), rev: 0 }
     }
 
     fn is_composing(&self) -> bool {
         self.composing.is_some_and(|c| c.elapsed() < COMPOSING)
+    }
+
+    pub fn offers_changed(&mut self) {
+        self.rev += 1;
+    }
+
+    // Does the server lack anything of what was typed here?
+    pub fn has_unsent(&self) -> bool {
+        let (last, stored) = self.live.marks();
+        stored < last
+    }
+
+    // Why it does not have it yet, after waiting since then.
+    pub fn late(&self, since: Instant) -> Option<String> {
+        let gone = self.live.over().is_some() || self.live.away.is_some() && since.elapsed() > Duration::from_secs(3);
+        if gone {
+            return Some(format!("what you typed is not on the server yet, there is no connection: {}", self.live.why()));
+        }
+        (since.elapsed() > PATIENCE).then(|| "what you typed is not on the server yet: it does not answer".into())
+    }
+
+    // In the settings folder is what would be lost now. `all`: also what was typed just now.
+    fn keep(&mut self, ctx: &egui::Context, now: Instant, all: bool) -> Result<(), String> {
+        let Some(k) = &self.keep else { return Ok(()) };
+        if !self.has_unsent() {
+            self.unsent = None;
+        } else if now.duration_since(*self.unsent.get_or_insert(now)) < KEEP && !all {
+            ctx.request_repaint_after(KEEP);
+            return Ok(());
+        }
+        let state = (if self.unsent.is_some() { self.live.marks() } else { (0, 0) }, self.rev);
+        if state == self.written || now.duration_since(self.wrote) < KEEP && !all && self.unsent.is_some() {
+            return Ok(());
+        }
+        let mut left = self.offers.clone();
+        left.extend(self.live.kept("MPSDE was closed before the server had it"));
+        k.write(&left)?;
+        (self.written, self.wrote) = (state, now);
+        Ok(())
+    }
+
+    // How the connection is, for the status bar: in short, and more about it. `true`: not well.
+    pub fn state(&self) -> (bool, String, String) {
+        let (texts, letters) = self.live.unsent();
+        let files = format!("{texts} file{}", if texts == 1 { "" } else { "s" });
+        let left = match (self.has_unsent(), letters) {
+            (false, _) => String::new(),
+            (true, 0) => format!(", changes in {files} not sent"),
+            (true, n) => format!(", {n} letter{} in {files} not sent", if n == 1 { "" } else { "s" }),
+        };
+        let kept = if self.has_unsent() { " What is not sent is kept on this PC and goes to the server when there is a connection." } else { "" };
+        if let Some(why) = self.live.over() {
+            return (true, format!("Not connected{left}"), format!("{why}. Click to try again.{kept}"));
+        }
+        if let Some(t) = self.live.away.filter(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(2))) {
+            let since = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let ago = crate::git::ago(since);
+            let ago = if ago == "now" { String::new() } else { format!(" for {ago}") };
+            return (true, format!("No connection{ago}{left}"), format!("{}. You can go on typing in the texts that are open. Click to try now.{kept}", self.live.why()));
+        }
+        let mut names: Vec<&str> = self.live.peers.iter().filter(|p| p.peer != self.live.me).map(|p| p.name.as_str()).collect();
+        names.sort();
+        names.dedup();
+        let here = if names.is_empty() { "Nobody else is in the project now".into() } else { format!("In the project now: {}", names.join(", ")) };
+        let slow = self.unsent.is_some_and(|u| u.elapsed() > Duration::from_secs(2));
+        match self.live.is_in() {
+            true if slow => (false, format!("Connected{left}"), here),
+            true => (false, if names.is_empty() { "Connected".into() } else { format!("Connected, {} other{} here", names.len(), if names.len() == 1 { "" } else { "s" }) }, here),
+            false => (false, "Connecting".into(), self.live.why().into()),
+        }
     }
 
     // What the connection has to do.
@@ -113,12 +211,11 @@ impl App {
     // What was typed goes into the document, from where it is sent.
     pub fn push_typing(&mut self) {
         let Some(r) = &mut self.remote else { return };
-        let now = Instant::now();
         let t = &mut r.typing;
         let mut long = false;
         for (p, text) in std::mem::take(&mut self.source.left) {
             if let Some(id) = r.store.text(&p) {
-                long |= t.live.typed(&id, &text, None, false, now) == Typed::TooLong;
+                long |= t.live.typed(&id, &text, None, false) == Typed::TooLong;
             }
         }
         if !t.is_composing()
@@ -128,7 +225,7 @@ impl App {
             let text = &self.source.buf.text;
             // a command may have changed many places: the cursor says nothing about them
             let cursor = egui::TextEdit::load_state(&self.ctx, source_id(p)).filter(|_| !step).and_then(|s| s.cursor.char_range()).map(|c| byte_of(text, c.primary.index.0));
-            match t.live.typed(&id, text, cursor, step, now) {
+            match t.live.typed(&id, text, cursor, step) {
                 Typed::TooLong => (long, t.shown) = (true, None),
                 _ => {
                     let d = t.live.texts.get(&id).and_then(|t| Some((t.epoch, t.doc.as_ref()?)));
@@ -179,9 +276,83 @@ impl App {
         for e in r.typing.live.events() {
             self.live_event(e);
         }
+        self.poll_offer();
+        self.poll_later();
+        self.keep_typing(false);
         if let Some(due) = self.remote.as_ref().and_then(|r| r.store.follow()) {
             ctx.request_repaint_after(due.saturating_duration_since(now));
         }
+    }
+
+    // `all`: MPSDE or the project is being closed.
+    pub fn keep_typing(&mut self, all: bool) {
+        let Some(r) = &mut self.remote else { return };
+        if let Err(e) = r.typing.keep(&self.ctx, Instant::now(), all) {
+            // said once, not with each letter
+            r.typing.keep = None;
+            self.cannot("What you type is not kept safe", format!("MPSDE keeps what the server does not have yet for the next start, but it cannot be written: {e}"));
+        }
+    }
+
+    // Is there something typed that the server does not have?
+    pub fn has_unsent(&mut self) -> bool {
+        self.push_typing();
+        self.remote.as_ref().is_some_and(|r| r.typing.has_unsent())
+    }
+
+    // What was put off until the server has everything that was typed before it.
+    fn poll_later(&mut self) {
+        let Some(r) = &mut self.remote else { return };
+        let ready = |l: &Later, t: &Typing| if t.live.marks().1 >= l.mark { Some(Ok(())) } else { t.late(l.since).map(Err) };
+        let mut now = Vec::new();
+        for l in std::mem::take(&mut r.later) {
+            match ready(&l, &r.typing) {
+                None => r.later.push(l),
+                Some(done) => now.push((l.what, done)),
+            }
+        }
+        let said = r.version.as_ref().and_then(crate::remote::session::arrived);
+        if said.is_some() {
+            r.version = None;
+        }
+        for (what, done) in now {
+            match (what, done) {
+                (What::Version, Ok(())) => r.version = Some(r.store.make_version()),
+                (What::Version, Err(why)) => self.status = format!("no version made: {why}"),
+                (What::Delete(p), Ok(())) => return self.delete_path(&p),
+                (What::Delete(p), Err(why)) => return self.cannot("Not deleted", format!("{}: {why}", p.display())),
+            }
+        }
+        match said {
+            None => {}
+            Some(Ok(Ok((n, true)))) => self.status = format!("version {n} made"),
+            Some(Ok(Ok((n, false)))) => self.status = format!("nothing has changed since version {n}"),
+            Some(Ok(Err(e))) => self.status = format!("no version made: {e}"),
+            Some(Err(e)) => self.status = format!("no version made: {e}"),
+        }
+    }
+
+    fn put_off(&mut self, what: What) {
+        self.push_typing();
+        if let Some(r) = &mut self.remote {
+            r.later.push(Later { what, mark: r.typing.live.marks().0, since: Instant::now() });
+        }
+        self.poll_later();
+    }
+
+    // Texts on a server are saved as they are typed. What Save does there is a version: a state that
+    // one can come back to.
+    pub fn make_version(&mut self) {
+        let busy = self.remote.as_ref().is_none_or(|r| r.version.is_some() || r.later.iter().any(|l| matches!(l.what, What::Version)));
+        if !busy {
+            self.status = "making a version".into();
+            self.put_off(What::Version);
+        }
+    }
+
+    // What was typed in it goes first: it is in the versions then.
+    pub fn delete_later(&mut self, p: &Path) {
+        self.put_off(What::Delete(p.to_path_buf()));
     }
 
     fn live_event(&mut self, e: Event) {
@@ -195,9 +366,15 @@ impl App {
                 }
             }
             Event::Name(n) => r.store.set_name(n),
+            // a merge or a restore changed the texts, not somebody's typing
+            Event::Version(n, why) if matches!(why.as_str(), "merge" | "restore") => self.status = format!("a {why} changed the project: version {n}"),
             Event::Version(..) => {}
             Event::Out(why) => self.message = Some(Message { title: "No longer connected to this project".into(), text: format!("{why}. What is open here stays until you close the project."), offer: None }),
-            Event::Offer(o) => r.typing.offers.push(o),
+            Event::Offer(o) => {
+                r.typing.offers.push(o);
+                r.typing.asked = true;
+                r.typing.offers_changed();
+            }
         }
     }
 
@@ -287,7 +464,7 @@ impl App {
         self.push_typing();
         let Some(r) = &mut self.remote else { return };
         let Some(id) = r.typing.shown.as_ref().map(|s| s.0.clone()) else { return };
-        if let Some(at) = r.typing.live.undo(&id, redo, Instant::now()) {
+        if let Some(at) = r.typing.live.undo(&id, redo) {
             self.show_text(None, Some(at));
             self.source.follow = true;
         }
@@ -331,7 +508,7 @@ impl App {
     // Files have another path now.
     pub(crate) fn files_moved(&mut self, moved: Vec<(PathBuf, PathBuf)>) {
         let moved: HashMap<PathBuf, PathBuf> = moved.into_iter().collect();
-        let to = |p: &std::path::Path| moved.get(p).cloned().unwrap_or_else(|| p.to_path_buf());
+        let to = |p: &Path| moved.get(p).cloned().unwrap_or_else(|| p.to_path_buf());
         self.source.relocate(to);
         self.tree_file = self.tree_file.take().map(|p| to(&p));
         for b in &mut self.breakpoints {
@@ -412,6 +589,7 @@ mod tests {
         // The cursor and the other end of the selection: what is before each.
         fn at(&mut self, head: &str, anchor: &str) {
             let id = source_id(self.app().source.path.as_ref().unwrap());
+            self.g.ctx.memory_mut(|m| m.request_focus(id));
             let text = self.text();
             let i = |s: &str| CCursor::new(char_of(&text, text.find(s).unwrap() + s.len()));
             let range = CCursorRange { primary: i(head), secondary: i(anchor), h_pos: None };
@@ -551,5 +729,187 @@ mod tests {
         }
         let edits = t.state().host.edits;
         assert!(edits > 30, "{edits}, {text}");
+    }
+
+    fn status(w: &mut Window) -> String {
+        w.app().status.clone()
+    }
+
+    fn command_s(w: &mut Window) {
+        w.g.dispatch(crate::settings::Action::Save);
+        w.until("made", |g| !g.app.as_ref().unwrap().status.starts_with("making"));
+    }
+
+    #[test]
+    fn a_build_and_a_version_have_what_was_typed_a_moment_before() {
+        let t = team("one\n");
+        let mut w = window("typing-build", &t, "ana", "main.c");
+        w.build_with_a_yes();
+        w.at("", "");
+        w.turn();
+        w.types("x");
+        w.app().start_build();
+        assert!(w.built(), "{}", status(&mut w));
+        assert_eq!(w.on_disk("build/app.elf").unwrap(), "xone\ntwo\n");
+        // it was built like this, until something is typed
+        assert!(!w.turn().iter().any(|s| s.contains("Changed since the last build")));
+        w.types("y");
+        assert!(w.turn().iter().any(|s| s.contains("Changed since the last build")));
+        w.key(Key::Backspace, Modifiers::NONE);
+        assert!(!w.turn().iter().any(|s| s.contains("Changed since the last build")));
+        w.types("z");
+        command_s(&mut w);
+        assert_eq!((status(&mut w).as_str(), t.state().text("main.c").unwrap().as_str()), ("version 1 made", "xzone\n"));
+        command_s(&mut w);
+        assert_eq!((status(&mut w).as_str(), t.state().versions.len()), ("nothing has changed since version 1", 1));
+        // deleted for everyone, with what was typed
+        let p = w.app().source.path.clone().unwrap();
+        w.types("last");
+        w.app().accept(crate::app::Offer::Delete(p));
+        w.until("deleted", |g| g.app.as_ref().unwrap().source.path.is_none());
+        w.until("there too", |_| t.state().paths() == ["motor.mpsde", "src/a.c"]);
+        assert!(w.app().remote.as_ref().unwrap().typing.offers.is_empty());
+    }
+
+    #[test]
+    fn without_a_connection_typing_goes_on_and_is_kept_for_the_next_start() {
+        let t = team("one\ntwo\n");
+        let mut w = window("typing-away", &t, "ana", "main.c");
+        t.state().down = true;
+        w.at("one", "one");
+        w.types(" more");
+        w.until("away", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.live.away.is_some());
+        assert!(!w.turn().iter().any(|s| s == "Unsaved" || s == "Save"));
+        w.wait_for("No connection, 5 letters in 1 file not sent");
+        // a crash now would lose nothing
+        let start = Instant::now();
+        while std::fs::read_dir(w.dir.join("unsaved")).unwrap().flatten().all(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| !t.contains("one more"))) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            w.turn();
+        }
+        // nothing is built or made a version of without it
+        w.app().start_build();
+        assert!(!w.built() && status(&mut w).contains("what you typed is not on the server yet"), "{}", status(&mut w));
+        command_s(&mut w);
+        assert!(status(&mut w).starts_with("no version made: what you typed"));
+        // closing asks
+        w.app().request = Some(crate::app::Request::Close);
+        w.wait_for("Not everything you typed is on the server");
+        assert!(w.turn().iter().any(|s| s.starts_with("5 letters in 1 file did not get there yet. It is kept on this PC")));
+        w.click_last("Stay");
+        assert!(w.g.app.is_some() && !w.turn().iter().any(|s| s.starts_with("Not everything")));
+        w.app().request = Some(crate::app::Request::Close);
+        w.wait_for("Not everything you typed is on the server");
+        w.click_last("Close all the same");
+        w.turn();
+        assert!(w.g.app.is_none());
+        // somebody else goes on there meanwhile
+        t.state().down = false;
+        t.state().put("main.c", b"zero\none\ntwo!\n");
+        w.open();
+        w.wait_for("What you typed is not on the server");
+        let all = w.turn();
+        assert!(all.iter().any(|s| s == "+ one more") && all.iter().any(|s| s == "- one") && !all.iter().any(|s| s.contains("two!")), "{all:?}");
+        w.click_last("Put it in");
+        w.until("put in", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.offers.is_empty());
+        w.until("there", |_| t.state().text("main.c").unwrap() == "zero\none more\ntwo!\n");
+        assert_eq!(same(&t, &mut [&mut w], MAIN), "zero\none more\ntwo!\n");
+        // and nothing of it is left in the folder
+        let kept = |w: &Window| std::fs::read_dir(w.dir.join("unsaved")).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "json")).count();
+        let start = Instant::now();
+        while kept(&w) > 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            w.turn();
+        }
+        // with a connection it closes without a word
+        w.at("one", "one");
+        w.types("q");
+        w.app().request = Some(crate::app::Request::Close);
+        w.until("closed", |g| g.app.is_none());
+        assert_eq!(t.state().text("main.c").unwrap().matches('q').count(), 1);
+    }
+
+    #[test]
+    fn text_of_a_deleted_file_is_offered_and_can_be_a_file_again() {
+        let t = team("one\n");
+        let mut w = window("typing-gone", &t, "ana", "main.c");
+        t.state().down = true;
+        w.at("one", "one");
+        w.types(" more");
+        w.until("away", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.live.away.is_some());
+        t.state().files.retain(|f| f.path != "main.c");
+        t.state().down = false;
+        w.wait_for("What you typed is not on the server");
+        w.wait_for("The file is not in the project any more");
+        w.click_last("Later");
+        w.wait_for("1 text of yours not on the server");
+        assert!(!w.turn().iter().any(|s| s == "Make the file again"));
+        w.click_last("1 text of yours not on the server");
+        w.wait_for("Make the file again");
+        w.click_last("Make the file again");
+        w.until("made", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.offers.is_empty());
+        assert_eq!(t.state().text("main.c").unwrap(), "one more\n");
+        w.until("open", |g| g.app.as_ref().unwrap().source.buf.live);
+        assert_eq!(w.text(), "one more\n");
+    }
+
+    #[test]
+    fn a_contributor_sees_the_others_type_and_is_told_why_they_cannot() {
+        let t = team("one\n");
+        t.state().roles.insert("cora".into(), "contributor".into());
+        let (mut a, mut c) = (window("typing-m", &t, "ana", "main.c"), window("typing-c", &t, "cora", "main.c"));
+        a.at("one", "one");
+        a.types("!");
+        c.until("seen", |g| g.app.as_ref().unwrap().source.buf.text == "one!\n");
+        c.wait_for("ana K.");
+        assert!(c.turn().iter().any(|s| s == "Read only"));
+        c.types("x");
+        assert!(c.app().message.take().is_some_and(|m| m.text.contains("contributor")));
+        assert_eq!(same(&t, &mut [&mut a, &mut c], MAIN), "one!\n");
+        // a version is for everyone
+        command_s(&mut c);
+        assert_eq!(status(&mut c), "version 1 made");
+    }
+
+    #[test]
+    fn during_a_session_the_view_stays_and_others_go_on() {
+        let t = team("one\n");
+        let (mut a, mut b) = (window("typing-d1", &t, "ana", "main.c"), window("typing-d2", &t, "ben", "main.c"));
+        a.build_with_a_yes();
+        a.app().chain = Some(crate::app::Chain::Program);
+        a.turn();
+        b.at("one", "one");
+        b.types("!");
+        same(&t, &mut [&mut b], MAIN);
+        for _ in 0..50 {
+            a.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        a.types("x");
+        assert!(a.text() == "one\n" && a.app().others_here().is_empty());
+        a.app().chain = None;
+        a.app().message = None;
+        assert_eq!(same(&t, &mut [&mut a, &mut b], MAIN), "one!\n");
+    }
+
+    #[test]
+    fn files_of_others_come_and_move_on_their_own() {
+        let t = team("one\n");
+        let mut w = window("typing-tree", &t, "ana", "src/a.c");
+        let (old, new) = (w.app().cfg.dir.join("src/a.c"), w.app().cfg.dir.join("lib/a.c"));
+        w.app().toggle_line_breakpoint(&old, 1);
+        t.state().put("new.c", b"new\n");
+        w.wait_for("new.c");
+        t.state().files.iter_mut().find(|f| f.path == "src/a.c").unwrap().path = "lib/a.c".into();
+        w.until("moved", |g| g.app.as_ref().unwrap().source.path.as_ref() == Some(&new));
+        assert!(matches!(&w.app().breakpoints[0].at, Where::Line(f, 1) if *f == new));
+        // it is the same text, and still open for typing
+        w.g.ctx.memory_mut(|m| m.request_focus(source_id(&new)));
+        w.turn();
+        w.at("two", "two");
+        w.types("!");
+        w.until("typed", |_| t.state().text("lib/a.c").unwrap() == "two!\n");
+        // what is typed is found at once, by everything that reads files
+        w.until("read", |g| g.app.as_ref().unwrap().files.read(&new).unwrap() == b"two!\n");
     }
 }
