@@ -41,6 +41,7 @@ pub enum Icon {
     Trash,
     Branch,
     Worktree,
+    Lock,
     Stash,
     ArrowUp,
     ArrowDown,
@@ -137,6 +138,7 @@ fn parts(icon: Icon) -> Vec<P> {
             bend.extend([(5.2, 8.3), (6.5, 8.0), (9.5, 8.0), (10.8, 7.6), (11.5, 6.5), (11.5, 5.8)]);
             vec![Ring(4.5, 3.8, 1.8), Ring(4.5, 12.2, 1.8), Ring(11.5, 4.0, 1.8), Line(vec![(4.5, 5.6), (4.5, 10.4)]), Line(bend)]
         }
+        Icon::Lock => vec![Closed(vec![(3.0, 7.2), (13.0, 7.2), (13.0, 13.8), (3.0, 13.8)]), Line(vec![(5.2, 7.2), (5.2, 5.0)]), Arc(8.0, 5.0, 2.8, PI, 2.0 * PI), Line(vec![(10.8, 5.0), (10.8, 7.2)])],
         Icon::Worktree => vec![
             Line(vec![(3.0, 2.0), (3.0, 12.0), (7.5, 12.0)]),
             Line(vec![(3.0, 5.5), (7.5, 5.5)]),

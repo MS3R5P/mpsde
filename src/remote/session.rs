@@ -104,6 +104,13 @@ pub fn has_relative(p: &Paths) -> bool {
     full(&given) != given
 }
 
+// A .mpsde file of a server, with the tools of this PC.
+pub fn config(server: &Server, slug: &str, path: &Path, text: &str) -> Result<Config, String> {
+    let mut file = names::check_project(text)?;
+    file.paths = server.projects.get(slug).map(full).unwrap_or_default();
+    Ok(Config::resolve(file, path))
+}
+
 impl Goal {
     // What a yes to the project's commands counts for. In main and in one's own branches it is the
     // project; in somebody else's branch it is that branch and its author, whose code runs then.
@@ -124,9 +131,7 @@ impl Session {
 
     // The .mpsde file the server has, for this PC.
     fn config(&self, path: &Path, text: &str) -> Result<Config, String> {
-        let mut file = names::check_project(text)?;
-        file.paths = self.server.projects.get(&self.store.goal.project.slug).map(full).unwrap_or_default();
-        let mut cfg = Config::resolve(file, path);
+        let mut cfg = config(&self.server, &self.store.goal.project.slug, path, text)?;
         cfg.software_breakpoints |= self.software;
         Ok(cfg)
     }
@@ -140,13 +145,20 @@ impl Session {
         self.saving.is_some()
     }
 
+    // What is open, with what was changed about it since.
+    pub fn goal_now(&self) -> Goal {
+        let mut goal = self.store.goal.clone();
+        (goal.server, goal.project.role, goal.branch) = (self.server.clone(), self.store.role(), self.store.branch());
+        goal
+    }
+
     // "Reading 12 files", or None.
     pub fn doing(&self) -> Option<String> {
         self.store.doing()
     }
 }
 
-fn commands(cfg: &Config) -> Commands {
+pub fn commands(cfg: &Config) -> Commands {
     Commands { build: cfg.build.command.clone(), clean: cfg.build.clean_command() }
 }
 
@@ -167,7 +179,7 @@ impl App {
 
     // Why the .mpsde file cannot be changed.
     pub fn no_settings(&self) -> Option<&'static str> {
-        self.remote.as_ref().and_then(|r| r.store.no_settings())
+        self.locked.as_ref().and_then(|h| h.no_settings()).or_else(|| self.remote.as_ref()?.store.no_settings())
     }
 
     // Take the .mpsde file as it is on the server now.
@@ -201,6 +213,9 @@ impl App {
 
     // The tools of this PC or the approved commands were changed in servers.toml.
     pub fn server_changed(&mut self, server: Server) {
+        if self.locked.is_some() {
+            return self.locked_server_changed(server);
+        }
         let Some(r) = &mut self.remote else { return };
         r.server = server;
         if let Ok(cfg) = r.config(&self.cfg.path, &r.text)
@@ -441,6 +456,9 @@ impl App {
 
     // The user's answer to `ask`. None: the commands do not run.
     pub fn commands_seen(&mut self, server: Option<Server>) {
+        if self.locked.is_some() {
+            return self.locked_answer(server);
+        }
         match server {
             Some(s) => {
                 if let Some(r) = &mut self.remote {

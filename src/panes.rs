@@ -2,6 +2,7 @@
 // Left: files and breakpoints (where). Right: call stack, locals and watches (what).
 // Middle: the source, with the tools below it.
 
+use crate::branch_page::Ask;
 use crate::app::{App, BottomTab, BpState, Chain, Creating, Notice, Offer, Request, Target, Watch, Where};
 use crate::files::{self, Dir};
 use crate::git::{self, Change, Kind, Repo, Staged};
@@ -102,7 +103,8 @@ impl App {
         let running = target == Target::Running;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let place = self.remote.as_ref().map_or(self.cfg.path.to_string_lossy().into_owned(), |r| format!("{} on {}, you are {}", r.store.name(), r.server.address, r.store.role().name().to_lowercase()));
+            let own = || self.locked.as_ref().map_or(self.cfg.path.to_string_lossy().into_owned(), |h| format!("Your own copy of {} on {}, in {}", h.note.project.name, h.server.address, h.work.dir.display()));
+            let place = self.remote.as_ref().map_or_else(own, |r| format!("{} on {}, you are {}", r.store.name(), r.server.address, r.store.role().name().to_lowercase()));
             let r = Btn::new(&self.cfg.name).bold().chevron().max_width(180.0).show(ui).on_hover_text(place);
             egui::Popup::menu(&r).show(|ui| {
                 if ui.button("New project…").clicked() {
@@ -121,6 +123,8 @@ impl App {
                     if ui.button("Close project").on_hover_text("Back to the start page. The folder it was built in is deleted").clicked() {
                         self.request = Some(Request::Close);
                     }
+                } else if self.locked.is_some() && ui.button("Close project").on_hover_text("Back to the start page. It stays locked").clicked() {
+                    self.request = Some(Request::Close);
                 } else if ui.button(if cfg!(target_os = "macos") { "Reveal project file in Finder" } else { "Show project folder" }).clicked() {
                     crate::files::open_external(self.cfg.path.as_os_str(), true);
                 }
@@ -184,7 +188,16 @@ impl App {
                     let room = ui.available_width() - 28.0;
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add_space(14.0);
-                        self.branch_menu(ui, room);
+                        self.branch_menu(ui, room - 78.0);
+                        if room > 74.0 && Btn::new("Lock").icon(Icon::Lock).line().show(ui).on_hover_text("Work alone on a copy of this branch. Nobody else sees what you change until you publish it").clicked() {
+                            self.request = Some(Request::Branch(Ask::Lock));
+                        }
+                    });
+                } else if self.locked.is_some() {
+                    let room = ui.available_width() - 28.0;
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(14.0);
+                        self.locked_menu(ui, room);
                     });
                 }
             });
@@ -218,6 +231,7 @@ impl App {
                 Offer::Delete(_) => "Move to Trash",
                 Offer::StopDebugging => "Stop debugging",
                 Offer::OpenMain => "Open main",
+                Offer::Lock => "Lock",
             });
             let (act, close) = corner(ui, &m.title, &m.text, action, true);
             if let Some(o) = self.message.take_if(|_| act || close).and_then(|m| m.offer).filter(|_| act) {
@@ -377,6 +391,9 @@ impl App {
             },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
+                if let Some(e) = self.locked.as_ref().and_then(|h| h.not_kept()) {
+                    ui.label(RichText::new("Changes are not kept").font(theme::semibold(12.0)).color(c.warn)).on_hover_text(format!("What you change is also copied to the settings folder, in case /tmp is emptied. That does not work now: {e}"));
+                }
                 if let Some(r) = &mut self.remote {
                     let (bad, short, more) = r.typing.state();
                     let text = RichText::new(short).font(theme::ui(12.0)).color(if bad { c.warn } else { c.tx2 });
@@ -2293,7 +2310,15 @@ impl App {
     pub fn may_edit_source(&mut self) -> bool {
         let name = self.source.path.as_deref().map_or(String::new(), file_name);
         if let Some(why) = self.no_typing() {
+            // said with the offer to lock it
+            if self.no_changes().is_some() {
+                return self.may_change(&format!("Cannot edit {name}"));
+            }
             self.message = Some(crate::app::Message { title: format!("Cannot edit {name}"), text: format!("{why}."), offer: None });
+            return false;
+        }
+        if let Some(why) = self.locked.as_ref().and_then(|h| h.no_settings()).filter(|_| crate::remote::names::is_project_name(&name)) {
+            self.cannot(&format!("Cannot edit {name}"), format!("{why}."));
             return false;
         }
         self.may_change(&format!("Cannot edit {name}"))

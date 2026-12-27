@@ -917,6 +917,7 @@ mod tests {
         let (mut a, mut c) = (window("typing-m", &t, "ana", "main.c"), window("typing-c", &t, "cora", "main.c"));
         a.at("one", "one");
         a.types("!");
+        a.until("sent", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.live.unsent() == (0, 0));
         c.until("seen", |g| g.app.as_ref().unwrap().source.buf.text == "one!\n");
         c.wait_for("ana K.");
         assert!(c.turn().iter().any(|s| s == "Read only"));

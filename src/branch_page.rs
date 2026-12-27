@@ -6,15 +6,19 @@ use crate::egui::{self, RichText, ScrollArea, Ui};
 use crate::gui::{Gui, Leave};
 use crate::icons::Icon;
 use crate::panes::{git_item, section};
-use crate::remote::api::{Place, Role};
+use crate::lock_page::{Carry, Shown, Unlock};
+use crate::remote::api::{Place, Role, Uuid};
 use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
+use crate::remote::lock::{Found, Held, Sent};
 use crate::remote::look::Job;
+use crate::remote::servers::Server;
 use crate::remote::store::Goal;
 use crate::remote_page::window;
 use crate::theme;
 use crate::widgets::{self, Btn};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // What was asked for in the toolbar, a menu or a message.
 #[derive(Clone, Debug)]
@@ -22,18 +26,34 @@ pub enum Ask {
     // open a branch; None: main
     Open(Option<Box<Branch>>),
     Delete(Box<Branch>),
+    // work alone on a copy of the branch that is open
+    Lock,
+    Unlock,
+    // go on with a lock that is on this PC, or delete it
+    Continue(Uuid),
+    Forget(Uuid),
 }
 
 #[derive(Default)]
 pub struct Branches {
-    win: Option<Win>,
+    pub(crate) win: Option<Win>,
     doing: Option<Doing>,
     // what went wrong last, shown in the window it was asked in
-    wrong: Option<String>,
+    pub(crate) wrong: Option<String>,
+    // to be done as soon as the server has all that was typed
+    pub(crate) first: Option<(Instant, First)>,
+    pub locks: Shown,
+    pub(crate) published: Option<Branch>,
 }
 
-enum Win {
+pub enum Win {
     Delete(Box<Branch>),
+    Unlock(Box<Unlock>),
+    Forget(Box<Found>),
+}
+
+pub enum First {
+    Lock,
 }
 
 // A request on its way.
@@ -44,8 +64,12 @@ struct Doing {
     job: Job<Done>,
 }
 
-enum Done {
+pub enum Done {
     Deleted(Box<Branch>),
+    Locked(Box<Held>),
+    Sent(Sent),
+    Unlocked(Box<Branch>),
+    Forgotten,
 }
 
 // May this person delete the branch? `main` never, one's own, and an admin any.
@@ -53,12 +77,12 @@ fn may_delete(b: &Branch, me: &str, role: Role) -> bool {
     !b.main && (role == Role::Admin || b.is_of(me))
 }
 
-fn title(ui: &mut Ui, text: &str) {
+pub fn title(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).font(theme::semibold(15.0))).wrap());
     ui.add_space(10.0);
 }
 
-fn text(ui: &mut Ui, text: &str) {
+pub fn text(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).color(theme::c().tx2)).wrap());
 }
 
@@ -116,6 +140,13 @@ impl Gui {
         match a {
             Ask::Open(b) => self.open_branch(b),
             Ask::Delete(b) => self.branches.win = Some(Win::Delete(b)),
+            Ask::Lock => self.ask_lock(),
+            Ask::Unlock => self.ask_unlock(),
+            Ask::Continue(id) => self.go_on_with(id),
+            Ask::Forget(id) => {
+                let f = self.branches.locks.list.iter().find(|f| f.note.lock.id == id).cloned();
+                self.branches.win = f.map(|f| Win::Forget(Box::new(f)));
+            }
         }
     }
 
@@ -125,12 +156,10 @@ impl Gui {
             return;
         }
         let Some(r) = self.app.as_ref().and_then(|a| a.remote.as_ref()) else { return };
-        let mut goal = r.store.goal.clone();
-        goal.project.role = r.store.role();
-        goal.branch = b.map_or_else(|| Branch::main(&goal.project.main), |b| *b);
         // the paths and the approved commands may be others by now
-        goal.server = r.server.clone();
-        self.fetch_project(goal);
+        let mut goal = r.goal_now();
+        goal.branch = b.map_or_else(|| Branch::main(&goal.project.main), |b| *b);
+        self.fetch_with(goal, self.app.as_ref().map(Carry::of));
     }
 
     fn goal(&self) -> Option<Goal> {
@@ -138,9 +167,9 @@ impl Gui {
     }
 
     // On a thread of its own; `poll_branches` goes on when it is done.
-    fn begin(&mut self, goal: &Goal, what: &str, not: &'static str, f: impl FnOnce(&Client, &dyn Fn(String)) -> Result<Done, Trouble> + Send + 'static) {
+    pub(crate) fn begin(&mut self, server: &Server, what: &str, not: &'static str, f: impl FnOnce(&Client, &dyn Fn(String)) -> Result<Done, Trouble> + Send + 'static) {
         let said = Arc::new(Mutex::new(what.to_string()));
-        let (client, text, ctx) = (Client::new(&goal.server), said.clone(), self.ctx.clone());
+        let (client, text, ctx) = (Client::new(server), said.clone(), self.ctx.clone());
         let job = Job::start(&self.ctx, move || {
             f(&client, &|t| {
                 *text.lock().unwrap() = t;
@@ -151,9 +180,31 @@ impl Gui {
         self.branches.doing = Some(Doing { said, not, job });
     }
 
-    fn say(&mut self, title: &str, text: String) {
-        if let Some(app) = &mut self.app {
-            app.message = Some(Message { title: title.into(), text, offer: None });
+    pub(crate) fn say(&mut self, title: &str, text: String) {
+        match &mut self.app {
+            Some(app) => app.message = Some(Message { title: title.into(), text, offer: None }),
+            // the start page has a line for it
+            None => self.error = Some(format!("{title}. {text}")),
+        }
+    }
+
+    // What waits until everything that was typed is at the server.
+    fn poll_first(&mut self) {
+        let Some((since, _)) = &self.branches.first else { return };
+        let since = *since;
+        let Some(app) = &mut self.app else { return self.branches.first = None };
+        let typed = app.has_unsent();
+        let Some(r) = &app.remote else { return self.branches.first = None };
+        if typed || r.store.has_unsent() {
+            if let Some(why) = r.typing.late(since) {
+                self.branches.first = None;
+                self.say("Not done", format!("Not done: {why}."));
+            }
+            return self.ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        match self.branches.first.take() {
+            Some((_, First::Lock)) => self.lock_now(),
+            None => {}
         }
     }
 
@@ -169,6 +220,10 @@ impl Gui {
                     app.status = format!("{} is deleted", b.name);
                 }
             }
+            Ok(Done::Locked(h)) => self.show_locked(*h),
+            Ok(Done::Sent(s)) => self.sent(s),
+            Ok(Done::Unlocked(b)) => self.unlocked(*b),
+            Ok(Done::Forgotten) => self.forgotten(),
             Err(e) if self.branches.win.is_some() => self.branches.wrong = Some(format!("{not}. {e}.")),
             Err(e) => self.say(not, format!("{e}.")),
         }
@@ -176,12 +231,9 @@ impl Gui {
 
     pub fn branch_windows(&mut self, ui: &mut Ui) {
         self.poll_branches();
-        if self.app.is_none() {
-            (self.branches.win, self.branches.doing) = (None, None);
-            return;
-        }
+        self.poll_first();
         // another branch on its way: nobody types into the old one meanwhile
-        if let Some(o) = &self.opening {
+        if let Some(o) = self.opening.as_ref().filter(|_| self.app.is_some()) {
             let mut stop = false;
             window(ui, "opening", |ui| {
                 title(ui, &format!("Opening {}", o.goal.branch.name));
@@ -194,8 +246,8 @@ impl Gui {
             }
             return;
         }
-        if let Some(d) = &self.branches.doing {
-            let said = d.said.lock().unwrap().clone();
+        let said = self.branches.doing.as_ref().map(|d| d.said.lock().unwrap().clone());
+        if let Some(said) = said.or_else(|| self.branches.first.as_ref().map(|_| "sending what you typed".into())) {
             window(ui, "doing", |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -210,6 +262,11 @@ impl Gui {
             Some(Win::Delete(b)) => {
                 let b = b.clone();
                 self.delete_window(ui, b);
+            }
+            Some(Win::Unlock(_)) => self.unlock_window(ui),
+            Some(Win::Forget(f)) => {
+                let f = f.clone();
+                self.forget_window(ui, &f);
             }
         }
     }
@@ -240,7 +297,7 @@ impl Gui {
             self.branches.win = None;
         } else if yes && let Some(goal) = self.goal() {
             let at = Place { project: goal.project.id.clone(), branch: b.id.clone() };
-            self.begin(&goal, "Deleting the branch", "The branch was not deleted", move |c, _| {
+            self.begin(&goal.server, "Deleting the branch", "The branch was not deleted", move |c, _| {
                 match c.delete_branch(&at) {
                     // the answer was lost: is it still there?
                     Err(e) if e.is_lost() && c.branches(&at.project).is_ok_and(|all| all.iter().all(|x| x.id != at.branch)) => {}
@@ -253,7 +310,7 @@ impl Gui {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::gui::tests::click;
     use crate::remote::team::{MAIN, Team};
@@ -263,43 +320,43 @@ mod tests {
 
     impl Window {
         // The project as this person sees it.
-        fn person(name: &str, t: &Team, who: &str) -> Window {
+        pub fn person(name: &str, t: &Team, who: &str) -> Window {
             let mut w = Window::of(name, t.server_of(who));
             w.open();
             w.until("joined", |g| g.app.as_ref().unwrap().remote.as_ref().is_some_and(|r| !r.branches.is_empty()));
             w
         }
 
-        fn ask(&mut self, a: Ask) {
+        pub fn ask(&mut self, a: Ask) {
             self.app().request = Some(Request::Branch(a));
             self.turn();
         }
 
-        fn here(&mut self) -> String {
+        pub fn here(&mut self) -> String {
             self.app().remote.as_ref().map_or(String::new(), |r| r.store.branch().name)
         }
 
-        fn branch(&mut self, id: u32) -> Box<Branch> {
+        pub fn branch(&mut self, id: u32) -> Box<Branch> {
             let id = crate::remote::team::uuid(id);
             Box::new(self.app().remote.as_ref().unwrap().branches.iter().find(|b| b.id.to_string() == id).unwrap().clone())
         }
 
         // The branch with this number, or main.
-        fn go(&mut self, id: u32) {
+        pub fn go(&mut self, id: u32) {
             let b = self.branch(id);
             let name = b.name.clone();
             self.ask(Ask::Open((!b.main).then_some(b)));
             self.until("the branch", |g| g.opening.is_none() && g.app.as_ref().unwrap().remote.as_ref().is_some_and(|r| r.store.branch().name == name && !r.branches.is_empty()));
         }
 
-        fn file(&mut self, p: &str) {
+        pub fn file(&mut self, p: &str) {
             let p = self.app().cfg.dir.join(p);
             self.app().source.open(&p);
             self.until("live", |g| g.app.as_ref().unwrap().source.buf.live);
         }
 
         // As if it was typed.
-        fn write(&mut self, text: &str) {
+        pub fn write(&mut self, text: &str) {
             self.app().source.buf.text = text.into();
             self.app().source.typed = Some(true);
         }

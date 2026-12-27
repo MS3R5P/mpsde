@@ -22,7 +22,7 @@ const BUNDLE: usize = 32 * 1024 * 1024;
 pub type Content = Arc<[u8]>;
 
 // The SHA-256 of a content, as 64 digits.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[serde(try_from = "String", into = "String")]
 pub struct Sha(Arc<str>);
 

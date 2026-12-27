@@ -340,6 +340,11 @@ impl Remote {
         }
     }
 
+    // All contents that are here.
+    pub fn contents(&self) -> HashMap<Sha, Content> {
+        self.state().shown.files.values().map(|f| (f.sha.clone(), f.content.clone())).collect()
+    }
+
     pub fn place(&self) -> Place {
         self.inner.place.clone()
     }

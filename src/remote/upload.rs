@@ -25,8 +25,8 @@ pub struct Plan {
 
 pub struct Item {
     pub path: String,
-    from: PathBuf,
-    executable: bool,
+    pub from: PathBuf,
+    pub executable: bool,
     // the .mpsde file without its [paths]
     text: Option<String>,
 }
@@ -36,9 +36,15 @@ const BUILD: &str = "a build folder";
 const LINK: &str = "a link";
 const OTHER: &str = "not a file";
 
-pub fn look(dir: &Path) -> Plan {
+// Only what is there.
+pub fn walk(dir: &Path) -> Plan {
     let mut p = Plan { dir: dir.into(), files: Vec::new(), folders: Vec::new(), size: 0, left_out: Vec::new(), problems: Vec::new(), paths: Paths::default() };
     p.folder(dir, "");
+    p
+}
+
+pub fn look(dir: &Path) -> Plan {
+    let mut p = walk(dir);
     let projects: Vec<usize> = (0..p.files.len()).filter(|i| names::is_project_name(&p.files[*i].path) && !p.files[*i].path.contains('/')).collect();
     match projects[..] {
         [i] => p.project_file(i),

@@ -460,6 +460,14 @@ impl Gui {
                     let save = Btn::new("Save").ink().busy(busy).enabled(dirty && !busy).show(ui).clicked();
                     if save && app.remote.is_some() {
                         *message = save_remote(app, &mut self.servers, draft, &cfg, self.page.base.as_ref().map_or(0, |b| b.1)).err();
+                    } else if save && app.locked.is_some() {
+                        *message = Some(match save_locked(app, &mut self.servers, draft, &cfg) {
+                            Ok(()) => {
+                                (*draft, saved) = (app.cfg.file.clone(), true);
+                                if app.session_outdated() { "Saved. Tool changes start with the next Debug." } else { "Saved." }.into()
+                            }
+                            Err(e) => e,
+                        });
                     } else if save {
                         match draft.save_to(&app.files, &cfg.path) {
                             Ok(()) => {
@@ -514,17 +522,30 @@ impl Gui {
     }
 }
 
+// The paths of this PC go to servers.toml, all else into the folder.
+fn save_locked(app: &mut App, servers: &mut Servers, draft: &ProjectFile, cfg: &Config) -> Result<(), String> {
+    let Some(h) = &app.locked else { return Ok(()) };
+    if draft.paths != cfg.file.paths {
+        let now = keep_paths(servers, &h.server, &h.note.project.slug, draft)?;
+        app.server_changed(now);
+    }
+    if (ProjectFile { paths: cfg.file.paths.clone(), ..draft.clone() }) != cfg.file { app.save_locked_project(draft.clone()) } else { Ok(()) }
+}
+
+fn keep_paths(servers: &mut Servers, server: &Server, slug: &str, draft: &ProjectFile) -> Result<Server, String> {
+    if crate::remote::session::has_relative(&draft.paths) {
+        return Err("Not saved: the paths have to be full ones, from / on.".into());
+    }
+    servers.keep(server, |s| {
+        s.projects.insert(slug.into(), draft.paths.clone());
+    })
+}
+
 // The paths of this PC go to servers.toml, all else to the server. Its answer comes later.
 fn save_remote(app: &mut App, servers: &mut Servers, draft: &ProjectFile, cfg: &Config, base: u64) -> Result<(), String> {
     let Some(r) = &app.remote else { return Ok(()) };
     if draft.paths != cfg.file.paths {
-        if crate::remote::session::has_relative(&draft.paths) {
-            return Err("Not saved: the paths have to be full ones, from / on.".into());
-        }
-        let (slug, paths) = (r.store.goal.project.slug.clone(), draft.paths.clone());
-        let now = servers.keep(&r.server, |s| {
-            s.projects.insert(slug, paths);
-        })?;
+        let now = keep_paths(servers, &r.server, &r.store.goal.project.slug, draft)?;
         app.server_changed(now);
     }
     if (ProjectFile { paths: cfg.file.paths.clone(), ..draft.clone() }) != cfg.file {

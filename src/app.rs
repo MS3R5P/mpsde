@@ -227,6 +227,8 @@ pub enum Offer {
     StopDebugging,
     // the branch main of the remote project
     OpenMain,
+    // a copy of it to work on alone
+    Lock,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -246,6 +248,8 @@ pub struct App {
     pub files: Workspace,
     // the project is on a server
     pub remote: Option<crate::remote::session::Session>,
+    // the project is a copy of a server's branch: a local one, until it is unlocked
+    pub locked: Option<crate::remote::lock::Held>,
     // MDB or the OPEN-ICSP box
     pub mdb: Option<Probe<Tag>>,
     pub target: Target,
@@ -357,6 +361,7 @@ impl App {
             cfg,
             files: files.clone(),
             remote: None,
+            locked: None,
             mdb: None,
             target: Target::Off,
             busy: None,
@@ -799,7 +804,7 @@ impl App {
         self.poll_cond();
         self.poll_mods();
         // the folder of a remote project is only for building
-        if self.remote.is_none() {
+        if self.remote.is_none() && self.locked.is_none() {
             self.poll_git();
         }
         self.poll_remote();
@@ -1054,7 +1059,7 @@ impl App {
     // no change here: it writes what the editor already shows.
     pub fn may_change(&mut self, title: &str) -> bool {
         if let Some(why) = self.no_changes() {
-            self.cannot(title, format!("{why}."));
+            self.message = Some(Message { title: title.into(), text: format!("{why}. Lock makes a copy to work on alone, and what you change there you can publish as a branch."), offer: Some(Offer::Lock) });
             return false;
         }
         if !self.debugging() {
@@ -1063,6 +1068,18 @@ impl App {
         let text = format!("Files cannot be changed while they are in an active debug session. Stop debugging first: that disconnects {}.", self.cfg.tool);
         self.message = Some(Message { title: title.into(), text, offer: Some(Offer::StopDebugging) });
         false
+    }
+
+    // True, and said so: the project cannot go away now.
+    pub fn is_debugged(&mut self, title: &str) -> bool {
+        if self.build.running {
+            self.cannot(title, "It is being built: wait until that is done.".into());
+        } else if self.debugging() || self.chain.is_some() {
+            self.message = Some(Message { title: title.into(), text: format!("It is in an active debug session. Stop debugging first: that disconnects {}.", self.cfg.tool), offer: Some(Offer::StopDebugging) });
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn save_file(&mut self, p: &Path, overwrite: bool) -> bool {
@@ -1087,7 +1104,7 @@ impl App {
         }
     }
 
-    fn save_all(&mut self) -> bool {
+    pub(crate) fn save_all(&mut self) -> bool {
         self.source.dirty_files().iter().all(|p| self.save_file(p, false))
     }
 
@@ -1098,7 +1115,7 @@ impl App {
         }
     }
 
-    fn restore_unsaved_in(&mut self, dir: &Path) {
+    pub(crate) fn restore_unsaved_in(&mut self, dir: &Path) {
         let mut h = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&self.cfg.path, &mut h);
         let r = match self.source.restore_left(dir, &format!("{:016x}", std::hash::Hasher::finish(&h))) {
@@ -1459,6 +1476,7 @@ impl App {
             Offer::Delete(p) if self.has_unsent() => self.delete_later(&p),
             Offer::Delete(p) => self.delete_path(&p),
             Offer::OpenMain => self.request = Some(Request::Branch(Ask::Open(None))),
+            Offer::Lock => self.request = Some(Request::Branch(Ask::Lock)),
             Offer::StopDebugging => {
                 self.disconnect();
                 self.status = "debugging stopped: the files can be changed".into();
@@ -1652,6 +1670,10 @@ impl App {
         if self.remote.is_some() {
             return self.build_remote(clean, Then::Build);
         }
+        // the answer goes on with it
+        if self.locked_asks(clean) {
+            return;
+        }
         self.run_build(clean);
     }
 
@@ -1678,7 +1700,7 @@ impl App {
         let ctx = self.ctx.clone();
         let wake = ctx.clone();
         // a remote project's folder stays until the build is over, also when the project is closed
-        let folder = self.remote.as_ref().map(|r| r.work.clone());
+        let folder = self.remote.as_ref().map(|r| r.work.clone()).or_else(|| self.locked.as_ref().map(|h| h.work.clone()));
         let run = move |cmd: &str| {
             lines.lock().unwrap().push(format!("$ {cmd}"));
             let child = Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).current_dir(&dir).env("PATH", build_path()).stdout(Stdio::piped()).spawn();
@@ -1733,7 +1755,7 @@ impl App {
             self.status = "build OK".into();
             self.reload_elf();
             // a remote project has no ELF when it is opened: main() shows after the first build
-            if self.remote.is_some()
+            if (self.remote.is_some() || self.locked.is_some())
                 && self.source.path.is_none()
                 && let Some((f, l)) = self.symbols.get("main").and_then(|s| self.lines.location(s.address))
             {
@@ -1773,6 +1795,12 @@ impl App {
     pub fn enable_software_breakpoints(&mut self) {
         if self.remote.is_some() {
             self.enable_remote_software_breakpoints();
+            self.notice = self.session_outdated().then_some(Notice::NewSession);
+            return;
+        }
+        if self.locked.is_some() {
+            self.enable_locked_software_breakpoints();
+            self.request = self.no_settings().is_none().then_some(Request::SoftwareBreakpointsOn);
             self.notice = self.session_outdated().then_some(Notice::NewSession);
             return;
         }

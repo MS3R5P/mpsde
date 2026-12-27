@@ -10,6 +10,7 @@ pub mod fake;
 pub mod host;
 pub mod line;
 pub mod live;
+pub mod lock;
 pub mod look;
 pub mod names;
 pub mod servers;

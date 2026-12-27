@@ -5,6 +5,7 @@
 // /tmp is open to every user of this PC, and paths come from a server. So: the folders belong to this
 // user alone, nothing on the way is a link, and each name is opened from the folder before it.
 
+use crate::remote::api::Uuid;
 use crate::remote::names;
 use crate::remote::store::Tree;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
@@ -14,6 +15,7 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // In each lock file. Only what has one next to it is ever deleted.
 const MARK: &str = "An MPSDE window builds a remote project in the folder of this name.\n";
@@ -26,6 +28,8 @@ pub struct Work {
     lock: std::fs::File,
     // what this window wrote, and how it looked right after that
     written: Mutex<BTreeMap<String, Written>>,
+    // a lock's: it stays until `finish`
+    stays: AtomicBool,
 }
 
 struct Written {
@@ -120,7 +124,7 @@ pub fn delete_left_over() {
     delete_left_over_in(Path::new("/tmp"));
 }
 
-fn delete_left_over_in(tmp: &Path) {
+pub(super) fn delete_left_over_in(tmp: &Path) {
     // nothing is made here only to look
     let there = tmp.canonicalize().is_ok_and(|t| t.join(format!("mpsde-{}", rustix::process::getuid().as_raw())).symlink_metadata().is_ok());
     let Some(base) = there.then(|| base(tmp).ok()).flatten() else { return };
@@ -154,9 +158,69 @@ impl Work {
                 }
             }
             rustix::fs::mkdir(&dir, Mode::RWXU).map_err(|e| format!("{}: {e}", dir.display()))?;
-            return Ok(Work { dir, base, name, lock, written: Mutex::default() });
+            return Ok(Work { dir, base, name, lock, written: Mutex::default(), stays: AtomicBool::new(false) });
         }
         Err(format!("no free folder for the build in {}", base.display()))
+    }
+
+    // The folder of a project that is locked (lock.rs), with what is in it. Its lock file says so,
+    // and nothing else here ever deletes a folder with such a file.
+    pub fn for_lock(tmp: &Path, name: &str, id: &Uuid) -> Result<Work, String> {
+        if name.is_empty() || name.len() > 200 || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) {
+            return Err("the server's or project's name cannot be a folder's".into());
+        }
+        let base = base(tmp)?;
+        let (dir, path) = (base.join(name), base.join(format!("{name}.lock")));
+        let bad = |e: Errno| format!("{}: {e}", path.display());
+        let fd = rustix::fs::open(&path, OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR).map_err(bad)?;
+        let mut lock = std::fs::File::from(fd);
+        lock.try_lock().map_err(|_| "another MPSDE window has this lock open")?;
+        let (a, b) = (rustix::fs::fstat(&lock).map_err(bad)?, rustix::fs::lstat(&path).map_err(bad)?);
+        if a.st_ino != b.st_ino || a.st_dev != b.st_dev || !is(&a, FileType::RegularFile) {
+            return Err(format!("{} is not a lock file", path.display()));
+        }
+        let (mut text, mark) = (String::new(), format!("A project locked in MPSDE is in the folder of this name: {id}\n"));
+        lock.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        match rustix::fs::lstat(&dir) {
+            // a restart may have emptied /tmp
+            Err(Errno::NOENT) => rustix::fs::mkdir(&dir, Mode::RWXU).map_err(|e| named(&dir.to_string_lossy(), e))?,
+            Err(e) => return Err(named(&dir.to_string_lossy(), e)),
+            Ok(s) if !is(&s, FileType::Directory) || s.st_uid != rustix::process::getuid().as_raw() => return Err(format!("{} is not a folder of yours", dir.display())),
+            Ok(_) => {}
+        }
+        if text != mark {
+            // of its own, or cleaned up. Anything else is not ours
+            if !text.is_empty() {
+                return Err(format!("{} belongs to something else", path.display()));
+            }
+            lock.write_all(mark.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        Ok(Work { dir, base, name: name.into(), lock, written: Mutex::default(), stays: AtomicBool::new(true) })
+    }
+
+    // The folder goes with the last one who has it.
+    pub fn finish(&self) {
+        self.stays.store(false, Ordering::Relaxed);
+    }
+
+    pub fn is_over(&self) -> bool {
+        !self.stays.load(Ordering::Relaxed)
+    }
+
+    // These files and folders are there then; the others stay.
+    pub fn put<'a>(&self, files: impl Iterator<Item = (&'a str, &'a [u8], bool)>, folders: &[String]) -> Result<(), String> {
+        let top = rustix::fs::open(&self.dir, FOLDER, Mode::empty()).map_err(|e| named(&self.dir.to_string_lossy(), e))?;
+        for (p, content, executable) in files {
+            names::check(p, false).map_err(|e| format!("{p}: {e}"))?;
+            let (dir, name) = split(p);
+            let d = walk(&top, dir, true).map_err(|e| named(p, e))?.ok_or_else(|| format!("{p}: its folder is not there"))?;
+            write(&d, name, content, executable).map_err(|e| named(p, e))?;
+        }
+        for p in folders {
+            names::check(p, true).map_err(|e| format!("{p}: {e}"))?;
+            walk(&top, p, true).map_err(|e| named(p, e))?;
+        }
+        Ok(())
     }
 
     // Is the lock still the file of this name? What cleans up /tmp may have deleted it.
@@ -220,7 +284,7 @@ impl Work {
 
 impl Drop for Work {
     fn drop(&mut self) {
-        if self.is_ours() {
+        if self.is_over() && self.is_ours() {
             delete(&self.base, &self.name);
         }
     }

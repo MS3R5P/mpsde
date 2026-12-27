@@ -7,6 +7,7 @@ use crate::egui::{self, Frame, Margin, RichText, Ui, vec2};
 use crate::gui::{Gui, start_note, start_row};
 use crate::icons::Icon;
 use crate::remote::api::{Me, Project, Role};
+use crate::lock_page::{Asked, Carry};
 use crate::remote::branches::Branch;
 use crate::remote::client::{Client, Trouble};
 use crate::remote::look::Job;
@@ -25,6 +26,8 @@ use std::sync::{Arc, Mutex};
 // A project on its way from a server, or a folder on its way to one.
 pub struct Opening {
     pub goal: Goal,
+    // from the folder that was open until now
+    carry: Option<Carry>,
     step: Step,
     said: Arc<Mutex<String>>,
     // ends what is still being read or sent
@@ -152,6 +155,10 @@ impl Gui {
 
     // Read a project of a server; `poll_opening` shows it when it is here.
     pub fn fetch_project(&mut self, goal: Goal) {
+        self.fetch_with(goal, None);
+    }
+
+    pub fn fetch_with(&mut self, goal: Goal, carry: Option<Carry>) {
         self.error = None;
         let (client, said) = (Client::new(&goal.server), Arc::new(Mutex::new("asking the server".to_string())));
         let stop = client.stop.clone();
@@ -170,7 +177,7 @@ impl Gui {
             })?;
             Ok((work, opened))
         });
-        self.opening = Some(Opening { goal, step: Step::Open(job), said, stop });
+        self.opening = Some(Opening { goal, carry, step: Step::Open(job), said, stop });
     }
 
     pub fn poll_opening(&mut self) {
@@ -184,8 +191,9 @@ impl Gui {
                 Some(Ok((work, Opened::Project(store)))) => {
                     // from now on the project itself says when to stop
                     o.stop = Arc::default();
+                    let carry = o.carry.take();
                     self.opening = None;
-                    self.show_remote(*store, work);
+                    self.show_remote(*store, work, carry);
                 }
                 Some(Err(e)) => {
                     let text = failed(o, &e);
@@ -230,7 +238,7 @@ impl Gui {
     }
 
     // A project of a server takes the place of what this window shows.
-    fn show_remote(&mut self, store: Remote, work: Work) {
+    fn show_remote(&mut self, store: Remote, work: Work, carry: Option<Carry>) {
         let name = store.name();
         let mut session = Session::new(store, work, &self.ctx);
         // another window may have approved commands since the list was read
@@ -243,6 +251,9 @@ impl Gui {
                 self.leave_project();
                 if let Some(dir) = &self.keep_in {
                     app.restore_kept(dir);
+                }
+                if let Some(c) = carry {
+                    c.put(&mut app);
                 }
                 self.app = Some(app);
                 self.shortcuts_changed();
@@ -326,16 +337,15 @@ impl Gui {
     // The commands of a remote project run on this PC, so the user sees them first.
     fn commands_window(&mut self, ui: &mut Ui) {
         let Some(app) = &mut self.app else { return };
-        let Some((commands, r)) = app.remote.as_ref().and_then(|r| Some((r.ask.clone()?, r))) else { return };
-        let before = r.server.approved.get(&r.store.goal.approval()).cloned();
-        let author = r.store.goal.branch.created_by.as_ref().filter(|p| p.username != r.store.goal.me).map(|p| format!(" The branch {} was written by {}: it is their code that runs then. A yes counts for this branch only.", r.store.branch().name, p.display_name)).unwrap_or_default();
+        let Some(Asked { commands, before, place, author }) = app.commands_asked() else { return };
+        let author = author.map(|(branch, who)| format!(" The branch {branch} was written by {who}: it is their code that runs then. A yes counts for this branch only.")).unwrap_or_default();
         let c = theme::c();
         let (mut yes, mut no) = (false, false);
         window(ui, "commands", |ui| {
             let title = if before.is_some() { "The project's commands have changed" } else { "Run this project's commands?" };
             ui.label(RichText::new(title).font(theme::semibold(15.0)));
             ui.add_space(10.0);
-            let text = format!("They come from {} on {} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.{author}", r.store.name(), r.server.address);
+            let text = format!("They come from {place} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.{author}");
             ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap());
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 let old = before.unwrap_or_default();
@@ -372,6 +382,15 @@ impl Gui {
     // Exactly what was shown is remembered.
     pub fn let_run(&mut self, commands: Commands) {
         let Some(app) = &mut self.app else { return };
+        if let Some(h) = &app.locked {
+            let (server, id) = (h.server.clone(), h.approval().to_string());
+            let kept = self.servers.keep(&server, |s| drop(s.approved.insert(id, commands)));
+            app.commands_seen(kept.as_ref().ok().cloned());
+            if let Err(e) = kept {
+                app.status = e;
+            }
+            return;
+        }
         let Some(r) = &app.remote else { return };
         let id = r.store.goal.approval();
         // those for branches that are gone are of no use any more
@@ -741,7 +760,7 @@ pub(crate) mod tests {
         assert!(w.app().message.take().is_some_and(|m| m.text.contains("You are a contributor")));
         w.app().ask_delete(&main);
         w.app().rename_path(&main, "x.c");
-        assert!(w.app().message.take().is_some_and(|m| m.offer.is_none() && m.text.contains("contributor")));
+        assert!(w.app().message.take().is_some_and(|m| matches!(m.offer, Some(crate::app::Offer::Lock)) && m.text.contains("contributor")));
         // software breakpoints: for this session, and nothing goes to the server
         w.app().enable_software_breakpoints();
         assert!(w.app().cfg.software_breakpoints && !w.app().cfg.file.tool.software_breakpoints);

@@ -7,6 +7,7 @@ use crate::egui::{self, Align2, Rect, RichText, Sense, Ui, pos2, vec2};
 use crate::icons::{self, Icon};
 use crate::project::{self, Config, ProjectFile};
 use crate::branch_page::Branches;
+use crate::remote::api::Uuid;
 use crate::remote::branches::Branch;
 use crate::remote::look::Looks;
 use crate::remote::servers::{Fingerprint, Server, Servers};
@@ -58,6 +59,8 @@ pub enum Leave {
     Open(PathBuf),
     // another branch of the remote project; None: main
     Branch(Option<Box<Branch>>),
+    // a locked project that is on this PC
+    Lock(Uuid),
 }
 
 pub struct Leaving {
@@ -182,14 +185,21 @@ impl Gui {
             return true;
         }
         let (since, asks) = self.leaving.take().map_or_else(|| (Instant::now(), false), |l| (l.since, l.asks));
-        if !self.app.as_mut().is_some_and(|a| a.has_unsent()) {
+        // a locked project stays locked, and that is said
+        let asks = asks || self.app.as_ref().is_some_and(|a| a.locked.is_some());
+        if self.may_go() {
             return true;
         }
         self.leaving = Some(Leaving { to, since, asks, now: false });
         false
     }
 
-    fn leave(&mut self, to: Leave) {
+    // Without a word.
+    fn may_go(&mut self) -> bool {
+        !self.app.as_mut().is_some_and(|a| a.locked.is_some() || a.has_unsent())
+    }
+
+    pub(crate) fn leave(&mut self, to: Leave) {
         match to {
             Leave::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Leave::Close => {
@@ -199,6 +209,7 @@ impl Gui {
             }
             Leave::Open(p) => self.open_project(&p),
             Leave::Branch(b) => self.open_branch(b),
+            Leave::Lock(id) => self.go_on_with(id),
         }
         self.ctx.request_repaint();
     }
@@ -207,6 +218,10 @@ impl Gui {
         let Some(l) = self.leaving.as_ref().filter(|l| l.asks && !l.now) else { return };
         let to = l.to.clone();
         let Some(app) = &self.app else { return };
+        if let Some(h) = &app.locked {
+            let text = format!("Your copy of {} stays as it is, also when this PC restarts, and nobody else sees what you changed. To go on, choose it under Locked on the start page.", h.note.lock.branch);
+            return self.locked_leaving(ui, to, &text);
+        }
         let (texts, letters) = app.remote.as_ref().map_or((0, 0), |r| r.typing.live.unsent());
         let what = if letters == 1 { "1 letter".into() } else if letters > 0 { format!("{letters} letters") } else { "Changes".to_string() };
         let kept = app.remote.as_ref().is_some_and(|r| r.typing.keep.is_some());
@@ -237,7 +252,7 @@ impl Gui {
     // The window is to be closed, or MPSDE quit from the Dock or with Cmd+Q. Not while a frame is
     // drawn: a minimized window has none.
     pub fn watch_closing(&mut self) {
-        let sent = !self.app.as_mut().is_some_and(|a| a.has_unsent());
+        let sent = self.may_go();
         #[cfg(target_os = "macos")]
         let quit = crate::mac::quit_asked();
         #[cfg(not(target_os = "macos"))]
@@ -281,6 +296,7 @@ impl Gui {
         self.terminal = None;
         self.error = None;
         self.opening = None;
+        (self.branches.win, self.branches.first) = (None, None);
         self.page.draft = None;
     }
 
@@ -448,6 +464,13 @@ impl Gui {
                 });
             }
             ui.add_space(36.0);
+            if self.has_locks() {
+                let rows = self.branches.locks.list.len().min(3) as f32;
+                let area = Rect::from_min_size(ui.cursor().min - vec2(12.0, 0.0), vec2(column.width() + 24.0, 32.0 + rows * 56.0));
+                ui.allocate_rect(area, Sense::hover());
+                start_list(ui, area, "Locked", |_| {}, |ui| self.lock_list(ui));
+                ui.add_space(28.0);
+            }
             // the rows reach 12 past the text on both sides, so their names line up with the title
             let lists = Rect::from_min_max(ui.cursor().min - vec2(12.0, 0.0), column.max + vec2(12.0, 0.0));
             let (local, remote) = lists.split_left_right_at_fraction(0.5);

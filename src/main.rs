@@ -18,6 +18,7 @@ mod mcp;
 mod mods;
 mod gui;
 mod icons;
+mod lock_page;
 mod icsp;
 mod mdb;
 mod palette;
