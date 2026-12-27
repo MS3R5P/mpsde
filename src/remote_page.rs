@@ -543,6 +543,7 @@ pub(crate) mod tests {
             if let Some(a) = &mut self.g.app {
                 a.poll();
             }
+            self.g.watch_closing();
             draw(&mut self.g, vec![]).into_iter().map(|t| t.0).collect()
         }
 

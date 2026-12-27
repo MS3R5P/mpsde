@@ -1743,7 +1743,7 @@ impl App {
                 // who else is in this text
                 for o in others.iter().take(4) {
                     let line = 1 + self.source.buf.text.chars().take(o.head).filter(|c| *c == '\n').count() as u32;
-                    if ui.add(egui::Label::new(RichText::new(&o.name).font(theme::semibold(12.0)).color(person(&o.username))).sense(Sense::click())).on_hover_text(format!("{} is in line {line}. Click to go there", o.username)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if ui.add(egui::Label::new(RichText::new(&o.name).font(theme::semibold(12.0)).color(theme::c().people[o.color])).sense(Sense::click())).on_hover_text(format!("{} is in line {line}. Click to go there", o.username)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         go_to = Some(line);
                     }
                 }
@@ -2209,19 +2209,13 @@ pub fn put_text(ctx: &egui::Context, id: Id, mut state: egui::text_edit::TextEdi
     state.store(ctx, id);
 }
 
-// The color of somebody who is in the same text: always the same one.
-fn person(username: &str) -> Color32 {
-    let all = &theme::c().people;
-    all[username.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % all.len()]
-}
-
 // Where the others are: what they selected, their cursor, and their name behind the end of the line,
 // where it covers no text. On a line that goes on past the edge the name shows at the mouse.
 fn draw_others(ui: &Ui, galley: &egui::Galley, at: egui::Pos2, others: &[crate::remote::typing::Other], below: &mut Vec<egui::Shape>) {
     let (p, view, mouse) = (ui.painter(), ui.clip_rect(), ui.input(|i| i.pointer.hover_pos()));
     let mut tags: Vec<(usize, f32)> = Vec::new();
     for o in others {
-        let color = person(&o.username);
+        let color = theme::c().people[o.color];
         let spot = |i: usize| {
             let l = galley.layout_from_cursor(egui::text::CCursor::new(i));
             (l.row, galley.rows.get(l.row).map_or(0.0, |r| r.pos.x + r.x_offset(l.column)) + at.x)

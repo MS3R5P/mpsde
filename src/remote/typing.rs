@@ -79,9 +79,26 @@ struct Spots {
 pub struct Other {
     pub username: String,
     pub name: String,
+    // which one of the theme's
+    pub color: usize,
     // characters, as egui counts
     pub head: usize,
     pub anchor: usize,
+}
+
+// Everybody has a color of their own, as long as there are enough, and mostly always the same one.
+fn colors<'a>(people: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let n = theme::c().people.len();
+    let mut out = HashMap::new();
+    let mut used = vec![0; n];
+    for p in people.collect::<std::collections::BTreeSet<_>>() {
+        let first = p.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % n;
+        let least = used.iter().min().copied().unwrap_or(0);
+        let i = (0..n).map(|i| (first + i) % n).find(|i| used[*i] == least).unwrap_or(first);
+        used[i] += 1;
+        out.insert(p, i);
+    }
+    out
 }
 
 fn byte_of(text: &str, at: usize) -> usize {
@@ -161,13 +178,13 @@ impl Typing {
         };
         let kept = if self.has_unsent() { " What is not sent is kept on this PC and goes to the server when there is a connection." } else { "" };
         if let Some(why) = self.live.over() {
-            return (true, format!("Not connected{left}"), format!("{why}. Click to try again.{kept}"));
+            return (true, format!("Server: not connected{left}"), format!("{why}. Click to try again.{kept}"));
         }
         if let Some(t) = self.live.away.filter(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(2))) {
             let since = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let ago = crate::git::ago(since);
             let ago = if ago == "now" { String::new() } else { format!(" for {ago}") };
-            return (true, format!("No connection{ago}{left}"), format!("{}. You can go on typing in the texts that are open. Click to try now.{kept}", self.live.why()));
+            return (true, format!("Server: no connection{ago}{left}"), format!("{}. You can go on typing in the texts that are open. Click to try now.{kept}", self.live.why()));
         }
         let mut names: Vec<&str> = self.live.peers.iter().filter(|p| p.peer != self.live.me).map(|p| p.name.as_str()).collect();
         names.sort();
@@ -175,9 +192,9 @@ impl Typing {
         let here = if names.is_empty() { "Nobody else is in the project now".into() } else { format!("In the project now: {}", names.join(", ")) };
         let slow = self.unsent.is_some_and(|u| u.elapsed() > Duration::from_secs(2));
         match self.live.is_in() {
-            true if slow => (false, format!("Connected{left}"), here),
-            true => (false, if names.is_empty() { "Connected".into() } else { format!("Connected, {} other{} here", names.len(), if names.len() == 1 { "" } else { "s" }) }, here),
-            false => (false, "Connecting".into(), self.live.why().into()),
+            true if slow => (false, format!("Server: connected{left}"), here),
+            true => (false, if names.is_empty() { "Server: connected".into() } else { format!("Server: connected, {} other{} here", names.len(), if names.len() == 1 { "" } else { "s" }) }, here),
+            false => (false, "Server: connecting".into(), self.live.why().into()),
         }
     }
 
@@ -495,10 +512,11 @@ impl App {
             let x = t.live.texts.get(&t.shown.as_ref().filter(|_| self.source.buf.live)?.0)?;
             let d = x.doc.as_ref().filter(|d| d.text().len() == self.source.buf.text.len())?;
             let text = &self.source.buf.text;
+            let colors = colors(t.live.peers.iter().filter(|p| p.peer != t.live.me).map(|p| p.username.as_str()));
             let one = |(peer, (head, anchor)): (&u32, &(Place, Place))| {
                 let p = t.live.peers.iter().find(|p| p.peer == *peer)?;
                 let (head, anchor) = (d.find(head)?, d.find(anchor)?);
-                Some(Other { username: p.username.clone(), name: p.name.clone(), head: char_of(text, head), anchor: char_of(text, anchor) })
+                Some(Other { username: p.username.clone(), name: p.name.clone(), color: colors.get(p.username.as_str()).copied().unwrap_or(0), head: char_of(text, head), anchor: char_of(text, anchor) })
             };
             Some(x.cursors.iter().filter_map(one).collect())
         };
@@ -654,6 +672,9 @@ mod tests {
         b.app().source.scroll_to = Some(150);
         a.wait_for("ben K.");
         b.wait_for("ana K.");
+        // and never in the color of somebody else
+        let all = colors(["ana", "ben", "cora", "dora", "emil", "filip"].into_iter());
+        assert_eq!(all.values().collect::<std::collections::HashSet<_>>().len(), 6);
         let o = b.app().others_here();
         assert_eq!((o.len(), text.chars().skip(o[0].anchor).take(o[0].head - o[0].anchor).collect::<String>()), (1, "line150".into()));
         // the selection is typed over, and taken back: only one's own
@@ -780,7 +801,7 @@ mod tests {
         w.types(" more");
         w.until("away", |g| g.app.as_ref().unwrap().remote.as_ref().unwrap().typing.live.away.is_some());
         assert!(!w.turn().iter().any(|s| s == "Unsaved" || s == "Save"));
-        w.wait_for("No connection, 5 letters in 1 file not sent");
+        w.wait_for("Server: no connection, 5 letters in 1 file not sent");
         // a crash now would lose nothing
         let start = Instant::now();
         while std::fs::read_dir(w.dir.join("unsaved")).unwrap().flatten().all(|f| std::fs::read_to_string(f.path()).is_ok_and(|t| !t.contains("one more"))) {
@@ -795,7 +816,7 @@ mod tests {
         // closing asks
         w.app().request = Some(crate::app::Request::Close);
         w.wait_for("Not everything you typed is on the server");
-        assert!(w.turn().iter().any(|s| s.starts_with("5 letters in 1 file did not get there yet. It is kept on this PC")));
+        assert!(w.turn().iter().any(|s| s.starts_with("5 letters in 1 file did not get there yet. What is missing is kept on this PC")));
         w.click_last("Stay");
         assert!(w.g.app.is_some() && !w.turn().iter().any(|s| s.starts_with("Not everything")));
         w.app().request = Some(crate::app::Request::Close);

@@ -57,6 +57,7 @@ pub enum Leave {
 pub struct Leaving {
     pub to: Leave,
     since: Instant,
+    asks: bool,
     // the person said that it is to be done all the same
     pub now: bool,
 }
@@ -174,11 +175,11 @@ impl Gui {
         if self.leaving.as_ref().is_some_and(|l| l.now) {
             return true;
         }
-        let since = self.leaving.take().map_or_else(Instant::now, |l| l.since);
+        let (since, asks) = self.leaving.take().map_or_else(|| (Instant::now(), false), |l| (l.since, l.asks));
         if !self.app.as_mut().is_some_and(|a| a.has_unsent()) {
             return true;
         }
-        self.leaving = Some(Leaving { to, since, now: false });
+        self.leaving = Some(Leaving { to, since, asks, now: false });
         false
     }
 
@@ -196,19 +197,9 @@ impl Gui {
     }
 
     pub fn leaving_window(&mut self, ui: &mut Ui) {
-        let Some(l) = &self.leaving else { return };
-        if l.now {
-            return;
-        }
-        let (to, late) = (l.to.clone(), l.since.elapsed() > GRACE);
-        let sent = !self.app.as_mut().is_some_and(|a| a.has_unsent());
-        let Some(app) = self.app.as_ref().filter(|_| !sent) else {
-            self.leaving = None;
-            return self.leave(to);
-        };
-        if !late {
-            return ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
+        let Some(l) = self.leaving.as_ref().filter(|l| l.asks && !l.now) else { return };
+        let to = l.to.clone();
+        let Some(app) = &self.app else { return };
         let (texts, letters) = app.remote.as_ref().map_or((0, 0), |r| r.typing.live.unsent());
         let what = if letters == 1 { "1 letter".into() } else if letters > 0 { format!("{letters} letters") } else { "Changes".to_string() };
         let kept = app.remote.as_ref().is_some_and(|r| r.typing.keep.is_some());
@@ -216,7 +207,7 @@ impl Gui {
         crate::remote_page::window(ui, "leaving", |ui| {
             ui.label(RichText::new("Not everything you typed is on the server").font(theme::semibold(15.0)));
             ui.add_space(10.0);
-            let after = if kept { "It is kept on this PC, and offered to you when you open this project again." } else { "It would be lost." };
+            let after = if kept { "What is missing is kept on this PC, and offered to you when you open this project again." } else { "It would be lost: MPSDE cannot keep it on this PC." };
             let text = format!("{what} in {texts} file{} did not get there yet. {after}", if texts == 1 { "" } else { "s" });
             ui.add(egui::Label::new(RichText::new(text).color(theme::c().tx2)).wrap());
             ui.add_space(18.0);
@@ -236,20 +227,38 @@ impl Gui {
         }
     }
 
-    // The window is to be closed, or MPSDE quit from the Dock or with Cmd+Q.
-    fn watch_closing(&mut self, ui: &Ui) {
-        let window = ui.input(|i| i.viewport().close_requested());
+    // The window is to be closed, or MPSDE quit from the Dock or with Cmd+Q. Not while a frame is
+    // drawn: a minimized window has none.
+    pub fn watch_closing(&mut self) {
+        let sent = !self.app.as_mut().is_some_and(|a| a.has_unsent());
         #[cfg(target_os = "macos")]
         let quit = crate::mac::quit_asked();
         #[cfg(not(target_os = "macos"))]
         let quit = false;
-        if !window && !quit {
-            return;
+        #[cfg(target_os = "macos")]
+        crate::mac::may_quit(sent || self.leaving.as_ref().is_some_and(|l| l.now));
+        if self.ctx.input(|i| i.viewport().close_requested()) || quit {
+            if !self.may_leave(Leave::Quit) {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if quit {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-        if !self.may_leave(Leave::Quit) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if quit {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        match &mut self.leaving {
+            Some(l) if l.now => {}
+            Some(l) if sent => {
+                let to = l.to.clone();
+                self.leaving = None;
+                self.leave(to);
+            }
+            // now it asks, so it has to be seen
+            Some(l) if !l.asks && l.since.elapsed() > GRACE => {
+                l.asks = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Some(l) if !l.asks => self.ctx.request_repaint_after(Duration::from_millis(50)),
+            _ => {}
         }
     }
 
@@ -534,6 +543,7 @@ impl eframe::App for Gui {
         if let Some(app) = &mut self.app {
             app.poll();
         }
+        self.watch_closing();
         if let Some(b) = &self.bridge {
             while let Ok(call) = b.calls.try_recv() {
                 let r = match &mut self.app {
@@ -595,9 +605,6 @@ impl Gui {
         if let Some(p) = dialog::picked(&self.ctx, new_id()) {
             self.new_project(p);
         }
-        self.watch_closing(ui);
-        #[cfg(target_os = "macos")]
-        crate::mac::may_quit(!self.app.as_mut().is_some_and(|a| a.has_unsent()));
         self.handle_keys(ui);
         match &mut self.app {
             Some(app) => app.draw(ui),
