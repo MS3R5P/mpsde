@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod client;
+pub mod doc;
 #[cfg(test)]
 pub mod fake;
 pub mod look;
