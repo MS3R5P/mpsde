@@ -1373,6 +1373,13 @@ mod tests {
         w.all[0].live.cursor(&id(1), None);
         w.run(150);
         assert_eq!(there(&w), None);
+        // whoever comes back sees it again, though nobody moved
+        w.all[0].live.cursor(&id(1), Some((4, 0)));
+        w.run(150);
+        w.cut(1);
+        w.all[1].cut = false;
+        w.settle();
+        assert!(there(&w).is_some());
         // and whoever is gone has none
         w.all[0].live.cursor(&id(1), Some((4, 0)));
         w.run(150);

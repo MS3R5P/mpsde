@@ -596,7 +596,7 @@ impl crate::remote::session::Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::egui::{Event as Ev, Key, Modifiers};
     use crate::gui::tests::draw;
@@ -624,25 +624,25 @@ mod tests {
     }
 
     impl Window {
-        fn events(&mut self, events: Vec<Ev>) -> Vec<(String, egui::Rect)> {
+        pub fn events(&mut self, events: Vec<Ev>) -> Vec<(String, egui::Rect)> {
             self.app().poll();
             draw(&mut self.g, events)
         }
 
-        fn types(&mut self, text: &str) {
+        pub fn types(&mut self, text: &str) {
             self.events(vec![Ev::Text(text.into())]);
         }
 
-        fn key(&mut self, key: Key, modifiers: Modifiers) {
+        pub fn key(&mut self, key: Key, modifiers: Modifiers) {
             self.events(vec![Ev::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
         }
 
-        fn text(&mut self) -> String {
+        pub fn text(&mut self) -> String {
             self.app().source.buf.text.clone()
         }
 
         // The cursor and the other end of the selection: what is before each.
-        fn at(&mut self, head: &str, anchor: &str) {
+        pub fn at(&mut self, head: &str, anchor: &str) {
             let id = source_id(self.app().source.path.as_ref().unwrap());
             self.g.ctx.memory_mut(|m| m.request_focus(id));
             let text = self.text();
@@ -654,14 +654,14 @@ mod tests {
             self.turn();
         }
 
-        fn selected(&mut self) -> String {
+        pub fn selected(&mut self) -> String {
             let id = source_id(self.app().source.path.as_ref().unwrap());
             let r = egui::TextEdit::load_state(&self.g.ctx, id).unwrap().cursor.char_range().unwrap();
             let [a, b] = r.sorted_cursors().map(|c| c.index.0);
             self.text().chars().skip(a).take(b - a).collect()
         }
 
-        fn unsent(&mut self) -> bool {
+        pub fn unsent(&mut self) -> bool {
             self.app().remote.as_ref().unwrap().typing.live.unsent().1 > 0 || self.app().source.typed.is_some()
         }
     }

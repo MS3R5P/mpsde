@@ -37,6 +37,8 @@ pub struct Conn {
     // closed here: what still comes is not read
     closed: bool,
     channels: BTreeMap<u32, (String, u32)>,
+    // where they are in which text
+    cursors: BTreeMap<String, (Value, Value)>,
     last: u32,
     // how many bad edits and carries came
     bad: u32,
@@ -258,23 +260,29 @@ impl Host {
             "text.close" => {
                 let c = self.conns.get_mut(&conn).unwrap();
                 let ch = v["ch"].as_u64().unwrap() as u32;
-                if c.channels.remove(&ch).is_some() {
+                if let Some((file, _)) = c.channels.remove(&ch) {
                     c.out.push(Said::Text(json!({ "type": "text.closed", "ch": ch, "reason": "asked", "code": null, "n": null }).to_string()));
+                    self.cursor(conn, &file, Value::Null, Value::Null);
                 }
             }
             "cursor" => {
                 let Some((file, _)) = self.conns[&conn].channels.get(&(v["ch"].as_u64().unwrap() as u32)).cloned() else { return };
-                for (_, c) in self.conns.iter_mut().filter(|c| *c.0 != conn) {
-                    for ch in c.channels.iter().filter(|x| x.1.0 == file).map(|x| *x.0).collect::<Vec<_>>() {
-                        c.out.push(Said::Text(json!({ "type": "cursor", "ch": ch, "peer": conn, "head": v["head"], "anchor": v["anchor"] }).to_string()));
-                    }
-                }
+                self.cursor(conn, &file, v["head"].clone(), v["anchor"].clone());
             }
             t => panic!("{t}"),
         }
     }
 
+    // The others who have the text open hear of it, and whoever opens it later.
+    fn cursor(&mut self, conn: u32, file: &str, head: Value, anchor: Value) {
+        for (_, c) in self.conns.iter_mut().filter(|c| *c.0 != conn) {
+            c.show(file, conn, &(head.clone(), anchor.clone()));
+        }
+        self.conns.get_mut(&conn).unwrap().cursors.insert(file.into(), (head, anchor));
+    }
+
     fn open(&mut self, conn: u32, v: &Value, writes: bool) {
+        let others: Vec<_> = self.conns.iter().filter(|c| *c.0 != conn && c.1.joined).filter_map(|(p, c)| Some((*p, c.cursors.get(v["file"].as_str()?)?.clone()))).collect();
         let c = self.conns.get_mut(&conn).unwrap();
         let (ch, file) = (v["ch"].as_u64().unwrap() as u32, v["file"].as_str().unwrap().to_string());
         assert!(c.joined && ch > c.last && v["epoch"].is_null() == v["sv"].is_null());
@@ -300,6 +308,7 @@ impl Host {
         m.extend(s.rev.to_be_bytes());
         m.extend(state);
         c.out.push(Said::Binary(m));
+        others.iter().for_each(|(p, at)| c.show(&file, *p, at));
     }
 
     // The third one ends the connection.
@@ -385,6 +394,12 @@ impl Shared {
 }
 
 impl Conn {
+    fn show(&mut self, file: &str, peer: u32, at: &(Value, Value)) {
+        for ch in self.channels.iter().filter(|x| x.1.0 == file).map(|x| *x.0) {
+            self.out.push(Said::Text(json!({ "type": "cursor", "ch": ch, "peer": peer, "head": at.0, "anchor": at.1 }).to_string()));
+        }
+    }
+
     fn pass(&mut self, file: &str, rev: u64, peer: u32, u: &[u8]) {
         for (ch, _) in self.channels.iter().filter(|x| x.1.0 == file) {
             let mut m = vec![0x82];

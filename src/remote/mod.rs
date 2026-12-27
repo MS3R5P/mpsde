@@ -13,6 +13,8 @@ pub mod live;
 pub mod lock;
 pub mod look;
 pub mod names;
+#[cfg(test)]
+mod real;
 pub mod servers;
 pub mod session;
 pub mod store;

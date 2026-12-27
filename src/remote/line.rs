@@ -14,7 +14,11 @@ use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::Cl
 use tungstenite::{Error, Message, WebSocket};
 
 // 9.1: without a sign of the server for so long the connection is dead
-const SILENT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(45) };
+fn silent() -> Duration {
+    // the tests do not wait for so long, except those with a real server
+    Duration::from_secs(if cfg!(test) && std::env::var_os("MPSDE_TRY").is_none() { 3 } else { 45 })
+}
+
 // 9.1: longer than all a server sends, also the list of a branch with very many files
 const MESSAGE: usize = 64 * 1024 * 1024;
 // so much waits for the window at most
@@ -168,7 +172,7 @@ impl Work {
 
     // Until it ends: with which code, and why.
     fn carry(&mut self, ws: &mut WebSocket<Tls>) -> (u16, String) {
-        let mut heard = Instant::now();
+        let (mut heard, silent) = (Instant::now(), silent());
         loop {
             let stop = self.stop.load(Ordering::Relaxed);
             let out = std::mem::take(&mut *self.both.out.lock().unwrap());
@@ -216,10 +220,10 @@ impl Work {
                 Err(Error::Io(e)) if e.kind() == ErrorKind::WouldBlock => true,
                 Err(e) => return ended(e),
             };
-            if heard.elapsed() >= SILENT {
+            if heard.elapsed() >= silent {
                 return (1006, "nothing was heard of the server any more".into());
             }
-            self.wait(ws, full, heard + SILENT);
+            self.wait(ws, full, heard + silent);
         }
     }
 
