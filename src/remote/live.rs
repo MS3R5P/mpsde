@@ -24,7 +24,7 @@ const EDIT_SIZE: usize = 2 * 1024 * 1024;
 const VECTOR_SIZE: usize = 64 * 1024;
 
 // What the connection says.
-#[derive(Debug)]
+#[derive(PartialEq, Debug)]
 pub enum Got {
     Up,
     Text(String),

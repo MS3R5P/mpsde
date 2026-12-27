@@ -7,6 +7,7 @@ pub mod doc;
 pub mod fake;
 #[cfg(test)]
 pub mod host;
+pub mod line;
 pub mod live;
 pub mod look;
 pub mod names;

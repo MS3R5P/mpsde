@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tungstenite::{WebSocket, handshake::derive_accept_key, protocol::Role};
 
 fn authority() -> &'static (Issuer<'static, KeyPair>, CertificateDer<'static>) {
     static CA: OnceLock<(Issuer<'static, KeyPair>, CertificateDer<'static>)> = OnceLock::new();
@@ -90,7 +91,7 @@ pub struct Fake {
     pub asked: Arc<Mutex<Vec<Asked>>>,
 }
 
-type Stream = StreamOwned<ServerConnection, TcpStream>;
+pub type Stream = StreamOwned<ServerConnection, TcpStream>;
 
 impl Fake {
     // `reply` writes the whole answer, and may do that badly.
@@ -161,6 +162,15 @@ fn read_request(s: &mut Stream) -> Option<Asked> {
     }
     let mut first = head.split(' ');
     Some(Asked { method: first.next()?.into(), path: first.next()?.into(), head, body })
+}
+
+// The server's side of a live connection.
+pub fn websocket<'a>(a: &Asked, s: &'a mut Stream) -> WebSocket<&'a mut Stream> {
+    let key = a.head.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
+    let said = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", derive_accept_key(key.as_bytes()));
+    s.write_all(said.as_bytes()).unwrap();
+    s.flush().unwrap();
+    WebSocket::from_raw_socket(s, Role::Server, None)
 }
 
 pub fn http(status: u16, body: impl AsRef<[u8]>) -> Vec<u8> {

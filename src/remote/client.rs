@@ -14,6 +14,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tungstenite::handshake::{client::generate_key, derive_accept_key};
 
 // The version of API.md this was written for.
 pub const PROTOCOL: u32 = 1;
@@ -193,11 +194,12 @@ fn refused_certificate(e: &rustls::Error, shown: Fingerprint) -> Trouble {
 
 // ---- the connection
 
-// A TCP connection that never waits longer than it may.
+// A TCP connection that never waits longer than it may, or, for live typing, that never waits.
 pub struct Timed {
-    tcp: TcpStream,
+    pub tcp: TcpStream,
     end: Instant,
     stop: Arc<AtomicBool>,
+    live: bool,
 }
 
 impl Timed {
@@ -217,6 +219,9 @@ fn silent(e: io::Error) -> io::Error {
 
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.live {
+            return self.tcp.read(buf);
+        }
         self.tcp.set_read_timeout(Some(self.left()?))?;
         self.tcp.read(buf).map_err(silent)
     }
@@ -224,6 +229,9 @@ impl Read for Timed {
 
 impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.live {
+            return self.tcp.write(buf);
+        }
         self.tcp.set_write_timeout(Some(self.left()?))?;
         self.tcp.write(buf).map_err(silent)
     }
@@ -266,7 +274,7 @@ fn connect(address: &Address, confirmed: Option<&Fingerprint>, time: Duration, s
     }
     let tcp = tcp.ok_or_else(|| no(last))?;
     let _ = tcp.set_nodelay(true);
-    let mut timed = Timed { tcp, end, stop: stop.clone() };
+    let mut timed = Timed { tcp, end, stop: stop.clone(), live: false };
     let mut tls = ClientConnection::new(Arc::new(config), name).map_err(|e| no(e.to_string()))?;
     while tls.is_handshaking() {
         if let Err(e) = tls.complete_io(&mut timed) {
@@ -386,6 +394,49 @@ impl Client {
             200..=299 => Ok(body),
             300..=399 => Err(answer("it points to another address, which MPSDE does not follow")),
             _ => Err(refusal(status, wait, &body)),
+        }
+    }
+}
+
+impl Client {
+    // The connection for live typing (9.1). What came after the answer's head already is given back
+    // with it. From here on it does not wait: whoever has it asks the system when there is something.
+    pub fn live(&self) -> Result<(Link, Vec<u8>), Trouble> {
+        let key = generate_key();
+        let head = format!("GET /api/v1/live HTTP/1.1\r\nHost: {}\r\nUser-Agent: mpsde/{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nMPSDE-Protocol: {PROTOCOL}\r\n{}\r\n", self.address, env!("CARGO_PKG_VERSION"), self.pat.header());
+        let mut link = connect(&self.address, self.confirmed.as_ref(), Duration::from_secs(20), &self.stop)?;
+        let stopped = |t| if self.stop.load(Ordering::Relaxed) { Trouble::Stopped } else { t };
+        let broke = |e: io::Error| stopped(Trouble::Connection { text: e.to_string(), sent: false });
+        link.write_all(head.as_bytes()).and_then(|_| link.flush()).map_err(broke)?;
+        let mut buf = Vec::new();
+        let mut part = [0; 4096];
+        loop {
+            let n = link.read(&mut part).map_err(broke)?;
+            buf.extend_from_slice(&part[..n]);
+            let mut headers = [httparse::EMPTY_HEADER; 64];
+            let mut h = httparse::Response::new(&mut headers);
+            match h.parse(&buf) {
+                Ok(httparse::Status::Complete(at)) if h.code == Some(101) => {
+                    let said = |name: &str| h.headers.iter().find(|x| x.name.eq_ignore_ascii_case(name)).and_then(|x| std::str::from_utf8(x.value).ok()).unwrap_or("").trim();
+                    if said("sec-websocket-accept") != derive_accept_key(key.as_bytes()) || !said("upgrade").eq_ignore_ascii_case("websocket") {
+                        return Err(answer("it did not understand the request for live typing"));
+                    }
+                    // neither was asked for
+                    if !said("sec-websocket-extensions").is_empty() || !said("sec-websocket-protocol").is_empty() {
+                        return Err(answer("it wants something for live typing that MPSDE does not know"));
+                    }
+                    buf.drain(..at);
+                    link.sock.tcp.set_nonblocking(true).map_err(broke)?;
+                    link.sock.live = true;
+                    return Ok((link, buf));
+                }
+                Ok(httparse::Status::Partial) if n > 0 && buf.len() < HEAD => {}
+                // an ordinary answer, or none at all: that is looked at where all others are
+                _ => {
+                    let (status, wait, body) = read_answer(&mut buf.chain(link), SHORT).map_err(stopped)?;
+                    return Err(if status < 400 { answer("it has no live typing") } else { refusal(status, wait, &body) });
+                }
+            }
         }
     }
 }
