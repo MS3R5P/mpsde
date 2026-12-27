@@ -122,7 +122,7 @@ impl Look {
         for f in &what.changes {
             let sides: Vec<_> = [&f.old, &f.new].into_iter().flatten().collect();
             let here: u64 = sides.iter().map(|s| s.size).sum();
-            if sides.iter().all(|s| s.kind == FileKind::Text && s.size <= TEXT) && size + here <= TEXTS {
+            if sides.iter().all(|s| s.kind != FileKind::Binary && s.size <= TEXT) && size + here <= TEXTS {
                 size += here;
                 wanted.extend(sides.iter().map(|s| s.sha256.clone()));
             }
@@ -135,7 +135,7 @@ impl Look {
                 None => Some(String::new()),
                 Some(s) => texts.get(&s.sha256).map(|t| String::from_utf8_lossy(t).into_owned()),
             };
-            let binary = [&f.old, &f.new].into_iter().flatten().any(|s| s.kind != FileKind::Text);
+            let binary = [&f.old, &f.new].into_iter().flatten().any(|s| s.kind == FileKind::Binary);
             let mut lines = match (of(&f.old), of(&f.new)) {
                 (Some(a), Some(b)) => Ok(diff(&a, &b)),
                 _ if binary => Err("It is no text, so there are no lines to show."),
@@ -860,6 +860,8 @@ mod tests {
             let (own, main) = (w.branch(one), w.branch(MAIN));
             w.ask(Ask::Merge(main, own));
             w.wait_for("only admins may bring that into another branch");
+            // what the admin changed can be seen
+            w.wait_for("+ name = \"Other\"");
             let all = w.turn();
             assert!(all.iter().any(|s| s.contains(helps) && s.contains("leaves the .mpsde file of main as it is")), "{all:?}");
             w.click_last("Merge");

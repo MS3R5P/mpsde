@@ -180,10 +180,10 @@ impl Asked {
                 [one] => one.to_string(),
                 [most @ .., last] => format!("{} and {last}", most.join(", ")),
             };
-            about += &if new.len() < all.len() { format!(" The branch {} was changed by {list} since you let it run.", b.name) } else { format!(" The branch {} was written by {list}.", b.name) };
+            about += &if new.len() < all.len() { format!(" The branch {} was changed by {list} since you let it run: it is their code that runs then.", b.name) } else { format!(" The branch {} was written by {list}: it is their code that runs then.", b.name) };
         }
         if !about.is_empty() {
-            about += " It is their code that runs then. A yes counts for this branch and these people only: MPSDE asks again when somebody else has changed it.";
+            about += " A yes counts for this branch and these people only: MPSDE asks again when somebody else has changed it.";
         }
         Asked { commands, before, place: format!("{} on {}", project.name, server.address), about }
     }
