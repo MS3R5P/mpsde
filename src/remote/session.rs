@@ -10,6 +10,7 @@ use crate::remote::client::Trouble;
 use crate::remote::names;
 use crate::remote::servers::{Commands, Server};
 use crate::remote::store::{Event, Remote, Tree};
+use crate::remote::typing::Typing;
 use crate::remote::work::Work;
 use crate::workspace::Workspace;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 pub struct Session {
     pub store: Arc<Remote>,
+    // the texts that are open for typing, and the connection for that
+    pub typing: Typing,
     // the server's entry in servers.toml, with the paths and the commands kept for its projects
     pub server: Server,
     // the folder is deleted with the last of these: a build that still runs has one
@@ -91,9 +94,10 @@ pub fn has_relative(p: &Paths) -> bool {
 }
 
 impl Session {
-    pub fn new(store: Remote, work: Work) -> Session {
+    pub fn new(store: Remote, work: Work, ctx: &egui::Context) -> Session {
         let server = store.server.clone();
-        Session { store: Arc::new(store), server, work: Arc::new(work), text: String::new(), rev: 0, wrong: None, software: false, ready: None, ask: None, building: None, saving: None, saved: None, putting: None }
+        let typing = Typing::new(&store, ctx);
+        Session { store: Arc::new(store), typing, server, work: Arc::new(work), text: String::new(), rev: 0, wrong: None, software: false, ready: None, ask: None, building: None, saving: None, saved: None, putting: None }
     }
 
     // The .mpsde file the server has, for this PC.
@@ -142,11 +146,6 @@ impl App {
     // Why the .mpsde file cannot be changed.
     pub fn no_settings(&self) -> Option<&'static str> {
         self.remote.as_ref().and_then(|r| r.store.no_settings())
-    }
-
-    // Why nothing can be typed into a source file.
-    pub fn no_typing(&self) -> Option<&'static str> {
-        self.remote.as_ref().and_then(|r| r.store.no_typing())
     }
 
     // Take the .mpsde file as it is on the server now.
@@ -252,6 +251,7 @@ impl App {
             // what is wrong is said when something is built, and in Settings
             let _ = self.take_config();
         }
+        self.poll_live();
         self.get_ready();
     }
 
@@ -274,6 +274,10 @@ impl App {
                     }
                 }
                 self.message = Some(Message { title, text, offer: None });
+                self.show_files();
+            }
+            Event::Followed { moved } => {
+                self.files_moved(moved);
                 self.show_files();
             }
             Event::Refreshed(n) => {

@@ -1,13 +1,19 @@
-// For the tests: a server with one project, as API.md describes it (C2 to C17), on top of `fake`.
+// For the tests: a server with one project, as API.md describes it (C2 to C18 and live
+// editing, which is in `host`), on top of `fake`.
 
 use crate::remote::api::{Content, Sha, bundle, tests::unbundle_all};
-use crate::remote::fake::{Asked, Cert, Fake, error, http};
+use crate::remote::fake::{Asked, Cert, Fake, Stream, error, http, websocket};
+use crate::remote::host::{Host, Said};
+use crate::remote::live::Give;
 use crate::remote::names;
-use crate::remote::servers::Server;
+use crate::remote::servers::{Server, tests::PAT};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tungstenite::{Error, Message, protocol::{CloseFrame, frame::coding::CloseCode}};
 
 #[derive(Clone)]
 pub struct Entry {
@@ -19,7 +25,6 @@ pub struct Entry {
     pub rev: u64,
 }
 
-#[derive(Default)]
 pub struct State {
     pub role: String,
     pub files: Vec<Entry>,
@@ -30,7 +35,19 @@ pub struct State {
     // do it, but break the connection before the answer. Used once.
     pub lose: Vec<String>,
     // how long each answer takes
-    pub slow: std::time::Duration,
+    pub slow: Duration,
+    // the texts are here, and `files` follows them
+    pub host: Host,
+    // somebody's role, where it is not `role`
+    pub roles: HashMap<String, String>,
+    // no live connections: those that are there break, and there are no new ones
+    pub down: bool,
+    // the live connections break
+    pub cuts: u32,
+    // what each version was made of
+    pub versions: Vec<Vec<(String, Sha)>>,
+    // the list as those who are connected know it
+    told: (Vec<(u32, String, u64)>, Vec<String>),
     ids: u32,
 }
 
@@ -49,12 +66,74 @@ impl State {
         let sha = Sha::of(content);
         self.contents.insert(sha.clone(), content.into());
         match self.files.iter_mut().find(|f| f.path == path) {
-            Some(f) => (f.sha, f.size, f.rev) = (sha, content.len(), f.rev + 1),
+            Some(f) => {
+                if self.host.texts.contains_key(&uuid(f.id)) {
+                    self.host.change(f.id, std::str::from_utf8(content).unwrap());
+                }
+                (f.sha, f.size, f.rev) = (sha, content.len(), f.rev + 1);
+            }
             None => {
                 self.ids += 1;
+                if !names::is_project_name(path) && !content.contains(&0) {
+                    self.host.add(self.ids, path, std::str::from_utf8(content).unwrap());
+                }
                 self.files.push(Entry { id: self.ids, path: path.into(), sha, size: content.len(), executable: false, rev: 1 });
             }
         }
+        self.settle();
+    }
+
+    // `files` takes what was typed, the texts of files that are gone go, and those who are connected
+    // hear of what is new in the list.
+    fn settle(&mut self) {
+        let gone: Vec<u32> = self.told.0.iter().map(|f| f.0).filter(|id| !self.files.iter().any(|f| f.id == *id)).collect();
+        for id in &gone {
+            if self.host.texts.contains_key(&uuid(*id)) {
+                self.host.delete(*id);
+            }
+        }
+        for f in &mut self.files {
+            let Some(t) = self.host.texts.get_mut(&uuid(f.id)) else { continue };
+            t.path = f.path.clone();
+            let content = t.doc.text().as_bytes();
+            if *self.contents[&f.sha] != *content {
+                (f.sha, f.size, f.rev) = (Sha::of(content), content.len(), f.rev + 1);
+                self.contents.insert(f.sha.clone(), content.into());
+            }
+        }
+        self.host.list = self.files.iter().filter(|f| !self.host.texts.contains_key(&uuid(f.id))).map(|f| self.entry(f)).collect();
+        let now: (Vec<_>, _) = (self.files.iter().map(|f| (f.id, f.path.clone(), f.rev)).collect(), self.folders.clone());
+        if now == self.told {
+            return;
+        }
+        let before = std::mem::replace(&mut self.told, now);
+        let mut changes: Vec<Value> = gone.iter().map(|id| json!({ "op": "remove", "id": uuid(*id) })).collect();
+        for f in &self.files {
+            match before.0.iter().find(|o| o.0 == f.id) {
+                None => changes.push(json!({ "op": "add", "file": self.entry(f) })),
+                Some(o) if o.1 != f.path => changes.push(json!({ "op": "move", "id": uuid(f.id), "path": f.path })),
+                Some(o) if o.2 != f.rev => changes.push(json!({ "op": "change", "file": self.entry(f) })),
+                _ => {}
+            }
+        }
+        changes.extend(self.folders.iter().filter(|f| !before.1.contains(f)).map(|f| json!({ "op": "folder_add", "path": f })));
+        changes.extend(before.1.iter().filter(|f| !self.folders.contains(f)).map(|f| json!({ "op": "folder_remove", "path": f })));
+        self.host.tree("edit", json!(changes));
+    }
+
+    fn role_of(&self, who: &str) -> &str {
+        self.roles.get(who).unwrap_or(&self.role)
+    }
+
+    // One turn of somebody's live connection.
+    fn live(&mut self, conn: u32, who: &str, said: Option<Give>) -> Vec<Said> {
+        self.host.role = self.role_of(who).into();
+        if self.role_of(who) == "contributor" { self.host.readers.insert(who.into()) } else { self.host.readers.remove(who) };
+        if let Some(g) = said {
+            self.host.on(conn, g);
+            self.settle();
+        }
+        self.host.take(conn)
     }
 
     pub fn text(&self, path: &str) -> Option<String> {
@@ -85,21 +164,31 @@ impl State {
         let v: Value = serde_json::from_slice(&a.body).unwrap_or_default();
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         let path = a.path.strip_prefix("/api/v1").unwrap();
+        let who = who(a);
+        let role = self.role_of(&who).to_string();
         if path == "/server" {
             return http(200, r#"{"name":"mpsde-server","version":"0.1.0","protocol":{"min":1,"max":1}}"#);
         }
         assert!(a.head.contains("\r\nMPSDE-Protocol: 1\r\n"));
         if path == "/me" {
-            return http(200, json!({ "person": { "username": "ana", "display_name": "Ana K." }, "pat": { "name": "x", "expires_at": null }, "projects": [{ "id": uuid(900), "name": "Motor control", "slug": "motor", "role": self.role, "main": uuid(901) }] }).to_string());
+            return http(200, json!({ "person": { "username": who, "display_name": format!("{who} K.") }, "pat": { "name": "x", "expires_at": null }, "projects": [{ "id": uuid(900), "name": "Motor control", "slug": "motor", "role": role, "main": uuid(901) }] }).to_string());
         }
         let path = path.strip_prefix(&format!("/projects/{}/", uuid(900))).unwrap();
         let rest = path.strip_prefix(&format!("branches/{}/", uuid(901))).unwrap_or(path);
-        let may = self.role != "contributor" || matches!(rest, "snapshot" | "contents" | "contents/fetch");
+        let may = role != "contributor" || matches!(rest, "snapshot" | "contents" | "contents/fetch" | "versions");
         if !may {
             return error(403, "forbidden", json!({}));
         }
         match (a.method.as_str(), rest) {
             ("POST", "snapshot") => http(200, json!({ "taken_at": "x", "version": null, "files": self.files.iter().map(|f| self.entry(f)).collect::<Vec<_>>(), "folders": self.folders }).to_string()),
+            ("POST", "versions") => {
+                let now: Vec<_> = self.files.iter().map(|f| (f.path.clone(), f.sha.clone())).collect();
+                let new = self.versions.last() != Some(&now);
+                if new {
+                    self.versions.push(now);
+                }
+                http(if new { 201 } else { 200 }, json!({ "version": { "id": uuid(500 + self.versions.len() as u32), "number": self.versions.len() } }).to_string())
+            }
             ("POST", "contents/fetch") => {
                 let all: Vec<(Sha, Content)> = v["sha256"].as_array().unwrap().iter().map(|s| Sha::try_from(s.as_str().unwrap().to_string()).unwrap()).map(|s| (s.clone(), self.contents[&s].clone())).collect();
                 http(200, bundle(&all))
@@ -152,7 +241,7 @@ impl State {
                 http(200, r#"{"deleted":1,"seq":1}"#)
             }
             ("PUT", "mpsde") => {
-                if self.role != "admin" {
+                if role != "admin" {
                     return error(403, "mpsde_admin_only", json!({}));
                 }
                 let p = text("path");
@@ -177,14 +266,62 @@ impl State {
     }
 }
 
+// The name is behind the PAT that all tests have.
+fn who(a: &Asked) -> String {
+    let name = a.head.lines().find_map(|l| l.strip_prefix("Authorization: Bearer ")).and_then(|p| p.strip_prefix(PAT)).unwrap_or("");
+    if name.is_empty() { "ana".into() } else { name.into() }
+}
+
+fn live(all: &Mutex<State>, a: &Asked, link: &mut Stream) {
+    static CONNS: AtomicU32 = AtomicU32::new(1);
+    let (conn, who) = (CONNS.fetch_add(1, Ordering::Relaxed), who(a));
+    let cuts = {
+        let mut s = all.lock().unwrap();
+        if s.down {
+            return;
+        }
+        s.host.connect(conn, &who);
+        s.cuts
+    };
+    let mut ws = websocket(a, link);
+    let _ = ws.get_mut().sock.set_read_timeout(Some(Duration::from_millis(1)));
+    loop {
+        let said = match ws.read() {
+            Ok(Message::Text(t)) => Some(Give::Text(t.to_string())),
+            Ok(Message::Binary(b)) => Some(Give::Binary(b.to_vec())),
+            Ok(_) => None,
+            Err(Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => None,
+            Err(_) => break,
+        };
+        let out = {
+            let mut s = all.lock().unwrap();
+            if s.down || s.cuts != cuts {
+                break;
+            }
+            s.live(conn, &who, said)
+        };
+        for m in out {
+            let _ = match m {
+                Said::Text(t) => ws.send(Message::text(t)),
+                Said::Binary(b) => ws.send(Message::binary(b)),
+                Said::Close(c) => ws.close(Some(CloseFrame { code: CloseCode::from(c), reason: "".into() })),
+            };
+        }
+    }
+    all.lock().unwrap().host.gone(conn);
+}
+
 impl Team {
     pub fn new(role: &str, files: &[(&str, &str)]) -> Team {
-        let mut s = State { role: role.into(), ..Default::default() };
+        let mut s = State { role: role.into(), files: Vec::new(), folders: Vec::new(), contents: HashMap::new(), instead: Vec::new(), lose: Vec::new(), slow: Duration::ZERO, host: Host::new(&[]), roles: HashMap::new(), down: false, cuts: 0, versions: Vec::new(), told: Default::default(), ids: 0 };
         files.iter().for_each(|(p, t)| s.put(p, t.as_bytes()));
         let state = Arc::new(Mutex::new(s));
         let cert = Cert::own(true);
         let all = state.clone();
         let fake = Fake::start(&cert, false, move |a, link| {
+            if a.path.ends_with("/live") {
+                return live(&all, a, link);
+            }
             let slow = all.lock().unwrap().slow;
             std::thread::sleep(slow);
             let mut s = all.lock().unwrap();
@@ -195,6 +332,7 @@ impl Team {
                 return;
             }
             let said = s.answer(a);
+            s.settle();
             if let Some(i) = s.lose.iter().position(here) {
                 s.lose.remove(i);
                 return;
@@ -210,5 +348,10 @@ impl Team {
 
     pub fn server(&self) -> Server {
         self.fake.server(Some(&self.cert))
+    }
+
+    // The same server for another person.
+    pub fn server_of(&self, who: &str) -> Server {
+        Server { pat: format!("{PAT}{who}").try_into().unwrap(), ..self.server() }
     }
 }

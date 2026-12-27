@@ -314,6 +314,20 @@ impl Client {
         self.entry(Request::new("PUT", at.path("mpsde")).json(json!({ "path": path, "text": text, "base_rev": base_rev })))
     }
 
+    // C18: the number of the version. False: nothing was changed since that one.
+    pub fn make_version(&self, at: &Place) -> Result<(u64, bool), Trouble> {
+        #[derive(Deserialize)]
+        struct Made {
+            version: Number,
+        }
+        #[derive(Deserialize)]
+        struct Number {
+            number: u64,
+        }
+        let (status, body) = self.ask(&Request::new("POST", at.path("versions")))?;
+        Ok((read::<Made>(body)?.version.number, status == 201))
+    }
+
     fn entry(&self, r: Request) -> Result<FileEntry, Trouble> {
         #[derive(Deserialize)]
         struct Changed {

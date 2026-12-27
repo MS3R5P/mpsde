@@ -8,6 +8,7 @@
 use crate::egui;
 use crate::remote::api::{Content, FileEntry, FileKind, Place, Project, Role, Sha, Snapshot, Uuid};
 use crate::remote::client::{Client, Trouble};
+use crate::remote::live::{Change, LiveFile};
 use crate::remote::names::{self, Clashes};
 use crate::remote::servers::Server;
 use crate::workspace::{Entry, Kind, Stamp, Store, Workspace};
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug)]
 pub struct File {
@@ -185,6 +186,9 @@ enum Task {
     // the oldest change in `pending`
     Change,
     Refresh(Option<Reply<Arc<Tree>>>),
+    // others changed something: get it without a word
+    Follow,
+    Version(Reply<(u64, bool)>),
     SaveProject { path: String, text: String, base: Option<u64>, reply: Reply<()> },
 }
 
@@ -195,6 +199,22 @@ pub enum Event {
     Refused { title: String, text: String, back: Option<(PathBuf, PathBuf)> },
     // read again because the user asked: how many files are others now
     Refreshed(usize),
+    // others changed files. `moved`: those that have another path now, from where to where
+    Followed { moved: Vec<(PathBuf, PathBuf)> },
+}
+
+// Not more often than this: the server lets nobody read everything all the time (30 a minute), and
+// builds need it too. Longer when only texts that are not open have others' typing in them.
+const FOLLOW: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(3) };
+const TYPING: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(30) };
+
+// What the live connection said about the list of files, until it is known whether it is new here.
+#[derive(Default)]
+struct News {
+    changes: Vec<Change>,
+    // when everything has to be read again at the latest
+    due: Option<Instant>,
+    last: Option<Instant>,
 }
 
 struct State {
@@ -209,6 +229,29 @@ struct State {
     doing: Option<String>,
     // saves of the .mpsde file on their way
     saving: usize,
+    name: String,
+    role: Role,
+    news: News,
+    // the texts that are open for typing, as they are here now: newer than any list of files
+    live: HashMap<Uuid, (Sha, Content)>,
+}
+
+impl State {
+    // The tree with the open texts as they are here.
+    fn with_live(&self, t: Arc<Tree>, now: SystemTime) -> Arc<Tree> {
+        let old = |f: &File| f.entry.as_ref().and_then(|e| self.live.get(&e.0)).is_some_and(|l| l.0 != f.sha);
+        if self.live.is_empty() || !t.files.values().any(old) {
+            return t;
+        }
+        let mut t = (*t).clone();
+        for (p, f) in &mut t.files {
+            if let Some((sha, content)) = f.entry.as_ref().and_then(|e| self.live.get(&e.0)).filter(|l| l.0 != f.sha) {
+                let since = self.shown.files.get(p).filter(|o| o.sha == *sha).map_or(now, |o| o.since);
+                (f.sha, f.content, f.since) = (sha.clone(), content.clone(), since);
+            }
+        }
+        Arc::new(t)
+    }
 }
 
 struct Inner {
@@ -245,7 +288,7 @@ impl Remote {
             return Err(Trouble::Here("The project has no .mpsde file".into()));
         }
         let tree = Arc::new(tree);
-        let state = State { confirmed: tree.clone(), pending: VecDeque::new(), shown: tree, built: None, held: false, events: Vec::new(), doing: None, saving: 0 };
+        let state = State { confirmed: tree.clone(), pending: VecDeque::new(), shown: tree, built: None, held: false, events: Vec::new(), doing: None, saving: 0, name: project.name.clone(), role: project.role, news: News::default(), live: HashMap::new() };
         let inner = Arc::new(Inner { client, place, root, state: Mutex::new(state), ctx });
         let (tasks, rx) = channel();
         let mine = inner.clone();
@@ -263,7 +306,25 @@ impl Remote {
     }
 
     pub fn role(&self) -> Role {
-        self.project.role
+        self.state().role
+    }
+
+    pub fn name(&self) -> String {
+        self.state().name.clone()
+    }
+
+    pub fn set_name(&self, name: String) {
+        self.state().name = name;
+    }
+
+    // Was it another one?
+    pub fn set_role(&self, role: Role) -> bool {
+        std::mem::replace(&mut self.state().role, role) != role
+    }
+
+    pub fn client(&self) -> Client {
+        // it is stopped on its own, not with what is read here
+        Client { stop: Arc::default(), ..self.inner.client.clone() }
     }
 
     // ---- what this person may not do, and why
@@ -276,10 +337,9 @@ impl Remote {
         (self.role() != Role::Admin).then_some("Only admins of the project change its .mpsde file")
     }
 
-    // Live editing (live.rs) will take the place of this: from then on it is None for all who may
-    // change files, and the editor sends what is typed.
+    // Whether this person types in main at all. Whether a text can be typed in now: typing.rs.
     pub fn no_typing(&self) -> Option<&'static str> {
-        Some(self.no_changes().unwrap_or("This MPSDE only shows the texts of a project on a server. Typing in them comes with live editing"))
+        self.no_changes()
     }
 
     // ---- for the window
@@ -324,6 +384,103 @@ impl Remote {
         self.task(Task::Refresh(None));
     }
 
+    // ---- live editing
+
+    // The text at this path that can be typed in.
+    pub fn text(&self, p: &Path) -> Option<Uuid> {
+        let r = self.inner.rel(p)?;
+        let s = self.state();
+        s.shown.files.get(&r).filter(|f| f.kind == FileKind::Text).and_then(|f| f.entry.as_ref()).map(|e| e.0.clone())
+    }
+
+    pub fn path_of(&self, file: &Uuid) -> Option<PathBuf> {
+        let s = self.state();
+        s.shown.files.iter().find(|(_, f)| f.entry.as_ref().is_some_and(|e| e.0 == *file)).map(|(p, _)| self.inner.root.join(p))
+    }
+
+    // Is this what the last build was made from? None: there was none, or the file is new.
+    pub fn is_built(&self, file: &Uuid, text: &str) -> Option<bool> {
+        let s = self.state();
+        let b = s.built.as_ref()?;
+        b.files.values().find(|f| f.entry.as_ref().is_some_and(|e| e.0 == *file)).map(|f| *f.content == *text.as_bytes())
+    }
+
+    // The open texts as they are here now, so that everything that reads a file sees them.
+    pub fn set_live<'a>(&self, texts: impl Iterator<Item = (&'a Uuid, &'a str)>) {
+        let mut s = self.state();
+        let mut live = HashMap::new();
+        for (id, t) in texts {
+            let new = match s.live.remove(id) {
+                Some(l) if *l.1 == *t.as_bytes() => l,
+                _ => (Sha::of(t.as_bytes()), t.as_bytes().into()),
+            };
+            live.insert(id.clone(), new);
+        }
+        s.live = live;
+        let now = SystemTime::now();
+        (s.confirmed, s.shown) = (s.with_live(s.confirmed.clone(), now), s.with_live(s.shown.clone(), now));
+    }
+
+    // Something in the list of files changed at the server; perhaps it is what was done here.
+    pub fn heard(&self, changes: Vec<Change>) {
+        self.state().news.changes.extend(changes);
+    }
+
+    // The whole list, after something was missed.
+    pub fn heard_all(&self, files: Vec<LiveFile>) {
+        let mut s = self.state();
+        let gone: Vec<Change> = s.confirmed.files.values().filter_map(|f| f.entry.as_ref()).filter(|e| !files.iter().any(|f| f.id == e.0)).map(|e| Change::Remove { id: e.0.clone() }).collect();
+        s.news.changes = files.into_iter().map(|file| Change::New { file }).chain(gone).collect();
+    }
+
+    // Read again when there is something new. When to call it again at the latest.
+    pub fn follow(&self) -> Option<Instant> {
+        let mut s = self.state();
+        let now = Instant::now();
+        // one's own changes are known here only when they are answered
+        if s.pending.is_empty() && s.saving == 0 && !s.news.changes.is_empty() {
+            let last = s.news.last;
+            let soon = |gap| last.map_or(now, |l| now.max(l + gap));
+            for c in std::mem::take(&mut s.news.changes) {
+                let t = &s.confirmed;
+                let find = |id: &Uuid| t.files.iter().find(|(_, f)| f.entry.as_ref().is_some_and(|e| e.0 == *id));
+                let due = match &c {
+                    Change::Add { file } | Change::New { file } => match find(&file.id) {
+                        Some((p, f)) if *p == file.path && f.kind == file.kind => {
+                            let old = f.entry.as_ref().is_some_and(|e| e.1 < file.rev);
+                            if !old || s.live.contains_key(&file.id) {
+                                continue;
+                            }
+                            soon(if file.kind == FileKind::Text { TYPING } else { FOLLOW })
+                        }
+                        _ => soon(FOLLOW),
+                    },
+                    Change::Move { id, path } if find(id).is_some_and(|(p, _)| p == path) => continue,
+                    Change::Remove { id } if find(id).is_none() => continue,
+                    Change::FolderAdd { path } if t.is_folder(path) => continue,
+                    Change::FolderRemove { path } if !t.folders.contains(path) => continue,
+                    _ => soon(FOLLOW),
+                };
+                s.news.due = Some(s.news.due.map_or(due, |d| d.min(due)));
+            }
+        }
+        let due = s.news.due?;
+        if due > now {
+            return Some(due);
+        }
+        (s.news.due, s.news.last) = (None, Some(now));
+        drop(s);
+        self.task(Task::Follow);
+        None
+    }
+
+    // The branch as it is now becomes a version.
+    pub fn make_version(&self) -> Receiver<Result<(u64, bool), Trouble>> {
+        let (tx, rx) = channel();
+        self.task(Task::Version(tx));
+        rx
+    }
+
     // One state of the whole project, with the changes made here so far.
     pub fn snapshot(&self) -> Receiver<Result<Arc<Tree>, Trouble>> {
         let (tx, rx) = channel();
@@ -365,9 +522,13 @@ impl Remote {
         match old {
             None => self.change(Op::Create { path, content, executable }),
             Some(f) if f.kind == FileKind::Binary => self.change(Op::Replace { path, content, base: f.entry.map(|e| e.1) }),
-            Some(f) if f.kind == FileKind::Text => Err(self.no_typing().unwrap_or("this is a text: change it in the editor").into()),
+            Some(f) if f.kind == FileKind::Text => Err(self.no_typing().unwrap_or("this is a text of the project: it is changed in the editor, by live editing").into()),
             Some(_) => Err("change it in Settings, Project".into()),
         }
+    }
+
+    pub fn is_project_file(&self, p: &Path) -> bool {
+        self.inner.rel(p).is_some_and(|p| names::is_project_name(&p))
     }
 
     pub fn is_binary(&self, p: &Path) -> bool {
@@ -462,24 +623,35 @@ impl Inner {
                 Task::Refresh(reply) => {
                     self.say(Some("reading the file list".into()));
                     let before = self.state.lock().unwrap().confirmed.clone();
-                    let r = self.reload();
+                    let r = self.reload(reply.is_some());
                     match (reply, r) {
                         (Some(to), r) => {
                             let _ = to.send(r);
                         }
                         (None, Ok(t)) => {
-                            let same = |p: &String, f: &File| before.files.get(p).is_some_and(|o| o.sha == f.sha);
+                            let live = self.state.lock().unwrap().live.clone();
+                            let same = |p: &String, f: &File| before.files.get(p).is_some_and(|o| o.sha == f.sha) || f.entry.as_ref().is_some_and(|e| live.contains_key(&e.0)) && before.files.contains_key(p);
                             let changed = t.files.iter().filter(|(p, f)| !same(p, f)).count() + before.files.keys().filter(|p| !t.files.contains_key(*p)).count();
                             self.tell(Event::Refreshed(changed));
                         }
                         (None, Err(e)) => self.tell(Event::Refused { title: "Not read again".into(), text: format!("{e}."), back: None }),
                     }
                 }
+                Task::Follow => {
+                    if self.reload(true).is_err() {
+                        // a little later once more
+                        self.state.lock().unwrap().news.due = Some(Instant::now() + 5 * FOLLOW);
+                    }
+                }
+                Task::Version(reply) => {
+                    self.say(Some("making a version".into()));
+                    let _ = reply.send(self.client.make_version(&self.place));
+                }
                 Task::SaveProject { path, text, base, reply } => {
                     self.say(Some("saving the project file".into()));
                     let mut r = self.client.save_project(&self.place, &path, &text, base).map(|_| ());
                     // read again: another text may be there now, also when it was refused
-                    if let Err(e) = self.reload() {
+                    if let Err(e) = self.reload(false) {
                         r = r.and(Err(e));
                     } else if r.as_ref().is_err_and(Trouble::is_lost) && self.state.lock().unwrap().confirmed.project_file().is_some_and(|(_, f)| *f.content == *text.as_bytes()) {
                         r = Ok(());
@@ -503,15 +675,27 @@ impl Inner {
     }
 
     // What the server has now becomes `confirmed`; the changes on their way stay on top of it.
-    fn reload(&self) -> Result<Arc<Tree>, Trouble> {
+    // `tell`: the window hears of it when files are others now, and always of those with another path.
+    fn reload(&self, tell: bool) -> Result<Arc<Tree>, Trouble> {
         let known = self.state.lock().unwrap().shown.clone();
         let t = Arc::new(read(&self.client, &self.place, &known, &|t| self.say(Some(t)))?);
         self.confirm(t.clone());
+        // others may have renamed files, or changed some
+        let mut s = self.state.lock().unwrap();
+        let paths: HashMap<&Uuid, &String> = s.shown.files.iter().filter_map(|(p, f)| Some((&f.entry.as_ref()?.0, p))).collect();
+        let moved = known.files.iter().filter_map(|(p, f)| paths.get(&f.entry.as_ref()?.0).filter(|n| **n != p).map(|n| (self.root.join(p), self.root.join(n)))).collect::<Vec<_>>();
+        let same = || known.files.len() == s.shown.files.len() && known.folders == s.shown.folders && known.files.iter().zip(&s.shown.files).all(|(a, b)| a.0 == b.0 && a.1.sha == b.1.sha);
+        if !moved.is_empty() || tell && !same() {
+            s.events.push(Event::Followed { moved });
+        }
+        drop(s);
         Ok(t)
     }
 
     fn confirm(&self, t: Arc<Tree>) {
         let mut s = self.state.lock().unwrap();
+        // the open texts are newer here
+        let t = s.with_live(t, SystemTime::now());
         s.confirmed = t.clone();
         let mut shown = t;
         for op in &s.pending {
@@ -540,7 +724,7 @@ impl Inner {
         let look = e.is_lost() || matches!(e.code(), "path_taken" | "changed" | "conflict" | "not_found" | "contents_missing");
         let mut text = format!("{e}.");
         if look {
-            match self.reload() {
+            match self.reload(false) {
                 Ok(t) if e.is_lost() && t.has(&op) => return,
                 Ok(_) => {}
                 Err(_) if e.is_lost() => text += " Nobody knows whether the server has done it: look again when it can be reached.",

@@ -212,8 +212,8 @@ impl Gui {
 
     // A project of a server takes the place of what this window shows.
     fn show_remote(&mut self, store: Remote, work: Work) {
-        let name = store.project.name.clone();
-        let mut session = Session::new(store, work);
+        let name = store.name();
+        let mut session = Session::new(store, work, &self.ctx);
         // another window may have approved commands since the list was read
         self.servers.refresh();
         if let Some(s) = self.servers.list.iter().find(|s| s.address == session.server.address && s.pat == session.server.pat) {
@@ -306,7 +306,7 @@ impl Gui {
             let title = if before.is_some() { "The project's commands have changed" } else { "Run this project's commands?" };
             ui.label(RichText::new(title).font(theme::semibold(15.0)));
             ui.add_space(10.0);
-            let text = format!("They come from {} on {} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.", r.store.project.name, r.server.address);
+            let text = format!("They come from {} on {} and run on this PC with your rights, together with the files they use, such as a Makefile. Let them run only if you trust the people who may change this project.", r.store.name(), r.server.address);
             ui.add(egui::Label::new(RichText::new(text).color(c.tx2)).wrap());
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 let old = before.unwrap_or_default();
@@ -490,7 +490,7 @@ fn works(me: &Me) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::Chain;
     use crate::gui::tests::{click, draw};
@@ -501,12 +501,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     // Only commands that do no harm, should one run without a yes.
-    const PROJECT: &str = "name = \"Motor\"\npic = \"\"\n[build]\ncommand = \"mkdir -p build && cat main.c src/*.c > build/app.elf\"\nclean = \"echo clean\"\nelf = \"build/app.elf\"\n";
+    pub const PROJECT: &str = "name = \"Motor\"\npic = \"\"\n[build]\ncommand = \"mkdir -p build && cat main.c src/*.c > build/app.elf\"\nclean = \"echo clean\"\nelf = \"build/app.elf\"\n";
     const FILES: [(&str, &str); 3] = [("motor.mpsde", PROJECT), ("main.c", "one\n"), ("src/a.c", "two\n")];
 
-    struct Window {
-        g: Gui,
-        dir: PathBuf,
+    pub struct Window {
+        pub g: Gui,
+        pub dir: PathBuf,
     }
 
     impl Drop for Window {
@@ -519,8 +519,12 @@ mod tests {
     impl Window {
         // The start page with this server in the list.
         fn new(name: &str, t: &Team) -> Window {
+            Window::of(name, t.server())
+        }
+
+        pub fn of(name: &str, server: Server) -> Window {
             let (dir, mut servers) = sample(name);
-            servers.put(None, t.server()).unwrap();
+            servers.put(None, server).unwrap();
             let ctx = egui::Context::default();
             theme::install(&ctx);
             theme::sync(&ctx);
@@ -530,14 +534,14 @@ mod tests {
             Window { g, dir }
         }
 
-        fn turn(&mut self) -> Vec<String> {
+        pub fn turn(&mut self) -> Vec<String> {
             if let Some(a) = &mut self.g.app {
                 a.poll();
             }
             draw(&mut self.g, vec![]).into_iter().map(|t| t.0).collect()
         }
 
-        fn until(&mut self, what: &str, f: impl Fn(&Gui) -> bool) {
+        pub fn until(&mut self, what: &str, f: impl Fn(&Gui) -> bool) {
             let t = Instant::now();
             while !f(&self.g) {
                 assert!(t.elapsed() < Duration::from_secs(20), "not yet: {what}; {:?} {:?}", self.g.error, self.g.app.as_ref().map(|a| (&a.status, a.build.lines.lock().unwrap().clone())));
@@ -546,7 +550,7 @@ mod tests {
             }
         }
 
-        fn wait_for(&mut self, text: &str) {
+        pub fn wait_for(&mut self, text: &str) {
             let t = Instant::now();
             loop {
                 let all = self.turn();
@@ -558,23 +562,23 @@ mod tests {
             }
         }
 
-        fn open(&mut self) {
+        pub fn open(&mut self) {
             self.wait_for("Motor control");
             click(&mut self.g, "Motor control");
             self.until("open", |g| g.app.is_some() || g.error.is_some());
             assert_eq!(self.g.error, None);
         }
 
-        fn app(&mut self) -> &mut App {
+        pub fn app(&mut self) -> &mut App {
             self.g.app.as_mut().unwrap()
         }
 
-        fn built(&mut self) -> bool {
+        pub fn built(&mut self) -> bool {
             self.until("built", |g| !g.app.as_ref().unwrap().build.running);
             self.app().build_result().unwrap()
         }
 
-        fn build_with_a_yes(&mut self) {
+        pub fn build_with_a_yes(&mut self) {
             self.app().start_build();
             self.wait_for("Run this project's commands?");
             click(&mut self.g, "Let them run");
@@ -586,12 +590,12 @@ mod tests {
             a.files.read(&a.cfg.dir.join(p)).unwrap()
         }
 
-        fn on_disk(&mut self, p: &str) -> Option<String> {
+        pub fn on_disk(&mut self, p: &str) -> Option<String> {
             std::fs::read_to_string(self.app().cfg.dir.join(p)).ok()
         }
 
         // The last text that is this: a window's button comes after its title.
-        fn click_last(&mut self, text: &str) {
+        pub fn click_last(&mut self, text: &str) {
             let r = draw(&mut self.g, vec![]).into_iter().rfind(|(t, _)| t == text).unwrap().1;
             for pressed in [true, false] {
                 draw(&mut self.g, vec![egui::Event::PointerMoved(r.center()), egui::Event::PointerButton { pos: r.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);

@@ -1329,7 +1329,7 @@ impl App {
         }
     }
 
-    fn cannot(&mut self, title: &str, text: String) {
+    pub(crate) fn cannot(&mut self, title: &str, text: String) {
         self.message = Some(Message { title: title.into(), text, offer: None });
     }
 

@@ -255,12 +255,11 @@ fn whole_words<'a>(old: &str, new: &'a str, h: &mut Hunk<'a>) {
         at += c.len_utf8();
     }
     let right = at;
-    loop {
-        let Some(before) = all[..at].chars().next_back() else { break };
+    while let Some(before) = all[..at].chars().next_back() {
         if before == '\n' || !word(before) && all[at..].starts_with(word) {
             break;
         }
-        if all[..at + n].chars().next_back() != Some(before) {
+        if !all[..at + n].ends_with(before) {
             at = right;
             break;
         }

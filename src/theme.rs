@@ -84,6 +84,8 @@ pub struct Palette {
     // the pill under a variable the mouse is on
     pub pill: Color32,
     pub pill_edge: Color32,
+    // the others in a text on a server: cursors and names, with `ink_tx` on them
+    pub people: [Color32; 6],
 }
 
 pub static DARK: Palette = Palette {
@@ -136,6 +138,7 @@ pub static DARK: Palette = Palette {
     file_other: hex(0xA6AAB4),
     pill: hex(0x30333A),
     pill_edge: hex(0x565B67),
+    people: [hex(0xF08BC0), hex(0x5CC8D8), hex(0xB79CFF), hex(0x9BD067), hex(0xF0A978), hex(0x86B4FF)],
 };
 
 pub static LIGHT: Palette = Palette {
@@ -188,6 +191,7 @@ pub static LIGHT: Palette = Palette {
     file_other: hex(0x5F646F),
     pill: hex(0xE9ECF2),
     pill_edge: hex(0xB9BDC6),
+    people: [hex(0xB4246E), hex(0x0B7285), hex(0x6B3FC9), hex(0x3F7310), hex(0xA84A0C), hex(0x2458C6)],
 };
 
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);

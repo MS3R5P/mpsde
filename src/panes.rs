@@ -66,6 +66,7 @@ impl App {
             self.source_pane(ui)
         });
         self.mod_windows(ui);
+        self.send_typing();
     }
 
     // The target's state as the user sees it: the short stops of live sampling still count as running.
@@ -101,7 +102,7 @@ impl App {
         let running = target == Target::Running;
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let place = self.remote.as_ref().map_or(self.cfg.path.to_string_lossy().into_owned(), |r| format!("{} on {}, you are {}", r.store.project.name, r.server.address, r.store.role().name().to_lowercase()));
+            let place = self.remote.as_ref().map_or(self.cfg.path.to_string_lossy().into_owned(), |r| format!("{} on {}, you are {}", r.store.name(), r.server.address, r.store.role().name().to_lowercase()));
             let r = Btn::new(&self.cfg.name).bold().chevron().max_width(180.0).show(ui).on_hover_text(place);
             egui::Popup::menu(&r).show(|ui| {
                 if ui.button("New project…").clicked() {
@@ -1674,7 +1675,12 @@ impl App {
         let conflict = dirty && self.source.buf.conflict;
         let (mut save, mut reload) = (None, false);
         let save_tip = format!("Save{}", self.hint(Action::Save));
-        let newer = dirty || matches!((self.source.modified, self.elf_time()), (Some(src), Some(elf)) if src > elf);
+        // of a live text it is known what was built
+        let built = self.remote.as_ref().filter(|_| self.source.buf.live).map(|r| r.is_newer(&self.source.buf.text) == Some(true));
+        let newer = built.unwrap_or_else(|| dirty || matches!((self.source.modified, self.elf_time()), (Some(src), Some(elf)) if src > elf));
+        let others = self.others_here();
+        let read_only = self.no_typing().filter(|_| self.source.buf.live);
+        let mut go_to = None;
         let rel = path.strip_prefix(&self.cfg.source_root).unwrap_or(&path).to_path_buf();
         widgets::bar(
             ui,
@@ -1716,9 +1722,23 @@ impl App {
                 if let Some(e) = &self.source.cond_error {
                     ui.label(widgets::faint("#if branches not greyed")).on_hover_text(e);
                 }
+                if let Some(why) = &read_only {
+                    ui.label(widgets::faint("Read only")).on_hover_text(why);
+                }
+                // who else is in this text
+                for o in others.iter().take(4) {
+                    let line = 1 + self.source.buf.text.chars().take(o.head).filter(|c| *c == '\n').count() as u32;
+                    if ui.add(egui::Label::new(RichText::new(&o.name).font(theme::semibold(12.0)).color(person(&o.username))).sense(Sense::click())).on_hover_text(format!("{} is in line {line}. Click to go there", o.username)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        go_to = Some(line);
+                    }
+                }
+                if others.len() > 4 {
+                    ui.label(widgets::small(format!("{} others here:", others.len())));
+                }
             },
         );
         widgets::hline(ui);
+        self.source.scroll_to = go_to.or(self.source.scroll_to);
         if let Some(overwrite) = save {
             self.save_open(overwrite);
         }
@@ -1751,6 +1771,11 @@ impl App {
         if let Some(l) = self.source.scroll_to.take() {
             let y = (l.saturating_sub(1)) as f32 * row_h - ui.available_height() / 3.0;
             scroll = scroll.vertical_scroll_offset(y.max(0.0));
+            self.source.shift = 0.0;
+        }
+        let shift = std::mem::take(&mut self.source.shift);
+        if let Some((y, _)) = self.source.scrolled.filter(|_| shift != 0.0) {
+            scroll = scroll.vertical_scroll_offset((y + shift).max(0.0));
         }
         let mut clicked_gutter = None;
         let mut run_to = None;
@@ -1758,6 +1783,9 @@ impl App {
         let id = source_id(&path);
         let locked = self.debugging() || self.no_typing().is_some();
         if ui.memory(|m| m.has_focus(id)) {
+            if self.source.buf.live && !locked {
+                self.live_keys(ui);
+            }
             if !locked {
                 type_help(ui, id, &mut self.source);
             } else if take_edits(ui) {
@@ -1765,7 +1793,7 @@ impl App {
             }
         }
         ui.add_space(6.0);
-        scroll.show(ui, |ui| {
+        let drawn = scroll.show(ui, |ui| {
             let room = ui.available_size();
             // under the text: the current line, the cursor's line and the pill
             let under = ui.painter().add(egui::Shape::Noop);
@@ -1919,6 +1947,7 @@ impl App {
                     below.push(egui::Shape::rect_stroke(r, 4.0, Stroke::new(1.0, c.pill_edge), egui::StrokeKind::Inside));
                 }
             }
+            draw_others(ui, &galley, at, &others, &mut below);
             p.set(under, egui::Shape::Vec(below));
             let (line, var) = (self.source.menu_line, self.source.menu_var.as_ref().map(|v| v.2.clone()));
             all.context_menu(|ui| {
@@ -1947,6 +1976,7 @@ impl App {
                 }
             });
         });
+        self.source.scrolled = Some((drawn.state.clamped_offset().y, drawn.inner_rect.height()));
         // the menu is drawn after the header's buttons were handled
         if let Some(overwrite) = save.filter(|_| dirty && self.source.buf.dirty() && !conflict) {
             self.save_open(overwrite);
@@ -2157,11 +2187,92 @@ pub fn put_text(ctx: &egui::Context, id: Id, mut state: egui::text_edit::TextEdi
     undo.add_undo(&(old, std::mem::replace(&mut source.buf.text, text)));
     state.set_undoer(undo);
     source.on_edit();
+    if source.buf.live {
+        source.typed = Some(true);
+    }
     state.cursor.set_char_range(Some(new));
     state.store(ctx, id);
 }
 
+// The color of somebody who is in the same text: always the same one.
+fn person(username: &str) -> Color32 {
+    let all = &theme::c().people;
+    all[username.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % all.len()]
+}
+
+// Where the others are: what they selected, their cursor, and their name behind the end of the line,
+// where it covers no text. On a line that goes on past the edge the name shows at the mouse.
+fn draw_others(ui: &Ui, galley: &egui::Galley, at: egui::Pos2, others: &[crate::remote::typing::Other], below: &mut Vec<egui::Shape>) {
+    let (p, view, mouse) = (ui.painter(), ui.clip_rect(), ui.input(|i| i.pointer.hover_pos()));
+    let mut tags: Vec<(usize, f32)> = Vec::new();
+    for o in others {
+        let color = person(&o.username);
+        let spot = |i: usize| {
+            let l = galley.layout_from_cursor(egui::text::CCursor::new(i));
+            (l.row, galley.rows.get(l.row).map_or(0.0, |r| r.pos.x + r.x_offset(l.column)) + at.x)
+        };
+        let row = |i: usize| galley.rows.get(i).map(|r| r.rect().translate(at.to_vec2()));
+        if o.head != o.anchor {
+            let (from, to) = (spot(o.head.min(o.anchor)), spot(o.head.max(o.anchor)));
+            for l in from.0..=to.0 {
+                if let Some(r) = row(l).filter(|r| r.intersects(view)) {
+                    // an empty line that is selected too is seen
+                    let right = if l == to.0 { to.1 } else { r.right() + 5.0 };
+                    let r = Rect::from_min_max(pos2(if l == from.0 { from.1 } else { r.left() }, r.top()), pos2(right, r.bottom()));
+                    below.push(egui::Shape::rect_filled(r, 0.0, color.gamma_multiply(0.22)));
+                }
+            }
+        }
+        let (l, x) = spot(o.head);
+        let Some(r) = row(l).filter(|r| r.intersects(view)) else { continue };
+        p.rect_filled(Rect::from_min_max(pos2(x - 1.0, r.top()), pos2(x + 1.0, r.bottom())), 0.0, color);
+        let text = p.layout_no_wrap(o.name.clone(), theme::semibold(10.5), theme::c().ink_tx);
+        let size = vec2(text.size().x + 10.0, 15.0);
+        let left = tags.iter().filter(|t| t.0 == l).map(|t| t.1).fold(r.right() + 14.0, f32::max);
+        let min = if left + size.x < view.right() {
+            tags.push((l, left + size.x + 4.0));
+            pos2(left, r.center().y - size.y / 2.0)
+        } else if mouse.is_some_and(|m| (m.x - x).abs() < 6.0 && r.y_range().contains(m.y)) {
+            pos2(x.min(view.right() - size.x), if r.top() - size.y > view.top() { r.top() - size.y } else { r.bottom() })
+        } else {
+            continue;
+        };
+        p.rect_filled(Rect::from_min_size(min, size), 3.0, color);
+        p.galley(min + vec2(5.0, (size.y - text.size().y) / 2.0), text, theme::c().ink_tx);
+    }
+}
+
 impl App {
+    // In a live text undo takes back only one's own typing, which egui's own cannot: its keys do not
+    // get there. And text in the making is noticed.
+    fn live_keys(&mut self, ui: &Ui) {
+        let mut steps = Vec::new();
+        let mut composing = self.remote.as_ref().and_then(|r| r.typing.composing);
+        ui.input_mut(|i| {
+            i.events.retain(|e| match e {
+                egui::Event::Key { key: key @ (Key::Z | Key::Y), pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => {
+                    if *key == Key::Z || !modifiers.shift {
+                        steps.push(*key == Key::Y || modifiers.shift);
+                    }
+                    false
+                }
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    composing = (!text.is_empty()).then(std::time::Instant::now);
+                    true
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                    composing = None;
+                    true
+                }
+                _ => true,
+            });
+        });
+        if let Some(r) = &mut self.remote {
+            r.typing.composing = composing;
+        }
+        steps.into_iter().for_each(|redo| self.undo_live(redo));
+    }
+
     // May the open file's text change now? Says why not.
     pub fn may_edit_source(&mut self) -> bool {
         let name = self.source.path.as_deref().map_or(String::new(), file_name);

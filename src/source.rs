@@ -33,6 +33,10 @@ pub struct Buffer {
     // changed on disk while there were unsaved changes here
     #[serde(skip)]
     pub conflict: bool,
+    // a text on a server that is open for typing (remote/typing.rs): what is typed goes there at
+    // once, and what others type comes in, so there is nothing to save and nothing to read again
+    #[serde(skip)]
+    pub live: bool,
 }
 
 impl Buffer {
@@ -54,11 +58,11 @@ impl Buffer {
         // mixed line ends stay in the text as they are
         let crlf = ends > 0 && ends == text.matches('\n').count();
         let text = if crlf { text.replace("\r\n", "\n") } else { text };
-        Ok(Buffer { saved: text.clone(), text, crlf, latin1, stamp, conflict: false })
+        Ok(Buffer { saved: text.clone(), text, crlf, latin1, stamp, conflict: false, live: false })
     }
 
     pub fn dirty(&self) -> bool {
-        self.text != self.saved
+        !self.live && self.text != self.saved
     }
 
     fn bytes(&self) -> Result<Vec<u8>, String> {
@@ -132,6 +136,14 @@ pub struct SourceView {
     slot: Option<Slot>,
     edited: Option<Instant>,
     checked: Instant,
+    // a live text was changed here and that is not handed on yet. `true`: by a command
+    pub typed: Option<bool>,
+    // live texts that were left with something typed in them
+    pub left: Vec<(PathBuf, String)>,
+    // how far down the text was drawn last, and how much of it is seen
+    pub scrolled: Option<(f32, f32)>,
+    // others typed above: so much further down it is drawn next
+    pub shift: f32,
 }
 
 impl Default for SourceView {
@@ -160,6 +172,10 @@ impl Default for SourceView {
             slot: None,
             edited: None,
             checked: Instant::now(),
+            typed: None,
+            left: Vec::new(),
+            scrolled: None,
+            shift: 0.0,
         }
     }
 }
@@ -212,10 +228,14 @@ impl SourceView {
 
     // Keep the open file's unsaved changes while another file is shown.
     fn set_aside(&mut self) {
-        if let Some(p) = self.path.take()
-            && self.buf.dirty()
-        {
-            self.others.insert(p, std::mem::take(&mut self.buf));
+        let typed = self.typed.take().is_some();
+        (self.scrolled, self.shift) = (None, 0.0);
+        if let Some(p) = self.path.take() {
+            if self.buf.dirty() {
+                self.others.insert(p, std::mem::take(&mut self.buf));
+            } else if self.buf.live && typed {
+                self.left.push((p, std::mem::take(&mut self.buf.text)));
+            }
         }
     }
 
@@ -239,6 +259,9 @@ impl SourceView {
 
     // Read the open file again, unless that would drop unsaved changes.
     pub fn refresh(&mut self) {
+        if self.buf.live {
+            return;
+        }
         if self.buf.dirty() {
             if let Some(p) = &self.path {
                 self.buf.disk_differs(&self.files, p);
@@ -258,6 +281,26 @@ impl SourceView {
     pub fn on_edit(&mut self) {
         self.text_changed();
         self.edited = Some(Instant::now());
+        if self.buf.live {
+            self.typed.get_or_insert(false);
+        }
+    }
+
+    // The live text as it is now, after others typed in it or when it is shown first.
+    pub fn show_live(&mut self, text: String) {
+        self.buf = Buffer { text, live: true, ..Default::default() };
+        self.error = None;
+        self.typed = None;
+        self.text_changed();
+        self.edited = Some(Instant::now());
+    }
+
+    // It is not open for typing any more: show the file as it is in the project.
+    pub fn end_live(&mut self) {
+        self.typed = None;
+        if self.buf.live {
+            self.load();
+        }
     }
 
     pub fn show_line(&mut self, path: &Path, line: u32) {
@@ -278,7 +321,7 @@ impl SourceView {
         }
         self.checked = Instant::now();
         let Some(p) = &self.path else { return };
-        if self.files.stamp(p) != self.buf.stamp {
+        if !self.buf.live && self.files.stamp(p) != self.buf.stamp {
             self.refresh();
         }
     }

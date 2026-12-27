@@ -337,6 +337,11 @@ impl Client {
 
     // The body of a good answer. One that says to wait a little is asked for again.
     pub fn call(&self, r: &Request) -> Result<Vec<u8>, Trouble> {
+        self.ask(r).map(|a| a.1)
+    }
+
+    // With its status, where that says something.
+    pub fn ask(&self, r: &Request) -> Result<(u16, Vec<u8>), Trouble> {
         for _ in 0..3 {
             match self.once(r, true) {
                 Err(Trouble::Refused(r)) if r.status == 429 && r.wait.is_some_and(|w| w <= Duration::from_secs(10)) => {
@@ -356,10 +361,10 @@ impl Client {
 
     // Without the PAT: for what the server tells everybody.
     pub fn call_openly(&self, r: &Request) -> Result<Vec<u8>, Trouble> {
-        self.once(r, false)
+        self.once(r, false).map(|a| a.1)
     }
 
-    fn once(&self, r: &Request, with_pat: bool) -> Result<Vec<u8>, Trouble> {
+    fn once(&self, r: &Request, with_pat: bool) -> Result<(u16, Vec<u8>), Trouble> {
         let (kind, body) = match &r.body {
             Body::None => ("", Vec::new()),
             Body::Json(v) => ("application/json", v.to_string().into_bytes()),
@@ -391,7 +396,7 @@ impl Client {
             (Err(e), Ok(())) => return Err(e),
         };
         match status {
-            200..=299 => Ok(body),
+            200..=299 => Ok((status, body)),
             300..=399 => Err(answer("it points to another address, which MPSDE does not follow")),
             _ => Err(refusal(status, wait, &body)),
         }

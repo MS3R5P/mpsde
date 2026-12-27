@@ -58,6 +58,10 @@ pub struct Host {
 
 const HOST: u64 = 999;
 
+// SAFETY: only the callbacks yrs could have in its undo list keep a text from going to another
+// thread, and there are none.
+unsafe impl Send for Host {}
+
 impl Host {
     pub fn new(files: &[(u32, &str, &str)]) -> Host {
         let mut h = Host { texts: BTreeMap::new(), conns: BTreeMap::new(), windows: HashMap::new(), seq: 1, role: "maintainer".into(), readers: HashSet::new(), refuse: None, list: Vec::new(), edits: 0, carries: 0 };

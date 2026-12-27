@@ -76,7 +76,8 @@ pub enum Change {
     Add { file: LiveFile },
     Move { id: Uuid, path: String },
     Remove { id: Uuid },
-    Change { file: LiveFile },
+    #[serde(rename = "change")]
+    New { file: LiveFile },
     FolderAdd { path: String },
     FolderRemove { path: String },
     #[serde(other)]

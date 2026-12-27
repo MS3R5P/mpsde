@@ -487,7 +487,7 @@ impl Gui {
                         28.0,
                         (0.0, 0.0),
                         |ui| {
-                            let place = app.remote.as_ref().map_or(short_home(&cfg.path), |r| format!("{} on {}", r.store.project.name, r.server.address));
+                            let place = app.remote.as_ref().map_or(short_home(&cfg.path), |r| format!("{} on {}", r.store.name(), r.server.address));
                             ui.add(egui::Label::new(RichText::new(place).font(theme::mono(12.0)).color(c.tx2)).truncate()).on_hover_text("Relative paths below are relative to this file's folder.");
                         },
                         |ui| {
