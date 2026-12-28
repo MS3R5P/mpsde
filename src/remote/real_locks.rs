@@ -18,7 +18,7 @@ use crate::remote::servers::Server;
 use crate::remote_page::tests::Window;
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -744,7 +744,7 @@ fn only_an_admin_changes_the_project_file_by_any_route() {
 // ---- 6
 
 #[test]
-#[ignore = "needs a server and the project's compiler"]
+#[ignore = "needs a server"]
 fn a_branch_is_deleted_while_somebody_types_in_it() {
     let t = Try::new("one\n");
     let twig = t.branch(CORA, &[(&t.r.name, Some("coras\n"))], &[]);
@@ -840,29 +840,32 @@ struct Between {
     // the status of the answers that were lost, and those of the same addresses that got through
     lost: Arc<Mutex<Vec<(String, u16)>>>,
     through: Arc<Mutex<Vec<(String, u16)>>>,
+    asked: Arc<Mutex<Vec<(String, u16)>>>,
     broken: Arc<AtomicUsize>,
 }
 
 impl Between {
     fn new(to: &Server) -> Between {
         let cert = Cert::own(false);
-        let (lose, lost, through, broken) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::<Mutex<Vec<_>>>::default(), Arc::<Mutex<Vec<_>>>::default(), Arc::<AtomicUsize>::default());
-        let (to, all) = (to.clone(), (lose.clone(), lost.clone(), through.clone(), broken.clone()));
+        let (lose, lost, through, asked, broken) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::<Mutex<Vec<_>>>::default(), Arc::<Mutex<Vec<_>>>::default(), Arc::<Mutex<Vec<_>>>::default(), Arc::<AtomicUsize>::default());
+        let (to, all) = (to.clone(), (lose.clone(), lost.clone(), through.clone(), asked.clone(), broken.clone()));
         let fake = Fake::start(&cert, false, move |a, s| {
-            let (lose, lost, through, broken) = &all;
+            let (lose, lost, through, asked, broken) = &all;
             let path = format!("{} {}", a.method, a.path);
             let cut = {
                 let mut l = lose.lock().unwrap();
                 l.iter().position(|e| path.ends_with(e.as_str())).map(|i| l.remove(i))
             };
-            match pass(&to, a, s, cut.is_some()) {
+            let r = pass(&to, a, s, cut.is_some());
+            asked.lock().unwrap().push((path.clone(), *r.as_ref().unwrap_or(&0)));
+            match r {
                 // asked too often: nothing was done, so there is nothing to lose yet
                 Ok(429) => lose.lock().unwrap().extend(cut),
                 Ok(status) => if cut.is_some() { lost } else { through }.lock().unwrap().push((path, status)),
                 Err(_) => drop(broken.fetch_add(1, Ordering::Relaxed)),
             }
         });
-        Between { fake, cert, lose, lost, through, broken }
+        Between { fake, cert, lose, lost, through, asked, broken }
     }
 
     // The server at this address, for whoever has this PAT.
@@ -874,6 +877,19 @@ impl Between {
         self.lost.lock().unwrap().clear();
         self.through.lock().unwrap().clear();
         *self.lose.lock().unwrap() = ends.iter().map(|s| s.to_string()).collect();
+    }
+
+    // How often everything was asked for that counts as heavy (30 a minute for one person), and was refused.
+    fn heavy(&self) -> BTreeMap<String, (usize, usize)> {
+        let mut all = BTreeMap::new();
+        for (p, status) in self.asked.lock().unwrap().iter() {
+            let end = p.split('?').next().unwrap().rsplit('/').next().unwrap();
+            if ["snapshot", "versions", "locks", "publish", "compare", "merge"].contains(&end) && !(p.starts_with("GET") && end != "compare") {
+                let n: &mut (usize, usize) = all.entry(end.into()).or_default();
+                *(if *status == 429 { &mut n.1 } else { &mut n.0 }) += 1;
+            }
+        }
+        all
     }
 
     // What was lost, and how the request to the same address went after it.
@@ -932,7 +948,9 @@ fn what_was_done_but_not_answered_happens_once() {
     let between = Between::new(&t.r.all[BEN].0);
     let mut b = t.r.window_at("locks-lost", BEN, &t.r.name, between.server(&t.r.all[BEN].0));
     let locks = || c.locks(&main.project).unwrap();
-    let merges = |at: &Place| t.versions(at, "").iter().filter(|v| v["parents"].as_array().unwrap().len() == 2).count();
+    // the merges among the newest versions: by their ids, as an old one falls out when a new one comes
+    let merges = || t.versions(&main, "").iter().filter(|v| v["parents"].as_array().unwrap().len() == 2).map(|v| v["id"].to_string()).collect::<BTreeSet<_>>();
+    let new = |was: &BTreeSet<String>| merges().difference(was).count();
     let into_main = format!("branches/{}/merge", main.branch);
 
     let before = locks().len();
@@ -954,7 +972,7 @@ fn what_was_done_but_not_answered_happens_once() {
     assert_eq!((t.branches().len(), locks().len()), (twigs + 1, before));
     assert_eq!(t.text(&t.at(&twig), &t.p("new.c")).unwrap(), "new\n");
 
-    let was = merges(&main);
+    let was = merges();
     between.lose(&["/merge"]);
     click(&mut b.g, "Merge into main");
     b.wait_for("into main?");
@@ -962,7 +980,7 @@ fn what_was_done_but_not_answered_happens_once() {
     b.until("merged", |g| is_live(g) && g.app.as_ref().unwrap().remote.as_ref().unwrap().store.branch().main);
     println!("merge: {:?}", between.went(&into_main));
     assert_eq!(between.went(&into_main), (vec![200], vec![409]));
-    assert_eq!((merges(&main), t.text(&main, &t.p("new.c")).unwrap()), (was + 1, "new\n".into()));
+    assert_eq!((new(&was), t.text(&main, &t.p("new.c")).unwrap()), (1, "new\n".into()));
 
     // a pull request: opened once, and merged once
     let two = t.branch(CORA, &[(&t.p("pull.c"), Some("pull\n"))], &[]);
@@ -975,13 +993,13 @@ fn what_was_done_but_not_answered_happens_once() {
     b.wait_for("+ pull");
     let mine: Vec<_> = c.pulls(&main.project, None).unwrap().0.into_iter().filter(|p| p.branch_id == two.id).collect();
     assert_eq!(mine.len(), 1);
-    let was = merges(&main);
+    let was = merges();
     b.click_last("Merge");
     b.until("merged", |g| g.app.as_ref().unwrap().status.contains("is merged into main"));
     let end = format!("pulls/{}/merge", mine[0].number);
     println!("pull request: opened {:?}, merged {:?}", between.went("/pulls"), between.went(&end));
     assert_eq!(between.went(&end), (vec![200], vec![200]));
-    assert_eq!((merges(&main), c.pull(&main.project, mine[0].number).unwrap().0.state), (was + 1, PullState::Merged));
+    assert_eq!((new(&was), c.pull(&main.project, mine[0].number).unwrap().0.state), (1, PullState::Merged));
 
     // a solved merge, straight into main
     t.set(ANA, &main, &t.p("both.c"), Some("1\n2\n3\n"));
@@ -996,11 +1014,12 @@ fn what_was_done_but_not_answered_happens_once() {
     close_list(&mut b);
     b.change(&t.p("both.c"), "1\nboth\n3\n");
     unlock(&mut b);
-    let was = merges(&main);
+    let was = merges();
     click(&mut b.g, "Merge into main");
     b.until("merged", |g| is_live(g) && g.app.as_ref().unwrap().status.contains("is merged into main"));
     println!("solved: {:?} {:?}", between.went("/locks"), between.went("/publish"));
     assert_eq!((between.went("/locks"), between.went("/publish")), ((vec![201], vec![200]), (vec![201], vec![200])));
-    assert_eq!((merges(&main), t.text(&main, &t.p("both.c")).unwrap(), locks().len()), (was + 1, "1\nboth\n3\n".into(), before));
+    assert_eq!((new(&was), t.text(&main, &t.p("both.c")).unwrap(), locks().len()), (1, "1\nboth\n3\n".into(), before));
+    println!("heavy requests, done and refused: {:?}", between.heavy());
     println!("connections that broke on their own: {}", between.broken.load(Ordering::Relaxed));
 }

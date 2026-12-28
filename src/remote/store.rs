@@ -211,8 +211,18 @@ pub enum Event {
 
 // Not more often than this: the server lets nobody read everything all the time (30 a minute), and
 // builds need it too. Longer when only texts that are not open have others' typing in them.
-const FOLLOW: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(3) };
-const TYPING: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(30) };
+// The tests do not wait that long, but for those against a server that runs, which counts.
+fn follow_gap() -> Duration {
+    if is_quick() { Duration::from_millis(200) } else { Duration::from_secs(3) }
+}
+
+fn typing_gap() -> Duration {
+    if is_quick() { Duration::from_millis(400) } else { Duration::from_secs(30) }
+}
+
+fn is_quick() -> bool {
+    cfg!(test) && std::env::var_os("MPSDE_TRY").is_none()
+}
 
 // What the live connection said about the list of files, until it is known whether it is new here.
 #[derive(Default)]
@@ -498,15 +508,15 @@ impl Remote {
                             if !old || s.live.contains_key(&file.id) {
                                 continue;
                             }
-                            soon(if file.kind == FileKind::Text { TYPING } else { FOLLOW })
+                            soon(if file.kind == FileKind::Text { typing_gap() } else { follow_gap() })
                         }
-                        _ => soon(FOLLOW),
+                        _ => soon(follow_gap()),
                     },
                     Change::Move { id, path } if find(id).is_some_and(|(p, _)| p == path) => continue,
                     Change::Remove { id } if find(id).is_none() => continue,
                     Change::FolderAdd { path } if t.is_folder(path) => continue,
                     Change::FolderRemove { path } if !t.folders.contains(path) => continue,
-                    _ => soon(FOLLOW),
+                    _ => soon(follow_gap()),
                 };
                 s.news.due = Some(s.news.due.map_or(due, |d| d.min(due)));
             }
@@ -687,7 +697,7 @@ impl Inner {
                 Task::Follow => {
                     if self.reload(true).is_err() {
                         // a little later once more
-                        self.state.lock().unwrap().news.due = Some(Instant::now() + 5 * FOLLOW);
+                        self.state.lock().unwrap().news.due = Some(Instant::now() + 5 * follow_gap());
                     }
                 }
                 Task::Version(reply) => {
