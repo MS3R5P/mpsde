@@ -602,7 +602,7 @@ pub(crate) mod tests {
         pub fn until(&mut self, what: &str, f: impl Fn(&Gui) -> bool) {
             let t = Instant::now();
             while !f(&self.g) {
-                assert!(t.elapsed() < Duration::from_secs(20), "not yet: {what}; {:?} {:?}", self.g.error, self.g.app.as_ref().map(|a| (&a.status, a.build.lines.lock().unwrap().clone())));
+                assert!(t.elapsed() < Duration::from_secs(20), "not yet: {what}; {:?} {:?}", self.g.error, self.g.app.as_ref().map(|a| (&a.status, a.message.as_ref().map(|m| (&m.title, &m.text)), a.build.lines.lock().unwrap().clone())));
                 self.turn();
                 std::thread::sleep(Duration::from_millis(5));
             }

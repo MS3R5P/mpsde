@@ -15,6 +15,8 @@ pub mod look;
 pub mod names;
 #[cfg(test)]
 mod real;
+#[cfg(test)]
+mod real_locks;
 pub mod servers;
 pub mod session;
 pub mod store;

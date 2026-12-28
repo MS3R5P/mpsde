@@ -20,31 +20,37 @@ use rand::{prelude::*, rngs::StdRng};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-struct Real {
-    all: Vec<(Server, Me)>,
-    place: Place,
+pub(super) struct Real {
+    pub all: Vec<(Server, Me)>,
+    pub place: Place,
     // the file of this test: its name and its number
-    name: String,
-    id: Uuid,
+    pub name: String,
+    pub id: Uuid,
+}
+
+// The people of MPSDE_TRY, and main of MPSDE_TRY_OPEN.
+pub(super) fn people() -> (Vec<(Server, Me)>, Place) {
+    #[derive(serde::Deserialize)]
+    struct List {
+        server: Vec<Server>,
+    }
+    let list: List = toml::from_str(&std::fs::read_to_string(std::env::var("MPSDE_TRY").unwrap()).unwrap()).unwrap();
+    let all: Vec<_> = list.server.into_iter().map(|s| (s.clone(), Client::new(&s).me().unwrap())).collect();
+    let name = std::env::var("MPSDE_TRY_OPEN").unwrap();
+    let p = all[0].1.projects.iter().find(|p| p.name == name).unwrap();
+    let place = Place { project: p.id.clone(), branch: p.main.clone() };
+    (all, place)
 }
 
 impl Real {
-    fn new(text: &str) -> Real {
-        #[derive(serde::Deserialize)]
-        struct List {
-            server: Vec<Server>,
-        }
-        let list: List = toml::from_str(&std::fs::read_to_string(std::env::var("MPSDE_TRY").unwrap()).unwrap()).unwrap();
-        let all: Vec<_> = list.server.into_iter().map(|s| (s.clone(), Client::new(&s).me().unwrap())).collect();
-        let name = std::env::var("MPSDE_TRY_OPEN").unwrap();
-        let p = all[0].1.projects.iter().find(|p| p.name == name).unwrap();
-        let place = Place { project: p.id.clone(), branch: p.main.clone() };
+    pub fn new(text: &str) -> Real {
+        let (all, place) = people();
         let mut r = Real { all, place, name: format!("try-{:08x}.c", rand::random::<u32>()), id: Uuid::random() };
         r.id = r.add(&r.name.clone(), text);
         r
     }
 
-    fn client(&self, who: usize) -> Client {
+    pub fn client(&self, who: usize) -> Client {
         Client::new(&self.all[who].0)
     }
 
@@ -62,8 +68,13 @@ impl Real {
         String::from_utf8(c.fetch(&self.place.project, std::slice::from_ref(sha), |_| ()).unwrap()[sha].to_vec()).unwrap()
     }
 
-    fn window(&self, name: &str, who: usize, file: &str) -> Window {
-        let (s, me) = self.all[who].clone();
+    pub fn window(&self, name: &str, who: usize, file: &str) -> Window {
+        self.window_at(name, who, file, self.all[who].0.clone())
+    }
+
+    // `s`: the server under this address.
+    pub fn window_at(&self, name: &str, who: usize, file: &str, s: Server) -> Window {
+        let me = self.all[who].1.clone();
         let mut w = Window::of(name, s.clone());
         let project = me.projects.into_iter().find(|p| p.id == self.place.project).unwrap();
         let branch = Branch::main(&project.main);
@@ -74,7 +85,7 @@ impl Real {
         w
     }
 
-    fn show(&self, w: &mut Window, file: &str) {
+    pub fn show(&self, w: &mut Window, file: &str) {
         let p = w.app().cfg.dir.join(file);
         w.app().source.open(&p);
         w.until("live", |g| g.app.as_ref().unwrap().source.buf.live);
@@ -83,7 +94,7 @@ impl Real {
     }
 
     // Until all windows have the same text and nothing is on its way; the server's own is the same.
-    fn same(&self, all: &mut [&mut Window], file: &str) -> String {
+    pub fn same(&self, all: &mut [&mut Window], file: &str) -> String {
         let start = Instant::now();
         let mut since = Instant::now();
         loop {
@@ -131,6 +142,26 @@ impl One {
     fn text(&self, f: &Uuid) -> Option<&str> {
         self.live.texts.get(f)?.doc.as_ref().map(|d| d.text())
     }
+}
+
+// Whole new texts for files of a branch, typed at once by somebody without a window.
+pub(super) fn type_over(c: Client, at: &Place, files: &[(Uuid, String, String)]) {
+    let mut o = One { live: Live::new(at.project.clone(), at.branch.clone(), Instant::now()), line: Line::new(c, Arc::new(|| {})), offers: Vec::new(), names: Vec::new() };
+    let want: Vec<_> = files.iter().map(|(id, path, _)| (id.clone(), path.clone())).collect();
+    o.live.want(&want, Instant::now());
+    let until = |what: &str, f: &dyn Fn(&One) -> bool, o: &mut One| {
+        let start = Instant::now();
+        while !f(o) {
+            assert!(start.elapsed() < Duration::from_secs(60), "not {what}: {:?} {:?}", o.live.why(), o.offers);
+            o.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    until("open", &|o| files.iter().all(|f| o.text(&f.0).is_some()), &mut o);
+    for (id, _, text) in files {
+        o.live.typed(id, text, None, false);
+    }
+    until("stored", &|o| o.live.is_in() && o.live.unsent() == (0, 0), &mut o);
 }
 
 // Four of them, two people with two each, for a minute, with connections that break: in one text

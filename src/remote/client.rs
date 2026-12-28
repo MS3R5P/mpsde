@@ -203,6 +203,12 @@ pub struct Timed {
 }
 
 impl Timed {
+    // Whoever has it takes care of the waiting.
+    #[cfg(test)]
+    pub fn live_now(&mut self) {
+        self.live = true;
+    }
+
     fn left(&self) -> io::Result<Duration> {
         if self.stop.load(Ordering::Relaxed) {
             return Err(io::Error::other("stopped"));
@@ -245,7 +251,7 @@ impl Write for Timed {
 pub type Link = rustls::StreamOwned<ClientConnection, Timed>;
 
 // Nothing but the TLS handshake was said when this returns.
-fn connect(address: &Address, confirmed: Option<&Fingerprint>, time: Duration, stop: &Arc<AtomicBool>) -> Result<Link, Trouble> {
+pub(super) fn connect(address: &Address, confirmed: Option<&Fingerprint>, time: Duration, stop: &Arc<AtomicBool>) -> Result<Link, Trouble> {
     let no = |text: String| Trouble::Connection { text, sent: false };
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let known = match confirmed {
