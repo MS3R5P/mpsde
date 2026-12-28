@@ -2310,6 +2310,10 @@ impl App {
     pub fn may_edit_source(&mut self) -> bool {
         let name = self.source.path.as_deref().map_or(String::new(), file_name);
         if let Some(why) = self.no_typing() {
+            // the next key does not take away what was just said, such as that the branch is gone
+            if self.message.is_some() {
+                return false;
+            }
             // said with the offer to lock it
             if self.no_changes().is_some() {
                 return self.may_change(&format!("Cannot edit {name}"));

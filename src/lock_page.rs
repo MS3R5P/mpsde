@@ -227,12 +227,15 @@ impl Gui {
         self.make_lock(goal, None, known);
     }
 
-    pub(crate) fn make_lock(&mut self, goal: Goal, merge: Option<(Uuid, Branch)>, known: lock::Known) {
+    // `merge`: the version whose merge is to be solved, its branch, and the pull request that was looked at.
+    pub(crate) fn make_lock(&mut self, goal: Goal, merge: Option<(Uuid, Branch, Option<u32>)>, known: lock::Known) {
         let Some(locks) = self.locks() else { return self.say("The project was not locked", "MPSDE has no settings folder to keep your changes in.".into()) };
         let (tmp, g) = (self.build_in.clone(), goal.clone());
-        self.begin(&goal.server, "locking", "The project was not locked", move |c, say| match Held::make(c, &g, merge.as_ref().map(|(v, b)| (v, b)), &tmp, &locks, &known, say) {
+        self.begin(&goal.server, "locking", "The project was not locked", move |c, say| match Held::make(c, &g, merge.as_ref().map(|(v, b, _)| (v, b)), &tmp, &locks, &known, say) {
             // an admin changed the .mpsde file since this person looked
-            Err(e) if e.code() == "mpsde_admin_only" && let Some((_, from)) = &merge => Err(Trouble::Here(admins_only(from, &g.branch, g.project.role))),
+            Err(e) if e.code() == "mpsde_admin_only" && let Some((_, from, _)) = &merge => Err(Trouble::Here(admins_only(from, &g.branch, g.project.role))),
+            // the branch went on since then: it is looked at again first
+            Err(e) if matches!(e.code(), "moved_on" | "nothing_to_merge") && let Some((_, from, pull)) = merge => crate::merge_page::look_again(c, &g.project, from, g.branch, pull),
             r => r.map(|h| Done::Locked(Box::new(h))),
         });
     }

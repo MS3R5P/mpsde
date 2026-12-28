@@ -523,6 +523,9 @@ pub mod tests {
         t.state().down = false;
         w.wait_for("This branch is gone");
         assert_eq!(w.app().source.buf.text, "evas and not sent\n", "what is open stays");
+        // whoever types on still reads that, with the way to main
+        assert!(!w.app().may_edit_source());
+        assert!(matches!(w.app().message.as_ref().unwrap().offer, Some(crate::app::Offer::OpenMain)));
         assert_eq!(w.app().remote.as_ref().unwrap().typing.offers.len(), 1);
         w.ask(Ask::Open(None));
         w.until("main", |g| g.app.as_ref().unwrap().remote.as_ref().is_some_and(|r| r.store.branch().main && !r.typing.offers.is_empty()));

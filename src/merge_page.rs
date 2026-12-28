@@ -57,6 +57,13 @@ pub struct NewPull {
     description: String,
 }
 
+impl NewPull {
+    #[cfg(test)]
+    pub fn set(&mut self, title: &str, description: &str) {
+        (self.title, self.description) = (title.into(), description.into());
+    }
+}
+
 pub struct Pulls {
     open: bool,
     list: Vec<Pull>,
@@ -177,6 +184,15 @@ impl Look {
             r => r,
         }
     }
+}
+
+// What is there now, for somebody who looked at something older.
+pub(crate) fn look_again(c: &Client, project: &Project, from: Branch, into: Branch, pull: Option<u32>) -> Result<Done, Trouble> {
+    let l = match pull {
+        Some(n) => Look::of_pull(c, project, n)?,
+        None => Look::of_branches(c, &project.id, from, into)?,
+    };
+    Ok(Done::Look(Box::new(Look { again: true, ..l })))
 }
 
 fn open_pull(c: &Client, project: &Project, new: &NewPull) -> Result<Look, Trouble> {
@@ -443,21 +459,17 @@ impl Gui {
                 }
                 // look at it again: that is what is merged then
                 // or the target went on, or somebody else merged or closed the request
-                Err(e) if matches!(e.code(), "moved_on" | "not_clean" | "nothing_to_merge") || e.code() == "conflict" && l.pull.is_some() => match &l.pull {
-                    Some(p) => Look::of_pull(c, &goal.project, p.number),
-                    None => Look::of_branches(c, &goal.project.id, l.from.clone(), l.into.clone()),
-                }
-                .map(|l| Done::Look(Box::new(Look { again: true, ..l }))),
+                Err(e) if matches!(e.code(), "moved_on" | "not_clean" | "nothing_to_merge") || e.code() == "conflict" && l.pull.is_some() => look_again(c, &goal.project, l.from, l.into, l.pull.map(|p| p.number)),
                 Err(e) if e.is_lost() => Ok(Done::NotMerged(l, format!("Nobody knows whether it was merged: {e}. Merge again is safe: it is merged only once."))),
                 Err(e) => Ok(Done::NotMerged(l, format!("It was not merged. {e}."))),
             });
         } else if solve {
-            let (version, from, into) = (l.version.clone(), l.from.clone(), l.into.clone());
+            let (version, from, into, pull) = (l.version.clone(), l.from.clone(), l.into.clone(), l.pull.as_ref().map(|p| p.number));
             if self.app.as_mut().is_some_and(|a| a.is_debugged("The conflicts cannot be solved now")) {
                 return self.branches.win = None;
             }
             let known = self.app.as_ref().and_then(|a| a.remote.as_ref()).map(|r| r.store.contents()).unwrap_or_default();
-            self.make_lock(crate::remote::store::Goal { branch: into, ..goal }, Some((version, from)), known);
+            self.make_lock(crate::remote::store::Goal { branch: into, ..goal }, Some((version, from, pull)), known);
         } else if close && let Some(p) = &l.pull {
             let n = p.number;
             self.begin(&goal.server, "closing the request", "The request was not closed", move |c, _| {
@@ -903,6 +915,27 @@ mod tests {
         assert!(w.here() == "main" && w.g.branches.win.is_none() && !w.g.has_locks());
         let s = t.state();
         assert_eq!((s.text("main.c").unwrap(), s.twigs.len(), s.pulls[0].state), ("both\n".into(), 1, "merged"));
+    }
+
+    #[test]
+    fn a_branch_that_went_on_is_looked_at_again_before_its_conflicts_are_solved() {
+        let t = Team::new("maintainer", &FILES);
+        let one = t.state().publish_as("eva", &[("main.c", "evas\n")]);
+        t.state().put("main.c", b"mains\n");
+        let mut w = Window::person("solve-moved", &t, "ana");
+        let (hers, main) = (w.branch(one), w.branch(MAIN));
+        w.ask(Ask::Merge(hers, main));
+        w.wait_for("Solve conflicts");
+        t.state().with(one, |s| {
+            s.put("src/a.c", b"more\n");
+            s.version(&[]);
+        });
+        click(&mut w.g, "Solve conflicts");
+        w.wait_for("Somebody changed it since you looked");
+        assert!(w.app().locked.is_none() && t.state().locks.is_empty());
+        click(&mut w.g, "Solve conflicts");
+        w.wait_for("What both branches changed");
+        assert_eq!(w.on_disk("src/a.c").unwrap(), "more\n");
     }
 
     #[test]
