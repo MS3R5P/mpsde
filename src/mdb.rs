@@ -17,7 +17,8 @@ pub enum Out<T> {
     Reply { tag: T, cmd: String, lines: Vec<String> },
     Event(Event),
     Busy(Option<String>),
-    Exited,
+    // with the reason
+    Exited(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,7 +156,7 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
                 send(Out::Busy(Some(cmd.clone())));
                 idle = false;
                 if writeln!(stdin, "{cmd}\necho {marker}").and_then(|_| stdin.flush()).is_err() {
-                    send(Out::Exited);
+                    send(Out::Exited("MDB exited".into()));
                     return;
                 }
                 asked = None;
@@ -171,7 +172,7 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
         {
             asked = Some(Instant::now());
             if writeln!(stdin, "echo {}", p.marker.trim_matches(['/', '*'])).and_then(|_| stdin.flush()).is_err() {
-                send(Out::Exited);
+                send(Out::Exited("MDB exited".into()));
                 return;
             }
         }
@@ -194,7 +195,7 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
                     send(Out::Console(cmd.clone(), LineKind::Command));
                 }
                 if writeln!(stdin, "{cmd}").and_then(|_| stdin.flush()).is_err() {
-                    send(Out::Exited);
+                    send(Out::Exited("MDB exited".into()));
                     return;
                 }
             }
@@ -202,7 +203,7 @@ fn worker<T>(mut stdin: ChildStdin, inbox: Receiver<In<T>>, outbox: Sender<Out<T
                 if let Some(e) = parser.flush() {
                     send(Out::Event(e));
                 }
-                send(Out::Exited);
+                send(Out::Exited("MDB exited".into()));
                 return;
             }
             In::Line(line, true) => send(Out::Console(line, LineKind::Noise)),

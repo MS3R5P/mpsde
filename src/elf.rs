@@ -153,6 +153,16 @@ impl LineTable {
         Some((r.1.clone(), r.2))
     }
 
+    // For stepping: where each line starts, and a number that is the same for the same file and line.
+    pub fn starts(&self) -> std::collections::BTreeMap<u32, u64> {
+        let id = |f: &PathBuf, l: u32| {
+            let mut h = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&(f, l), &mut h);
+            std::hash::Hasher::finish(&h)
+        };
+        self.by_addr.iter().map(|(a, f, l)| (*a, id(f, *l))).collect()
+    }
+
     pub fn code_lines(&self, file: &Path) -> Option<&BTreeMap<u32, u32>> {
         self.by_file.get(file)
     }
@@ -169,28 +179,5 @@ pub fn normalize(p: &Path) -> PathBuf {
             c => out.push(c),
         }
     }
-    out
-}
-
-pub fn source_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-    while let Some(d) = dirs.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || name == "build" || name.starts_with("build-") {
-                continue;
-            }
-            if p.is_dir() {
-                dirs.push(p);
-            } else if matches!(p.extension().and_then(|x| x.to_str()), Some("c" | "h" | "s" | "S")) {
-                out.push(normalize(&p));
-            }
-        }
-    }
-    out.sort();
     out
 }

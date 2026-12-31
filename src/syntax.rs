@@ -39,6 +39,47 @@ pub fn highlight(lines: &[String]) -> Vec<Vec<Span>> {
     lines.iter().map(|l| line(l, &mut in_comment)).collect()
 }
 
+// A text with its colors. After a change only the lines that are others are looked at again: a file
+// can have thousands, and this is done for each key.
+#[derive(Default)]
+pub struct Colored {
+    pub lines: Vec<String>,
+    pub spans: Vec<Vec<Span>>,
+    // is it in a comment after this line?
+    open: Vec<bool>,
+}
+
+impl Colored {
+    pub fn set<'a>(&mut self, new: impl Iterator<Item = &'a str>) {
+        let new: Vec<&str> = new.collect();
+        let first = self.lines.iter().zip(&new).take_while(|(a, b)| a == *b).count();
+        let last = self.lines[first..].iter().rev().zip(new[first..].iter().rev()).take_while(|(a, b)| a == *b).count();
+        let (old_end, new_end) = (self.lines.len() - last, new.len() - last);
+        let mut state = first > 0 && self.open[first - 1];
+        // what was open where the last lines, which are the same, begin
+        let before = old_end > 0 && self.open[old_end - 1];
+        let mut spans = Vec::with_capacity(new_end - first);
+        let mut open = Vec::with_capacity(new_end - first);
+        for l in &new[first..new_end] {
+            spans.push(line(l, &mut state));
+            open.push(state);
+        }
+        self.lines.splice(first..old_end, new[first..new_end].iter().map(|l| l.to_string()));
+        self.spans.splice(first..old_end, spans);
+        self.open.splice(first..old_end, open);
+        // a comment that begins or ends now goes on below
+        let mut was = before;
+        for (i, l) in new.iter().enumerate().skip(new_end) {
+            if was == state {
+                break;
+            }
+            was = self.open[i];
+            self.spans[i] = line(l, &mut state);
+            self.open[i] = state;
+        }
+    }
+}
+
 fn line(text: &str, in_comment: &mut bool) -> Vec<Span> {
     let c: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -180,4 +221,26 @@ pub fn expr_at(text: &str, spans: &[Span], col: usize) -> Option<(usize, usize, 
 pub fn base_name(expr: &str) -> &str {
     let end = expr.find(['.', '[', '-']).unwrap_or(expr.len());
     &expr[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn after_a_change_the_colors_are_those_of_the_whole_text() {
+        let some = ["int a;", "/* one", "two */", "// x", "#include <a.h>", "", "a /* b */ c", "\"/*\"", "*/ return 1;"];
+        let mut r = StdRng::seed_from_u64(5);
+        let (mut text, mut code): (Vec<String>, _) = (Vec::new(), Colored::default());
+        for _ in 0..3000 {
+            let at = r.random_range(0..=text.len());
+            let gone = r.random_range(0..3).min(text.len() - at);
+            let new = (0..r.random_range(0..3)).map(|_| some[r.random_range(0..some.len())].to_string()).collect::<Vec<_>>();
+            text.splice(at..at + gone, new);
+            text.truncate(40);
+            code.set(text.iter().map(String::as_str));
+            assert_eq!((&code.lines, &code.spans), (&text, &highlight(&text)));
+        }
+    }
 }

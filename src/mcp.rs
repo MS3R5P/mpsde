@@ -385,7 +385,7 @@ impl App {
                 let count = |s: &str| lines.iter().filter(|l| level(l) == s).count();
                 let state = if self.build.running { "running" } else { match self.build_result() { Some(true) => "ok", Some(false) => "failed", None => "not run" } };
                 Ok(json!({
-                    "command": self.cfg.build_command, "state": state, "total_lines": lines.len(), "next": lines.len(),
+                    "command": self.cfg.build.command, "state": state, "total_lines": lines.len(), "next": lines.len(),
                     "errors": count("error"), "warnings": count("warning"), "problems": problems, "lines": shown,
                 }))
             }
@@ -464,14 +464,17 @@ impl App {
                 Ok(json!({ "removed": before != self.watches.len() }))
             }
             "build" => {
-                if self.cfg.build_command.is_empty() {
-                    return Err("this project has no build command (Settings > Project)".into());
+                if let Some(why) = self.cfg.no_build() {
+                    return Err(why);
                 }
                 if self.build.running {
                     return Ok(json!({ "note": "a build is already running; follow it with build_log" }));
                 }
                 self.start_build();
-                Ok(json!({ "started": self.cfg.build_command }))
+                if !self.build.running {
+                    return Err(self.status.clone());
+                }
+                Ok(json!({ "started": self.cfg.build.command }))
             }
             "mods" => {
                 self.mods.check_reload();
@@ -484,7 +487,7 @@ impl App {
             }
             "read_mod_file" => {
                 let (id, file) = mod_file_args(args)?;
-                std::fs::read_to_string(self.mods.dir.join(id).join(file)).map(|t| json!({ "content": t })).map_err(|e| format!("{id}/{file}: {e}"))
+                self.files.read_text(&self.mods.dir.join(id).join(file)).map(|t| json!({ "content": t })).map_err(|e| format!("{id}/{file}: {e}"))
             }
             "write_mod_file" => {
                 let (id, file) = mod_file_args(args)?;
@@ -493,8 +496,8 @@ impl App {
                 }
                 let content = args["content"].as_str().ok_or("content is missing")?;
                 let dir = self.mods.dir.join(id);
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                std::fs::write(dir.join(file), content).map_err(|e| e.to_string())?;
+                self.files.create_folders(&dir)?;
+                self.files.write(&dir.join(file), content.as_bytes())?;
                 self.mods.reload();
                 self.sync_mod_watches();
                 self.mods.dirty = true;
@@ -537,7 +540,7 @@ impl App {
     }
 
     fn mod_json(&self, m: &mods::Mod) -> Value {
-        let files: Vec<String> = std::fs::read_dir(&m.dir).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        let files: Vec<String> = self.files.list(&m.dir).unwrap_or_default().iter().filter_map(|e| Some(e.path.file_name()?.to_string_lossy().into_owned())).collect();
         let missing: Vec<&String> = m
             .manifest
             .watch

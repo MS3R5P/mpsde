@@ -7,6 +7,9 @@ MPSDE does not replace Microchip's debug engine: it drives **MDB** (`mdb.sh`), t
 debugger that ships with MPLAB X, and shows its state in a quick UI built for stepping through
 C, watching variables and reading registers. You can edit the code in it, or keep using your own editor.
 
+A project can use [OPEN-ICSP](https://github.com/MS3R5P/OPEN-ICSP), an open programmer and debugger box,
+instead of MDB. See [MDB or OPEN-ICSP](#mdb-or-open-icsp).
+
 One MDB process stays open for the whole session (starting its JVM and connecting to the debug
 probe is the slow part). MPSDE writes commands to MDB's stdin and parses its text replies. After
 every command it sends `echo MDBG<n>`; MDB prints `/*MDBG<n>*/` when the command is done, which
@@ -24,6 +27,7 @@ marks the end of the reply. Halts can arrive at any time and are parsed from the
 | PIC24, dsPIC30, dsPIC33 | XC-DSC or XC16 |
 | dsPIC33A | XC-DSC |
 | PIC32M | XC32 |
+| PIC32C (Arm: PIC32CK, CM, CX, CZ) | XC32; new and not tested on a chip yet, no SFR list |
 
 MPSDE picks the compiler from the chip name in the project (`pic = "PIC16F18877"`).
 
@@ -34,7 +38,7 @@ MPSDE picks the compiler from the chip name in the project (`pic = "PIC16F18877"
   them, `nm` and `readelf`. XC8 has neither: MPSDE then uses GNU binutils (`readelf`, `nm`) from
   your PATH, or XC32's if it is installed.
 - **Rust** (stable, edition 2024) to build MPSDE.
-- A debug probe MDB supports (PICkit 4/5, ICD 4/5, Snap, ...) or MDB's simulator.
+- A debug probe MDB supports (PICkit 4/5, ICD 4/5, Snap, ...), MDB's simulator, or an OPEN-ICSP box.
 
 **Close the MPLAB X IDE while you debug with MPSDE**: a probe works with one program at a time.
 
@@ -63,7 +67,9 @@ cargo build --release
 ./target/release/mpsde path/to/your.mpsde
 ```
 
-Without an argument it opens the last project, or a welcome page with Open / New / Recent.
+Without an argument it shows the start page with your projects, the last one on top: press Enter to open it.
+Once MPSDE is installed (below), a double click on a `.mpsde` file opens it too, in a new window
+if another project is open.
 
 Install it like any other app:
 
@@ -88,6 +94,7 @@ name = "my-board"
 pic = "dsPIC33CK256MP508"
 
 [tool]
+# debugger = "openicsp"  # use an OPEN-ICSP box; without this line MPSDE uses MDB
 hwtool = "pickit5"       # pickit5, pickit4, icd5, snap, sim, ... (anything MDB's Hwtool takes)
 power_target = false     # true: the probe powers the board
 voltage = 3.3            # volts, only used when power_target = true
@@ -95,8 +102,12 @@ voltage = 3.3            # volts, only used when power_target = true
 # simple_breakpoints = 5   #   breakpoint counts ("Three Complex, Five Simple")
 
 [build]
+# leave command and elf out and MPSDE builds with the compiler for the chip (see below)
 command = "make debug"              # runs in the project file's folder; output in the Build tab
+# clean = "rm -rf build"            # what Clean and build runs first; found by itself for make and cmake
 elf = "build/debug/app.elf"
+# image = "build/all.hex"           # optional: what Program writes when the ELF is not everything
+# build_before_program = false      # Program builds first; by itself off without a command or with an ELF as image
 source_root = "."                   # folder the compiler ran in; the Files tree shows it
 defines = ["MY_FEATURE=1"]          # optional: -D macros of the build (for greying #if branches)
 
@@ -119,6 +130,20 @@ Found automatically: the newest MPLAB X (`mdb.sh`), or else an MDB-only tree
 and the newest device pack that has the chip (in MPLAB X's packs, `~/.mchp_packs` and
 `<install folder>/packs`). The device header, the linker script and the EDC file come from that
 pack.
+
+**Firmware from two projects** (a bootloader and an application, or the secure and non-secure halves of
+a TrustZone chip): each ELF is only one part, and programming erases the other. **Program** therefore
+writes the unified hex MPLAB X puts next to the ELF (`*.production.unified.hex`) when it is not older
+than the ELF, or the file you name as `image`. **Debug** always loads the ELF, since MDB has no symbols
+with a hex.
+
+**Automatic build:** a project with no `command` and no `elf` gets its build command from the chip: enter
+the chip, and MPSDE picks the compiler (XC8, XC-DSC, XC16 or XC32), the chip flags and the device pack, and
+builds every `.c` file next to the project file into `build/app.elf`. The startup code, the linker script
+and the registers come from the compiler and the pack. It sets no clock, pins or configuration bits. The
+command is shown in Settings > Project > Build and follows the chip; edit it there to use your own (for
+source files in other folders, or make), and *Use the automatic command* goes back. With an `elf` but no
+`command`, MPSDE builds nothing and programs that file as it is.
 
 **XC8 debug builds:** XC8 leaves no mark of a debug build in the ELF, so add
 `defines = ["__DEBUG"]` under `[build]` when you debug a debug build; otherwise MPSDE greys the
@@ -144,8 +169,8 @@ byte and reads them back, reads memory and `PORTA`, and resets. It needs MDB and
 pack (MDB reads its own pack folder; it did not accept symlinked pack folders when tested).
 
 Power: connecting always sends `set poweroptions.powerenable false` unless `power_target` is on;
-then it sends `set voltagevalue <V>` and `set poweroptions.powerenable true`. The toolbar shows a
-red label while the probe powers the target. Power keys are never taken from `[mdb_options]`.
+then it sends `set voltagevalue <V>` and `set poweroptions.powerenable true`. The bottom right corner
+says in red when the probe powers the target. Power keys are never taken from `[mdb_options]`.
 MDB does not check option names: a mistyped key is ignored silently. Saving the project in
 Settings rewrites the file without comments.
 
@@ -155,16 +180,27 @@ Toolbar: the project menu (New, Open, Show folder), **Build**, **Program**, **De
 run controls: **Run** (it turns into **Halt** while the target runs), **Step over**, **Step into**,
 **Run to cursor**, **Reset**. At the right are the target and **Settings**: click **Connect** to
 connect; then the same place shows the target's state, with **Disconnect** and **Kill MDB** (ends a
-hung MDB at once) in its menu.
+hung MDB at once; **Stop OPEN-ICSP at once** with that box) in its menu.
 
-**Debug** builds (if there is a build command), connects if needed, programs and runs; each
+**Debug** builds (unless the project only names an ELF), connects if needed, programs and runs; each
 step starts only when the one before succeeded.
+
+Files cannot be changed during a debug session, that is from **Debug** or **Connect** until **Disconnect**:
+the lines on screen stay those of the firmware on the chip. This goes for typing, replacing, new files,
+renaming, moving and deleting, and for the git commands that change files. A message says so, and its **Stop
+debugging** button disconnects. Selecting and copying work as always. Other programs can still change them.
+
+The arrow beside **Build**, **Program** and **Debug** does the same after a clean, so everything is built
+again. The clean command follows a `make` or `cmake --build` command by itself (`make debug` becomes
+`make clean`). For anything else, such as a script, set it in **Settings > Project > Clean command**.
 
 **Program** and **Debug** leave different things on the chip:
 
-- **Program** writes the firmware to stay. It connects to the probe as a plain programmer, writes
-  the ELF from the last build and disconnects; the chip then runs on its own, also after you unplug
-  the probe. It starts right after programming. There is no halting or stepping. An open debug session is closed first. (Not with the simulator.)
+- **Program** writes the firmware to stay. It builds, connects to the probe as a plain programmer,
+  writes the ELF and disconnects; a failed build programs nothing. Untick *Always build on Program* in
+  **Settings > Project** to write the last build instead. It is off by itself when there is no build
+  command, or when you choose an ELF under *Program with*: that file is written as it is.
+  The chip then runs on its own, also after you unplug the probe. It starts right after programming. There is no halting or stepping. An open debug session is closed first. (Not with the simulator.)
 - **Debug** programs a debug image: Halt, stepping, breakpoints and watches work, but the firmware
   only runs with the probe connected. Click **Program** when you are done debugging.
 
@@ -188,12 +224,104 @@ warning, and blue is only focus, links and the selected row.
 | Save file | Cmd+S |
 | Run / Halt | F5 / ⇧F5 |
 | Step into / Step over | F11 / F10 |
+| Quick menu | Cmd+Shift+P |
+| Find file | Cmd+P |
+| New file | Cmd+N |
+| Find / Find and replace | Cmd+F / Cmd+H |
+| Duplicate line up / down | Ctrl+Shift+Up / Ctrl+Shift+Down |
 | Program, Reset, Run to cursor | none |
+
+macOS can keep Ctrl with an arrow key for Mission Control. If a line is not duplicated, switch that off
+in System Settings > Keyboard > Keyboard Shortcuts > Mission Control, or record other keys in MPSDE.
+Cmd+H is Replace here and does not hide MPSDE; *Hide mpsde* is still in the menu bar.
 
 Change them in **Settings > General**: type `Cmd+Shift+B` or `Cmd+K O`, or click
 *Record* and press the keys. They are saved with the look and the recent projects in `settings.toml` in
 MPSDE's settings folder: `~/.config/mpsde/` on Linux, `~/Library/Application Support/mpsde/`
 on macOS.
+
+### Quick menu
+
+**Cmd+Shift+P**, or the magnifying glass, opens one field with every command below it. Type a few
+letters, pick with the arrow keys, Enter. What is not possible now is grey and says why. Some commands
+go on to a list: *New watch* (the firmware's variables, or any expression you type), *Open file*, *Git
+switch branch*, *Git switch worktree* and *Git add*. Esc goes back.
+
+*Terminal* opens your own shell in the project's folder. It goes on running while the menu is closed,
+until you type `exit`, open another project or quit. `terminal >> make size` in the field, or just
+`>> make size`, runs that command in it. Right-click it to copy or clear; Esc goes back, except in a
+full-screen program such as `less` or `vim`, which gets the Esc itself.
+
+*Git add* lists the changed files, each with a tick box: **Space** ticks, **Enter** adds. The first row
+has *Select all*, *Deselect all* and the button that adds. Files that are added already are ticked:
+untick one to take it out of the next commit again. Nothing happens in git before Enter. **Cmd+Enter**
+adds and goes on to the commit. A conflict is only added when you tick it yourself, since that tells
+git it is solved.
+
+*Git commit* opens a window for the message, with the files that are about to be committed below it.
+**Cmd+Enter** commits. Esc keeps what you typed for the next time. *Git push* and *Git pull* run at
+once; the first push of a branch makes it on the remote. They use your own git settings and keys, and
+cannot ask for a password: when git needs one, a message says so.
+
+### Find a file
+
+**Cmd+P** lists the project's files at the left and shows the picked one at the right, before you open it.
+Type part of a name or a path (`motor.c`, `tests/mo`). Under each name is its path from the source root,
+which tells two files of the same name apart. The arrow keys or a click pick a file, Page Up and Page Down
+or the mouse scroll the preview, Enter or a double click opens it. With nothing typed, the files you had
+open last come first, so Cmd+P and Enter goes back to the one before. Unsaved changes are in the preview.
+
+### Make a file
+
+**Cmd+N** opens the same kind of window with the project's folders at the left and what is in the picked one
+at the right. Type the name, pick the folder with Up and Down, open one with **Space**, and Enter makes
+the file and opens it. It starts in the open file's folder. A name can have folders in it that are not there
+yet (`hal/spi/spi.c`), and one that ends with `/` makes a folder. In Cmd+P a name that no file has offers
+to make it, and goes on to this window.
+
+### Find and replace
+
+**Cmd+F** finds in the open file, **Cmd+H** also replaces. Enter goes to the next one, Shift+Enter to the one
+before. *Replace next* (Enter in the lower field) replaces the marked one and goes on, *Replace all*
+(Cmd+Enter) takes all at once, and one Cmd+Z takes it back. With one word selected, that word is looked for.
+With more selected, only the selected part is searched and changed; a blue line marks it, and *In selection*
+turns that off. *Aa* minds capitals, *Word* takes whole words only.
+
+### Git
+
+When the source root is in a git repository, two menus in the toolbar show the **worktree** and the
+**branch**. Another branch is checked out in place (`git switch`; a remote's branch gets one here that
+follows it). MPSDE does not do it with unsaved files or during a build, and git itself refuses when
+changes would be lost. The menu lists the local and the remote branches, each with its last commit's
+author, age, hash and message; the pointer on one shows all of it. A third menu is there when there are
+**stashes**: *Pop* puts the changes back and deletes the stash, *Apply* keeps it, and the bin deletes it after
+a question. The first row of each menu makes a new one. A new worktree goes into a folder beside the
+first one, named after the branch. The first stash is made from the branch menu or the quick menu; new files
+go into it too.
+
+Another worktree opens the same project file there; if it has none, because
+project files are often ignored, MPSDE offers to copy this one.
+
+The column at the left edge of the files is each file's state against the last commit:
+
+| | |
+|---|---|
+| U | unchanged |
+| N | new |
+| E | edited |
+| D | deleted (still listed, struck through) |
+| ! | conflict |
+
+A letter in a filled box is added for the next commit, in an outlined one added and then changed again.
+Ignored files have none, and a dot marks a folder with a change in it. Right-click a file to add it or
+take it out. MPSDE runs your own `git` and reads the state every two seconds. It never fetches on its own,
+so how far a branch is behind is as of the last pull or fetch.
+
+The **Git** tab beside *Breakpoints* shows the commits of all branches as a graph, each line in its own color.
+The ring is where you are. The pointer on a commit shows its branch, author, date, hash and whole message.
+Right-click one to load it or a branch at it, to start a branch there, or to copy its hash. Loading a commit
+puts its files on disk and leaves you on no branch; load a branch to go back. Drag the panel wider for
+authors and ages.
 
 ### Panes
 
@@ -207,12 +335,13 @@ lines between them to resize.
   (checked every second), and a new ELF from a build outside MPSDE (terminal, Zed, git) is
   loaded once it stops changing. **Rescan** (the round arrow) reads everything again at once: the folder, the
   open file, the ELF, the SFR and syslog headers and the mods.
-  Right-click a file to rename it, save it, or reload it from disk, which discards its unsaved
-  changes. Right-click a folder to rename it or to reload everything in it. Drag files and folders
+  Right-click a file to rename it, delete it, save it, or reload it from disk, which discards its unsaved
+  changes. Right-click a folder to make a new file or folder in it, to rename or delete it or to reload
+  everything in it. **Delete** asks first and moves to the Trash (on Linux with `gio trash`). Drag files and folders
   onto a folder to move them; nothing is ever replaced. `#include` lines, makefiles and the project
   file are not changed. A dot marks files with unsaved changes.
 - **Source**: an editor (**Cmd+S** saves; Enter keeps the indentation, Tab and Shift+Tab move the
-  selected lines, Cmd+Z undoes). **Build** and **Debug** save all changed files first. A file keeps its tabs, line ends and encoding.
+  selected lines, Ctrl+Shift+Up and Down duplicate them, Cmd+Z undoes). **Build**, **Program** and **Debug** save all changed files first. A file keeps its tabs, line ends and encoding.
   Unsaved changes stay when you open another file, and come back after you quit. If the file also changed on
   disk, MPSDE keeps your version and asks: *Overwrite* or *Reload*. It has C syntax colors after MPLAB X (bold blue keywords, green
   preprocessor, grey comments, orange strings, purple macros and SFR names). Code in an `#if` /
@@ -242,10 +371,12 @@ lines between them to resize.
   `Print`. Structs and arrays fold open as a tree. Values that changed since the last read are
   amber with a dot. Each value has its own format menu: dec, hex, char or bool (enums also
   by name), with a preview of the value in each.
-  **Double-click a value to change it** (target halted): it is written with `write /r`; a byte
-  or a bitfield is read first so the rest of its data word stays as it was. You can type the
-  value in any format (`2500`, `0x9C4`, `'$'`, `true`). Values on the stack (plain locals)
-  cannot be changed, only globals and statics.
+  **Click a value to change it** (target halted; also in Locals): type the new one and press Enter, or
+  pick an enum's name or true and false from the list. It is written with `write /r`; a byte or a
+  bitfield is read first so the rest of its data word stays as it was. Any format works (`2500`,
+  `0x9C4`, `0b101`, `'$'`, `true`). Globals and statics can always be changed. Plain locals live on the
+  stack or in a register: on PIC24 and dsPIC those of the top function can be changed too, once MPSDE
+  has found the memory that holds the value MDB shows. When it cannot, clicking says why.
   **Live**: each top-level watch has a dot, filled green when it is live; a struct is live as a
   whole, with all its fields. Marking a watch live turns the *Live* switch on (the switch pauses all live watches);
   then the live watches are read every 500 ms while the target
@@ -254,6 +385,8 @@ lines between them to resize.
   while it runs. Right-click a watch to remove it.
 - **Console**: every command and reply; type any MDB command. JVM log lines are hidden
   unless you tick the box.
+  Click in the text, then Cmd+A and Cmd+C copy all of it, or right-click for *Select all*, *Copy all* and
+  *Clear*; the same in **Build**.
 - **Memory**: an address, an ELF symbol or an SFR name (`RCON`, `0xF80`, `uptime_ms`);
   data memory in the chip's word size (8, 16 or 32 bits), or on PIC24/dsPIC program memory as
   24-bit words. Re-read on every halt.
@@ -288,6 +421,30 @@ claude mcp add --scope user mpsde -- /path/to/mpsde mcp
 ```
 
 or copy the exact command from **Mods > Copy MCP setup command**. Details: [docs/MCP.md](docs/MCP.md).
+
+## MDB or OPEN-ICSP
+
+Choose it per project: **Settings > Project > Debug tool > Debugger**, *MDB (official)* or *OPEN-ICSP*.
+MDB is the default, and projects made before this choice keep using it. OPEN-ICSP is built into MPSDE
+(the Rust `openicsp` library), so nothing else has to be installed or started for it.
+
+| | MDB (official) | OPEN-ICSP |
+|---|---|---|
+| Probe | PICkit, ICD, Snap, simulator | the OPEN-ICSP box |
+| Program | the chips MDB supports | the PIC chips in OPEN-ICSP's list (about 1,900) |
+| Debug | the chips MDB supports | **PIC16F18877 only**, for now |
+| Powers the board | if the probe can | no |
+
+- Settings says whether the box is found and whether it can debug or only program your chip. **Debug** and
+  **Connect** are refused for a chip it can only program.
+- It writes HEX files: the `.hex` the compiler left beside the ELF, or one made from the ELF with the
+  compiler's `bin2hex`.
+- The PIC16F18877 has one hardware breakpoint. With software breakpoints on, the others go into flash.
+- **Step** finishes a delay or a loop that is all on one line at full speed. If the line never ends, press **Halt**.
+- MPLAB X is still needed for the device packs (register names), and the XC compiler to build.
+
+Tested on real chips through MPSDE: the PIC16F18877 (Program and Debug) and the dsPIC33CK1024MP710 (Program). OPEN-ICSP itself has tested most
+of the other chips only in simulation.
 
 ## How it works around MDB
 

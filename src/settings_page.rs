@@ -1,9 +1,12 @@
-// The settings page: the theme and keyboard shortcuts, and the open project's .mpsde file.
+// The settings page: the theme and keyboard shortcuts, the open project's .mpsde file, and the servers.
 
+use crate::app::App;
+use crate::dialog;
 use crate::egui::{self, Align, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke as Line, Ui, pos2, vec2};
 use crate::gui::{Gui, short_home};
 use crate::icons::{self, Icon};
-use crate::project::{self, Config, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
+use crate::project::{self, Build, Config, DebugWith, ProjectFile, Syslog, TOOLS, VOLTAGE_RANGE};
+use crate::remote::servers::{Fingerprint, Pat, Server, Servers};
 use crate::settings::{self, Action, Stroke};
 use crate::theme::{self, Appearance};
 use crate::widgets::{self, Btn, Tab as PageTab};
@@ -16,6 +19,7 @@ pub enum Tab {
     #[default]
     General,
     Project,
+    Servers,
 }
 
 #[derive(Default)]
@@ -24,10 +28,42 @@ pub struct Page {
     pub tab: Tab,
     // the project file being edited; None = not started (or saved)
     pub draft: Option<ProjectFile>,
+    // of a remote project: the file the draft was made from, and the server's revision of it
+    base: Option<(ProjectFile, u64)>,
     recording: Option<Recording>,
     texts: HashMap<Action, String>,
     message: Option<String>,
     new_option: (String, String),
+    server: Option<ServerForm>,
+    // the server whose Remove was pressed: asked once more
+    removing: Option<Server>,
+    // why it was not removed
+    not_removed: Option<String>,
+}
+
+// A server being added or changed.
+struct ServerForm {
+    old: Option<Server>,
+    address: String,
+    // only what is typed now: the saved PAT is not shown again
+    pat: String,
+    fingerprint: String,
+    message: Option<String>,
+}
+
+impl ServerForm {
+    fn read(&self) -> Result<Server, String> {
+        let fingerprint = Some(self.fingerprint.clone()).filter(|f| !f.trim().is_empty()).map(Fingerprint::try_from).transpose()?;
+        let pat = match &self.old {
+            Some(o) if self.pat.trim().is_empty() => o.pat.clone(),
+            _ => Pat::try_from(self.pat.clone())?,
+        };
+        let projects = self.old.as_ref().map(|o| o.projects.clone()).unwrap_or_default();
+        let address = self.address.parse()?;
+        // what was let run for one server is not for another
+        let approved = self.old.as_ref().filter(|o| o.address == address).map(|o| o.approved.clone()).unwrap_or_default();
+        Ok(Server { address, pat, fingerprint, projects, approved })
+    }
 }
 
 struct Recording {
@@ -37,6 +73,11 @@ struct Recording {
 }
 
 impl Page {
+    // The shortcut fields show the settings again, except for a text that is no shortcut yet.
+    pub fn settings_changed(&mut self) {
+        self.texts.retain(|_, t| settings::parse(t).is_err());
+    }
+
     pub fn recording(&self) -> bool {
         self.recording.is_some()
     }
@@ -62,6 +103,9 @@ impl Gui {
     pub fn settings_window(&mut self, ui: &mut Ui) {
         if !self.page.open {
             self.page.recording = None;
+            // a typed PAT does not wait here
+            self.page.server = None;
+            self.page.removing = None;
             return;
         }
         let c = theme::c();
@@ -85,7 +129,7 @@ impl Gui {
                     |ui| {
                         ui.label(RichText::new("Settings").font(theme::semibold(15.0)));
                         ui.add_space(12.0);
-                        let tabs = [PageTab::new(Tab::General, "General"), PageTab::new(Tab::Project, "Project")];
+                        let tabs = [PageTab::new(Tab::General, "General"), PageTab::new(Tab::Project, "Project"), PageTab::new(Tab::Servers, "Servers")];
                         widgets::tabs(ui, "settings-tabs", &mut self.page.tab, &tabs, 52.0);
                     },
                     |ui| close = Btn::icon_only(Icon::Close, "Close settings").quiet().show(ui).clicked(),
@@ -94,6 +138,7 @@ impl Gui {
                 match self.page.tab {
                     Tab::General => self.general_tab(ui),
                     Tab::Project => self.project_tab(ui),
+                    Tab::Servers => self.servers_tab(ui),
                 }
                 if close {
                     self.page.open = false;
@@ -129,12 +174,10 @@ impl Gui {
             ui.spacing_mut().item_spacing.x = 12.0;
             let (dark, light) = (&theme::DARK, &theme::LIGHT);
             for (a, name, l, r) in [(Appearance::System, "Same as system", light, dark), (Appearance::Light, "Light", light, light), (Appearance::Dark, "Dark", dark, dark)] {
-                if widgets::theme_card(ui, name, l, r, self.settings.appearance == a).clicked() {
-                    self.settings.appearance = a;
-                    theme::apply(ui.ctx(), a);
-                    if let Err(e) = self.settings.save() {
-                        self.page.message = Some(e);
-                    }
+                if widgets::theme_card(ui, name, l, r, self.settings.appearance == a).clicked()
+                    && let Err(e) = self.change_settings(|s| s.appearance = a)
+                {
+                    self.page.message = Some(e);
                 }
             }
         });
@@ -175,7 +218,8 @@ impl Gui {
                 }
                 let text = self.page.texts.entry(a).or_insert_with(|| self.settings.keys_text(a));
                 let r = ui.add(widgets::mono_field(text, "None", 160.0).id_salt(("keys", a.id())));
-                if r.lost_focus() {
+                // only what was typed: another window may have changed the shortcut meanwhile
+                if r.lost_focus() && *text != self.settings.keys_text(a) {
                     apply = Some((a, text.clone()));
                 }
                 ui.add_space(8.0);
@@ -214,9 +258,9 @@ impl Gui {
         if let Some((a, text)) = apply {
             self.apply_keys(a, &text);
         }
-        if let Some(f) = settings::Settings::file() {
+        if let Some(f) = &self.settings.file {
             ui.add_space(8.0);
-            ui.label(RichText::new(short_home(&f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("These settings are saved here");
+            ui.label(RichText::new(short_home(f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("These settings are saved here");
         }
     }
 
@@ -224,16 +268,147 @@ impl Gui {
         match settings::parse(text) {
             Ok(s) => {
                 let text = settings::format(&s);
-                self.settings.set_keys(a, &text);
-                self.page.texts.insert(a, text);
-                if let Err(e) = self.settings.save() {
+                if let Err(e) = self.change_settings(|s| s.set_keys(a, &text)) {
                     self.page.message = Some(e);
                 }
-                self.shortcuts_changed();
+                self.page.texts.insert(a, text);
             }
             Err(_) => {
                 self.page.texts.insert(a, text.to_string());
             }
+        }
+    }
+
+    // The form for a new server, or for one in the list.
+    pub fn edit_server(&mut self, old: Option<&Server>) {
+        // the field's undo has what was typed there before
+        egui::text_edit::TextEditState::default().store(&self.ctx, pat_id());
+        self.page.removing = None;
+        self.page.not_removed = None;
+        self.page.server = Some(ServerForm {
+            address: old.map_or(String::new(), |s| s.address.to_string()),
+            pat: String::new(),
+            fingerprint: old.and_then(|s| s.fingerprint.clone()).map_or(String::new(), String::from),
+            old: old.cloned(),
+            message: None,
+        });
+    }
+
+    fn servers_tab(&mut self, ui: &mut Ui) {
+        let c = theme::c();
+        self.servers.refresh();
+        self.looks.follow(&self.ctx, &self.servers.list);
+        egui::ScrollArea::vertical().id_salt("servers").auto_shrink(false).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::same(SIDE as i8)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut add = false;
+                let changing = self.page.server.is_some();
+                widgets::bar(ui, 28.0, (0.0, 0.0), |ui| title(ui, "Servers"), |ui| add = Btn::new("Add server…").small().line().enabled(!changing).show(ui).clicked());
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new("Servers with projects your team shares. You get a PAT for each from who runs it. The projects are on the start page.").color(c.tx2)).wrap());
+                ui.add_space(10.0);
+                if let Some(e) = &self.servers.error {
+                    widgets::warning(ui, e);
+                    ui.add_space(10.0);
+                }
+                // a new one, or one that another window has changed or removed meanwhile
+                if self.page.server.as_ref().is_some_and(|f| f.old.as_ref().is_none_or(|o| !self.servers.list.contains(o))) {
+                    self.server_form(ui);
+                }
+                let mut edit = None;
+                for s in self.servers.list.clone() {
+                    if self.page.server.as_ref().is_some_and(|f| f.old.as_ref() == Some(&s)) {
+                        self.server_form(ui);
+                        continue;
+                    }
+                    let asked = self.page.removing.as_ref() == Some(&s);
+                    let note = match (asked, &s.fingerprint) {
+                        (true, _) => "Remove it? Its PAT is then gone from this PC.",
+                        (_, Some(_)) => "PAT ••••••••, one certificate only",
+                        (_, None) => "PAT ••••••••",
+                    };
+                    let (mut yes, mut no) = (false, false);
+                    widgets::bar(ui, 52.0, (0.0, 0.0), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add_space(9.0);
+                            ui.add(egui::Label::new(RichText::new(s.address.to_string()).font(theme::mono(13.0))).truncate());
+                            ui.add_space(3.0);
+                            ui.label(widgets::small(note));
+                        });
+                    }, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        yes = Btn::new("Remove").small().quiet().enabled(!changing).show(ui).clicked();
+                        no = Btn::new(if asked { "Keep" } else { "Edit" }).small().enabled(!changing).show(ui).clicked();
+                    });
+                    self.server_state(ui, &s);
+                    ui.add_space(10.0);
+                    widgets::hline(ui);
+                    match (asked, yes, no) {
+                        (true, true, _) => {
+                            self.page.removing = None;
+                            self.page.not_removed = self.servers.remove(&s).err();
+                        }
+                        (true, _, true) => self.page.removing = None,
+                        (false, true, _) => self.page.removing = Some(s),
+                        (false, _, true) => edit = Some(s),
+                        _ => {}
+                    }
+                }
+                if let Some(e) = &self.page.not_removed {
+                    ui.add_space(8.0);
+                    widgets::warning(ui, e);
+                }
+                if let Some(f) = &self.servers.file {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(short_home(f)).font(theme::mono(12.0)).color(c.tx3)).on_hover_text("The servers and PATs are saved here, readable only by you");
+                }
+                if add || edit.is_some() {
+                    self.edit_server(edit.as_ref());
+                }
+            });
+        });
+    }
+
+    fn server_form(&mut self, ui: &mut Ui) {
+        let Some(f) = &mut self.page.server else { return };
+        let (mut save, mut cancel) = (false, false);
+        let mut enter = |ui: &Ui, r: egui::Response| save |= r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        row(ui, "Address", |ui| {
+            let r = ui.add(widgets::mono_field(&mut f.address, "10.0.0.5 or fw.example.com", 260.0));
+            enter(ui, r);
+            ui.label(widgets::small(format!("port {} when none is given", crate::remote::servers::PORT)));
+        });
+        row(ui, "PAT", |ui| {
+            let hint = if f.old.is_some() { "••••••••  empty: stays as it is" } else { "mpsde_pat_…" };
+            let w = ui.available_width();
+            let r = ui.add(widgets::mono_field(&mut f.pat, hint, w).id(pat_id()).password(true)).on_hover_text("The access token you got for this server");
+            enter(ui, r);
+        });
+        row(ui, "Fingerprint", |ui| {
+            let w = ui.available_width();
+            let r = ui.add(widgets::mono_field(&mut f.fingerprint, "may stay empty", w)).on_hover_text("The SHA-256 of the server's certificate, when it made that itself. No other certificate is accepted then.");
+            enter(ui, r);
+        });
+        if let Some(e) = &f.message {
+            row(ui, "", |ui| {
+                widgets::warning(ui, e);
+            });
+        }
+        row(ui, "", |ui| {
+            save |= Btn::new("Save").ink().show(ui).clicked();
+            cancel = Btn::new("Cancel").show(ui).clicked();
+        });
+        ui.add_space(8.0);
+        widgets::hline(ui);
+        if save {
+            match f.read().and_then(|new| self.servers.put(f.old.as_ref(), new)) {
+                Ok(()) => cancel = true,
+                Err(e) => f.message = Some(e),
+            }
+        }
+        if cancel {
+            self.page.server = None;
+            egui::text_edit::TextEditState::default().store(&self.ctx, pat_id());
         }
     }
 
@@ -244,8 +419,26 @@ impl Gui {
             return;
         };
         let cfg = app.cfg.clone();
-        let draft = self.page.draft.get_or_insert_with(|| cfg.file.clone());
+        // why the project itself is not changed here, only the paths of this PC
+        let locked = app.no_settings();
         let message = &mut self.page.message;
+        if let Some(r) = &mut app.remote {
+            // somebody saved another one: a draft without changes follows, one with changes stays
+            // and the server refuses it
+            if self.page.base.as_ref().is_none_or(|(f, rev)| (*rev != r.rev || *f != cfg.file) && self.page.draft.as_ref().is_none_or(|d| d == f || *d == cfg.file)) {
+                self.page.draft = None;
+                self.page.base = Some((cfg.file.clone(), r.rev));
+            }
+            match r.saved.take() {
+                Some(Ok(())) => {
+                    self.page.draft = None;
+                    *message = Some("Saved.".into());
+                }
+                Some(Err(e)) => *message = Some(e),
+                None => {}
+            }
+        }
+        let draft = self.page.draft.get_or_insert_with(|| cfg.file.clone());
         let dirty = *draft != cfg.file;
         // a failed save keeps its reason on screen; "Saved." goes once there is something to save again
         let text = match message.as_deref() {
@@ -263,8 +456,20 @@ impl Gui {
                     ui.add(egui::Label::new(widgets::small(text)).truncate());
                 },
                 |ui| {
-                    if Btn::new("Save").ink().enabled(dirty).show(ui).clicked() {
-                        match draft.save(&cfg.path) {
+                    let busy = app.remote.as_ref().is_some_and(|r| r.is_saving());
+                    let save = Btn::new("Save").ink().busy(busy).enabled(dirty && !busy).show(ui).clicked();
+                    if save && app.remote.is_some() {
+                        *message = save_remote(app, &mut self.servers, draft, &cfg, self.page.base.as_ref().map_or(0, |b| b.1)).err();
+                    } else if save && app.locked.is_some() {
+                        *message = Some(match save_locked(app, &mut self.servers, draft, &cfg) {
+                            Ok(()) => {
+                                (*draft, saved) = (app.cfg.file.clone(), true);
+                                if app.session_outdated() { "Saved. Tool changes start with the next Debug." } else { "Saved." }.into()
+                            }
+                            Err(e) => e,
+                        });
+                    } else if save {
+                        match draft.save_to(&app.files, &cfg.path) {
                             Ok(()) => {
                                 app.set_config(Config::resolve(draft.clone(), &cfg.path));
                                 *message = Some(if app.session_outdated() { "Saved. Tool changes start with the next Debug." } else { "Saved." }.into());
@@ -275,6 +480,7 @@ impl Gui {
                     }
                     if Btn::new("Revert").enabled(dirty).show(ui).clicked() {
                         *draft = cfg.file.clone();
+                        self.page.base = app.remote.as_ref().map(|r| (cfg.file.clone(), r.rev));
                         *message = None;
                     }
                 },
@@ -289,15 +495,23 @@ impl Gui {
                         28.0,
                         (0.0, 0.0),
                         |ui| {
-                            ui.add(egui::Label::new(RichText::new(short_home(&cfg.path)).font(theme::mono(12.0)).color(c.tx2)).truncate()).on_hover_text("Relative paths below are relative to this file's folder.");
+                            let place = app.remote.as_ref().map_or(short_home(&cfg.path), |r| format!("{} on {}", r.store.name(), r.server.address));
+                            ui.add(egui::Label::new(RichText::new(place).font(theme::mono(12.0)).color(c.tx2)).truncate()).on_hover_text("Relative paths below are relative to this file's folder.");
                         },
                         |ui| {
-                            if Btn::new(if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show folder" }).small().quiet().show(ui).clicked() {
+                            if app.remote.is_none() && Btn::new(if cfg!(target_os = "macos") { "Reveal in Finder" } else { "Show folder" }).small().quiet().show(ui).clicked() {
                                 crate::files::open_external(cfg.path.as_os_str(), true);
                             }
                         },
                     );
-                    project_form(ui, draft, &cfg, &mut self.page.new_option);
+                    if let Some(e) = app.remote.as_ref().and_then(|r| r.wrong.as_deref()) {
+                        widgets::warning(ui, e);
+                    }
+                    if let Some(why) = locked {
+                        hint(ui, &format!("{why}. The paths at the end are yours."));
+                        ui.add_space(8.0);
+                    }
+                    project_form(ui, draft, &cfg, &mut self.page.new_option, locked.is_some());
                 });
             });
         });
@@ -308,8 +522,62 @@ impl Gui {
     }
 }
 
-fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String)) {
+// The paths of this PC go to servers.toml, all else into the folder.
+fn save_locked(app: &mut App, servers: &mut Servers, draft: &ProjectFile, cfg: &Config) -> Result<(), String> {
+    let Some(h) = &app.locked else { return Ok(()) };
+    if draft.paths != cfg.file.paths {
+        let now = keep_paths(servers, &h.server, &h.note.project.slug, draft)?;
+        app.server_changed(now);
+    }
+    if (ProjectFile { paths: cfg.file.paths.clone(), ..draft.clone() }) != cfg.file { app.save_locked_project(draft.clone()) } else { Ok(()) }
+}
+
+fn keep_paths(servers: &mut Servers, server: &Server, slug: &str, draft: &ProjectFile) -> Result<Server, String> {
+    if crate::remote::session::has_relative(&draft.paths) {
+        return Err("Not saved: the paths have to be full ones, from / on.".into());
+    }
+    servers.keep(server, |s| {
+        s.projects.insert(slug.into(), draft.paths.clone());
+    })
+}
+
+// The paths of this PC go to servers.toml, all else to the server. Its answer comes later.
+fn save_remote(app: &mut App, servers: &mut Servers, draft: &ProjectFile, cfg: &Config, base: u64) -> Result<(), String> {
+    let Some(r) = &app.remote else { return Ok(()) };
+    if draft.paths != cfg.file.paths {
+        let now = keep_paths(servers, &r.server, &r.store.goal.project.slug, draft)?;
+        app.server_changed(now);
+    }
+    if (ProjectFile { paths: cfg.file.paths.clone(), ..draft.clone() }) != cfg.file {
+        app.save_remote_project(draft.clone(), base);
+    }
+    Ok(())
+}
+
+// `locked`: only the paths of this PC can be changed.
+fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String), locked: bool) {
+    ui.add_enabled_ui(!locked, |ui| own_form(ui, draft, cfg, new_option));
+    let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
+    let missing = [("MDB", cfg.mdb.is_none() && cfg.debugger == DebugWith::Mdb), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
+    let missing: Vec<&str> = missing.into_iter().filter(|(_, m)| *m).map(|(n, _)| n).collect();
+    let note = if missing.is_empty() { "All found".to_string() } else { format!("Not found: {}", missing.join(", ")) };
+    fold(ui, "Paths", &note, |ui| {
+        hint(ui, "Found automatically when empty.");
+        let p = &mut draft.paths;
+        opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
+        opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
+        opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
+        opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
+        opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
+        opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
+        opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
+    });
+}
+
+// What the .mpsde file says.
+fn own_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: &mut (String, String)) {
     let c = theme::c();
+    let icsp = draft.tool.debugger == DebugWith::OpenIcsp;
     section(ui, "Device", false);
     row(ui, "Name", |ui| {
         ui.add(widgets::field(&mut draft.name, &cfg.name, 260.0));
@@ -332,39 +600,65 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
     });
 
     section(ui, "Debug tool", true);
-    row(ui, "Tool", |ui| {
-        egui::ComboBox::from_id_salt("hwtool").width(160.0).icon(|ui, r, _, _| {
-            icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), Icon::ChevronDown, theme::c().tx2);
-        }).selected_text(RichText::new(&draft.tool.hwtool).font(theme::mono(12.0))).show_ui(ui, |ui| {
-            for t in TOOLS {
-                ui.selectable_value(&mut draft.tool.hwtool, t.to_string(), RichText::new(t).font(theme::mono(12.0)));
+    row(ui, "Debugger", |ui| {
+        combo("debugger").selected_text(draft.tool.debugger.label()).show_ui(ui, |ui| {
+            for d in DebugWith::ALL {
+                ui.selectable_value(&mut draft.tool.debugger, d, d.label());
             }
         });
+        if icsp {
+            box_state(ui);
+        }
     });
-    row(ui, "Power", |ui| {
-        ui.checkbox(&mut draft.tool.power_target, "The tool powers the target at");
-        ui.add_enabled(draft.tool.power_target, egui::DragValue::new(&mut draft.tool.voltage).range(VOLTAGE_RANGE).speed(0.05).fixed_decimals(2).suffix(" V"));
-    });
-    if draft.tool.power_target {
-        row(ui, "", |ui| {
-            widgets::warning(ui, "Only for a board without a supply of its own. Leave it off when the board is powered.");
+    if icsp {
+        let pic = draft.pic.trim();
+        if let Some(why) = crate::icsp::unsupported(pic).filter(|_| !pic.is_empty()) {
+            row(ui, "", |ui| {
+                widgets::warning(ui, &why);
+            });
+        } else if !pic.is_empty() && !crate::icsp::can_debug(pic) {
+            row(ui, "", |ui| {
+                widgets::warning(ui, "OPEN-ICSP can program this chip, but not debug it. For Debug, choose MDB.");
+            });
+        }
+    } else {
+        row(ui, "Tool", |ui| {
+            combo("hwtool").selected_text(RichText::new(&draft.tool.hwtool).font(theme::mono(12.0))).show_ui(ui, |ui| {
+                for t in TOOLS {
+                    ui.selectable_value(&mut draft.tool.hwtool, t.to_string(), RichText::new(t).font(theme::mono(12.0)));
+                }
+            });
         });
+        row(ui, "Power", |ui| {
+            ui.checkbox(&mut draft.tool.power_target, "The tool powers the target at");
+            ui.add_enabled(draft.tool.power_target, egui::DragValue::new(&mut draft.tool.voltage).range(VOLTAGE_RANGE).speed(0.05).fixed_decimals(2).suffix(" V"));
+        });
+        if draft.tool.power_target {
+            row(ui, "", |ui| {
+                widgets::warning(ui, "Only for a board without a supply of its own. Leave it off when the board is powered.");
+            });
+        }
     }
     let mut support = None;
     row(ui, "Breakpoints", |ui| {
         // filled in from Microchip's files; the fields are for what those do not cover
-        let known = if draft.pic == cfg.file.pic && draft.tool.hwtool == cfg.file.tool.hwtool {
+        let known = if icsp {
+            crate::icsp::can_debug(draft.pic.trim()).then_some(crate::icsp::BREAKPOINTS)
+        } else if draft.pic == cfg.file.pic && draft.tool.debugger == cfg.file.tool.debugger && draft.tool.hwtool == cfg.file.tool.hwtool {
             cfg.breakpoints()
         } else {
             cfg.mdb.as_deref().and_then(|m| crate::device::breakpoints(m, draft.pic.trim(), draft.tool.hwtool.trim()))
         };
         support = known.and_then(|b| b.software);
         match known {
-            _ if draft.tool.hwtool == "sim" => {
+            None if icsp => {
+                ui.label(RichText::new("Not for this chip").color(c.tx2));
+            }
+            _ if draft.tool.hwtool == "sim" && !icsp => {
                 ui.label(RichText::new("No limit in the simulator").color(c.tx2));
             }
             Some(b) if b.total() > 0 => {
-                ui.label(format!("{} hardware", b.text())).on_hover_text("From Microchip's files for this chip and debug tool.");
+                ui.label(format!("{} hardware", b.text())).on_hover_text(if icsp { "The chip has one. More go into flash, with software breakpoints." } else { "From Microchip's files for this chip and debug tool." });
             }
             _ => {
                 ui.label(RichText::new("Complex").color(c.tx2));
@@ -382,46 +676,104 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
     });
 
     section(ui, "Build", true);
+    let (automatic, compiler) = automatic(ui, draft, cfg);
+    let auto = automatic.as_deref().ok();
     row(ui, "Command", |ui| {
         let w = ui.available_width();
-        ui.add(widgets::mono_field(&mut draft.build.command, "./build.sh debug", w)).on_hover_text("Runs in the project's folder");
+        let mut text = draft.build.with_automatic(auto).command;
+        if ui.add(widgets::mono_field(&mut text, "./build.sh debug", w)).on_hover_text("Runs in the project's folder").changed() {
+            // an edited automatic command still makes the same ELF
+            draft.build = Build { command: text, ..draft.build.with_automatic(auto) };
+        }
     });
-    row(ui, "ELF", |ui| path_field(ui, &mut draft.build.elf, &cfg.dir, false));
-    row(ui, "Source root", |ui| path_field(ui, &mut draft.build.source_root, &cfg.dir, true));
+    row(ui, "", |ui| match &automatic {
+        Ok(_) if draft.build.is_automatic() => {
+            ui.label(widgets::small(format!("{compiler}, from the chip: builds the .c files next to the project file. You can edit it.")));
+        }
+        Ok(command) => {
+            if Btn::new("Use the automatic command").small().line().show(ui).on_hover_text(command).clicked() {
+                draft.build = Build { command: String::new(), elf: String::new(), clean: None, ..draft.build.clone() };
+            }
+        }
+        Err(why) if draft.build.is_automatic() => {
+            ui.label(widgets::small(if draft.pic.trim().is_empty() { "Filled in when you enter the chip".into() } else { format!("Not filled in: {why}") }));
+        }
+        Err(_) => {}
+    });
+    row(ui, "Clean command", |ui| {
+        let found = Build { clean: None, ..draft.build.clone() }.with_automatic(auto).clean_command();
+        let mut text = draft.build.clean.clone().unwrap_or_default();
+        let w = ui.available_width();
+        ui.add(widgets::mono_field(&mut text, found.as_deref().unwrap_or("none, for example rm -rf build"), w)).on_hover_text("Runs before the build when you pick Clean and build. Empty: worked out from the command when that is automatic, make or cmake.");
+        draft.build.clean = (!text.trim().is_empty()).then_some(text);
+    });
+    row(ui, "ELF", |ui| {
+        let shown = draft.build.with_automatic(auto).elf;
+        let mut text = shown.clone();
+        path_field(ui, "elf", &mut text, &cfg.dir, false);
+        // without a command of its own the project then programs that file as it is
+        if text != shown {
+            draft.build.elf = text;
+        }
+    });
+    let by_default = draft.build.with_automatic(auto).builds_by_default();
+    row(ui, "Program with", |ui| opt_path_field(ui, "image", &mut draft.build.image, &cfg.dir, &project::relative_to(&cfg.dir, &cfg.image())));
+    if by_default && !draft.build.with_automatic(auto).builds_by_default() {
+        // an ELF was just chosen to be programmed as it is
+        draft.build.build_before_program = None;
+    }
+    hint(ui, "For firmware built from two projects (bootloader and application, secure and non-secure): the combined hex. Debug still loads the ELF.");
+    row(ui, "", |ui| {
+        let build = draft.build.with_automatic(auto);
+        let command = !build.command.trim().is_empty();
+        let mut on = build.builds_first();
+        if ui.add_enabled(command, egui::Checkbox::new(&mut on, "Always build on Program")).changed() {
+            draft.build.build_before_program = (on != build.builds_by_default()).then_some(on);
+        }
+        let note = match (command, on) {
+            (false, _) => "there is no build command: Program writes the file as it is",
+            (true, false) => "off: Program writes the file as it is",
+            (true, true) => "a failed build programs nothing",
+        };
+        ui.label(widgets::small(note));
+    });
+    row(ui, "Source root", |ui| path_field(ui, "source-root", &mut draft.build.source_root, &cfg.dir, true));
     hint(ui, "The source root is the folder the compiler ran in. The Files list shows it.");
 
-    section(ui, "More MDB options", true);
-    let mut remove = None;
-    for (k, v) in &mut draft.mdb_options {
+    if !icsp {
+        section(ui, "More MDB options", true);
+        let mut remove = None;
+        for (k, v) in &mut draft.mdb_options {
+            option_row(ui, |ui| {
+                if Btn::new("Remove").small().quiet().width(76.0).show(ui).clicked() {
+                    remove = Some(k.clone());
+                }
+                ui.add(widgets::mono_field(v, "", 148.0));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(k).font(theme::mono(12.0))));
+            });
+        }
+        if let Some(k) = remove {
+            draft.mdb_options.remove(&k);
+        }
         option_row(ui, |ui| {
-            if Btn::new("Remove").small().quiet().width(76.0).show(ui).clicked() {
-                remove = Some(k.clone());
+            let (k, v) = new_option;
+            let key = k.trim().to_string();
+            let own = project::OWN_OPTIONS.contains(&key.as_str());
+            let mut r = Btn::new("Add").small().line().width(76.0).enabled(!key.is_empty() && !own).show(ui);
+            if own {
+                r = r.on_hover_text("Power, voltage and breakpoints are set above");
             }
-            ui.add(widgets::mono_field(v, "", 148.0));
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(k).font(theme::mono(12.0))));
+            ui.add(widgets::mono_field(v, "Med", 148.0));
+            let w = ui.available_width();
+            ui.add(widgets::mono_field(k, "programoptions.pgmspeed", w));
+            if r.clicked() {
+                draft.mdb_options.insert(key, v.trim().to_string());
+                k.clear();
+                v.clear();
+            }
         });
+        hint(ui, "Sent as `set <option> <value>` before connecting. MDB does not check option names, so a typo is ignored silently.");
     }
-    if let Some(k) = remove {
-        draft.mdb_options.remove(&k);
-    }
-    option_row(ui, |ui| {
-        let (k, v) = new_option;
-        let key = k.trim().to_string();
-        let own = project::OWN_OPTIONS.contains(&key.as_str());
-        let mut r = Btn::new("Add").small().line().width(76.0).enabled(!key.is_empty() && !own).show(ui);
-        if own {
-            r = r.on_hover_text("Power, voltage and breakpoints are set above");
-        }
-        ui.add(widgets::mono_field(v, "Med", 148.0));
-        let w = ui.available_width();
-        ui.add(widgets::mono_field(k, "programoptions.pgmspeed", w));
-        if r.clicked() {
-            draft.mdb_options.insert(key, v.trim().to_string());
-            k.clear();
-            v.clear();
-        }
-    });
-    hint(ui, "Sent as `set <option> <value>` before connecting. MDB does not check option names, so a typo is ignored silently.");
 
     ui.add_space(10.0);
     widgets::hline(ui);
@@ -435,27 +787,67 @@ fn project_form(ui: &mut Ui, draft: &mut ProjectFile, cfg: &Config, new_option: 
             }
         });
         if let Some(s) = &mut draft.syslog {
-            row(ui, "Header", |ui| path_field(ui, &mut s.header, &cfg.dir, false));
+            row(ui, "Header", |ui| path_field(ui, "log-header", &mut s.header, &cfg.dir, false));
             row(ui, "Module enum", |ui| {
                 ui.add(widgets::mono_field(&mut s.module_enum, "", 260.0));
             });
         }
     });
-    let shown = |o: &Option<std::path::PathBuf>| o.as_ref().map_or("not found".to_string(), |p| p.to_string_lossy().into_owned());
-    let missing = [("MDB", cfg.mdb.is_none()), ("the compiler", cfg.toolchain_bin.is_none()), ("the device pack", cfg.pack.is_none())];
-    let missing: Vec<&str> = missing.into_iter().filter(|(_, m)| *m).map(|(n, _)| n).collect();
-    let note = if missing.is_empty() { "All found".to_string() } else { format!("Not found: {}", missing.join(", ")) };
-    fold(ui, "Paths", &note, |ui| {
-        hint(ui, "Found automatically when empty.");
-        let p = &mut draft.paths;
-        opt_field(ui, "MDB", &mut p.mdb, &shown(&cfg.mdb));
-        opt_field(ui, "Compiler bin", &mut p.toolchain_bin, &shown(&cfg.toolchain_bin));
-        opt_field(ui, "Tool prefix", &mut p.toolchain_prefix, &cfg.toolchain_prefix);
-        opt_field(ui, "Device pack", &mut p.pack, &shown(&cfg.pack));
-        opt_field(ui, "Device header", &mut p.sfr_header, &shown(&cfg.sfr_header));
-        opt_field(ui, "Linker script", &mut p.sfr_linker_script, &shown(&cfg.linker_script()));
-        opt_field(ui, "Device EDC", &mut p.device_edc, &shown(&cfg.edc_path()));
-    });
+}
+
+// The build command for the chip as typed (or what is missing for one) and its compiler's name.
+// Looking for compilers and packs reads folders, so only when something it depends on changed.
+fn automatic(ui: &Ui, draft: &ProjectFile, cfg: &Config) -> (Result<String, String>, String) {
+    let same = |a: &ProjectFile, b: &ProjectFile| a.pic == b.pic && a.paths == b.paths && a.build.defines == b.build.defines;
+    let found = |c: &Config| (c.automatic.clone(), c.toolchain_prefix.to_uppercase());
+    if same(draft, &cfg.file) {
+        return found(cfg);
+    }
+    let id = egui::Id::unique(("automatic-build", &cfg.path));
+    if let Some((of, r)) = ui.data(|m| m.get_temp::<(ProjectFile, (Result<String, String>, String))>(id))
+        && same(draft, &of)
+    {
+        return r;
+    }
+    let r = found(&Config::resolve(draft.clone(), &cfg.path));
+    ui.data_mut(|m| m.insert_temp(id, (draft.clone(), r.clone())));
+    r
+}
+
+// Is an OPEN-ICSP box on USB? Asked once a second while the page is open.
+fn box_state(ui: &mut Ui) {
+    let id = egui::Id::unique("icsp-ports");
+    let now = std::time::Instant::now();
+    let known = ui.data(|m| m.get_temp::<(std::time::Instant, Vec<String>)>(id));
+    let ports = match known {
+        Some((at, p)) if now.duration_since(at).as_secs() < 1 => p,
+        _ => {
+            let p = openicsp::link::ports();
+            ui.data_mut(|m| m.insert_temp(id, (now, p.clone())));
+            p
+        }
+    };
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    match ports.first() {
+        Some(p) => {
+            let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            icons::paint(ui.painter(), r, Icon::Check, theme::c().run);
+            ui.label(widgets::small("Box found")).on_hover_text(p);
+        }
+        None => {
+            widgets::warning(ui, "No OPEN-ICSP box on USB");
+        }
+    }
+}
+
+fn pat_id() -> egui::Id {
+    egui::Id::unique("server-pat")
+}
+
+fn combo(id: &str) -> egui::ComboBox<'_> {
+    egui::ComboBox::from_id_salt(id).width(160.0).icon(|ui, r, _, _| {
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(12.0, 12.0)), Icon::ChevronDown, theme::c().tx2);
+    })
 }
 
 fn title(ui: &mut Ui, text: &str) {
@@ -518,16 +910,37 @@ fn fold(ui: &mut Ui, name: &str, note: &str, add: impl FnOnce(&mut Ui)) {
     }
 }
 
-fn path_field(ui: &mut Ui, value: &mut String, dir: &Path, folder: bool) {
+// The Browse button of a path field, and what was chosen with it. `name` tells the fields apart.
+fn browse(ui: &mut Ui, name: &str, dir: &Path, folder: bool) -> Option<String> {
+    let id = browse_id(name, dir);
+    if Btn::new("Browse…").line().show(ui).clicked() {
+        let kind = if folder { dialog::Kind::Folder } else { dialog::Kind::File };
+        dialog::open(ui.ctx(), id, kind, rfd::AsyncFileDialog::new().set_directory(dir));
+    }
+    dialog::picked(ui.ctx(), id).map(|p| project::relative_to(dir, &p))
+}
+
+pub fn browse_id(name: &str, dir: &Path) -> egui::Id {
+    egui::Id::unique(("browse", name, dir))
+}
+
+fn path_field(ui: &mut Ui, name: &str, value: &mut String, dir: &Path, folder: bool) {
     let w = ui.available_width() - 86.0;
     ui.add(widgets::mono_field(value, "", w));
-    if Btn::new("Browse…").line().show(ui).clicked() {
-        let d = rfd::FileDialog::new().set_directory(dir);
-        let picked = if folder { d.pick_folder() } else { d.pick_file() };
-        if let Some(p) = picked {
-            *value = project::relative_to(dir, &p);
-        }
+    if let Some(p) = browse(ui, name, dir, folder) {
+        *value = p;
     }
+}
+
+// A file that may be left empty (then `found` is used).
+fn opt_path_field(ui: &mut Ui, name: &str, value: &mut Option<String>, dir: &Path, found: &str) {
+    let mut text = value.clone().unwrap_or_default();
+    let w = ui.available_width() - 86.0;
+    ui.add(widgets::mono_field(&mut text, found, w));
+    if let Some(p) = browse(ui, name, dir, false) {
+        text = p;
+    }
+    *value = (!text.trim().is_empty()).then_some(text);
 }
 
 fn opt_field(ui: &mut Ui, label: &str, value: &mut Option<String>, found: &str) {

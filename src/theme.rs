@@ -56,10 +56,9 @@ pub struct Palette {
     pub run_bg: Color32,
     // the switch's knob when it is on
     pub knob: Color32,
-    // red: breakpoints and errors; pwr while the probe powers the board
+    // red: breakpoints and errors, and the probe powering the board
     pub bp: Color32,
     pub err: Color32,
-    pub pwr: Color32,
     // orange, always with a triangle: warnings
     pub warn: Color32,
     // C source
@@ -85,6 +84,8 @@ pub struct Palette {
     // the pill under a variable the mouse is on
     pub pill: Color32,
     pub pill_edge: Color32,
+    // the others in a text on a server: cursors and names, with `ink_tx` on them
+    pub people: [Color32; 6],
 }
 
 pub static DARK: Palette = Palette {
@@ -116,7 +117,6 @@ pub static DARK: Palette = Palette {
     knob: hex(0x10261C),
     bp: hex(0xF0564F),
     err: hex(0xF58580),
-    pwr: hex(0xC9302C),
     warn: hex(0xF29A63),
     syn_keyword: hex(0x7EA6FF),
     syn_type: hex(0x5CC3E4),
@@ -138,6 +138,7 @@ pub static DARK: Palette = Palette {
     file_other: hex(0xA6AAB4),
     pill: hex(0x30333A),
     pill_edge: hex(0x565B67),
+    people: [hex(0xF08BC0), hex(0x5CC8D8), hex(0xB79CFF), hex(0x9BD067), hex(0xF0A978), hex(0x86B4FF)],
 };
 
 pub static LIGHT: Palette = Palette {
@@ -169,7 +170,6 @@ pub static LIGHT: Palette = Palette {
     knob: hex(0xFFFFFF),
     bp: hex(0xD93A33),
     err: hex(0xB02722),
-    pwr: hex(0xC9302C),
     warn: hex(0xA3470F),
     syn_keyword: hex(0x1D4FC4),
     syn_type: hex(0x0B6885),
@@ -191,6 +191,7 @@ pub static LIGHT: Palette = Palette {
     file_other: hex(0x5F646F),
     pill: hex(0xE9ECF2),
     pill_edge: hex(0xB9BDC6),
+    people: [hex(0xB4246E), hex(0x0B7285), hex(0x6B3FC9), hex(0x3F7310), hex(0xA84A0C), hex(0x2458C6)],
 };
 
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
@@ -245,6 +246,19 @@ pub const LEFT_W: f32 = 248.0;
 pub const RIGHT_W: f32 = 372.0;
 pub const BOTTOM_H: f32 = 284.0;
 pub const BREAKPOINTS_H: f32 = 186.0;
+// The lines of the commit graph. Only there colors tell things apart and mean nothing else.
+pub fn lanes() -> &'static [Color32; 8] {
+    const DARK_LANES: [Color32; 8] = [
+        Color32::from_rgb(0x6C, 0xA8, 0xFF), Color32::from_rgb(0xF2, 0x9E, 0x5C), Color32::from_rgb(0x55, 0xC9, 0xA6), Color32::from_rgb(0xC3, 0x8D, 0xF5),
+        Color32::from_rgb(0xF0, 0x7F, 0xB0), Color32::from_rgb(0xA6, 0xC9, 0x5B), Color32::from_rgb(0x5A, 0xC4, 0xE6), Color32::from_rgb(0xDB, 0xC1, 0x58),
+    ];
+    const LIGHT_LANES: [Color32; 8] = [
+        Color32::from_rgb(0x1F, 0x6F, 0xEB), Color32::from_rgb(0xC2, 0x5E, 0x08), Color32::from_rgb(0x0C, 0x8A, 0x68), Color32::from_rgb(0x85, 0x3D, 0xCE),
+        Color32::from_rgb(0xC0, 0x2F, 0x78), Color32::from_rgb(0x55, 0x86, 0x0E), Color32::from_rgb(0x0A, 0x7C, 0xA6), Color32::from_rgb(0x93, 0x76, 0x06),
+    ];
+    if IS_LIGHT.load(Ordering::Relaxed) { &LIGHT_LANES } else { &DARK_LANES }
+}
+
 pub const HEAD_H: f32 = 34.0;
 pub const TAB_H: f32 = 36.0;
 pub const ROW_H: f32 = 24.0;
@@ -401,7 +415,7 @@ mod tests {
             for fg in source {
                 assert!(contrast(fg, p.code) >= 4.5 && contrast(fg, p.stop_line) >= 4.5, "{name}: source color {fg:?}");
             }
-            for (fg, bg) in [(p.stop, p.stop_bg), (p.run, p.run_bg), (p.ink_tx, p.ink), (p.tx, p.sel), (Color32::WHITE, p.pwr)] {
+            for (fg, bg) in [(p.stop, p.stop_bg), (p.run, p.run_bg), (p.ink_tx, p.ink), (p.tx, p.sel)] {
                 assert!(contrast(fg, bg) >= 4.5, "{name}: {fg:?} on {bg:?} is {:.2}", contrast(fg, bg));
             }
         }

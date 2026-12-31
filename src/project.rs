@@ -1,7 +1,10 @@
 // A project is one .mpsde file (TOML). Relative paths in it are relative to the file's folder.
 // What it leaves out is found automatically: MDB, the compiler and the device pack.
 
+use crate::autobuild;
 use crate::family::Family;
+use crate::icsp;
+use crate::workspace::Workspace;
 use serde::{Deserialize, Serialize};
 use crate::device::{self, Breakpoints};
 use std::collections::BTreeMap;
@@ -32,9 +35,38 @@ pub struct ProjectFile {
     pub paths: Paths,
 }
 
+// What programs and debugs the chip.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum DebugWith {
+    // Microchip's, with its probes and simulator
+    #[default]
+    Mdb,
+    // the OPEN-ICSP box, without MDB
+    OpenIcsp,
+}
+
+impl DebugWith {
+    pub const ALL: [DebugWith; 2] = [DebugWith::Mdb, DebugWith::OpenIcsp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DebugWith::Mdb => "MDB (official)",
+            DebugWith::OpenIcsp => icsp::NAME,
+        }
+    }
+
+    fn is_mdb(&self) -> bool {
+        *self == DebugWith::Mdb
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Tool {
+    #[serde(skip_serializing_if = "DebugWith::is_mdb")]
+    pub debugger: DebugWith,
+    // MDB's probe; kept while OPEN-ICSP is chosen
     pub hwtool: String,
     pub power_target: bool,
     pub voltage: f64,
@@ -51,15 +83,27 @@ pub struct Tool {
 
 impl Default for Tool {
     fn default() -> Tool {
-        Tool { hwtool: "pickit5".into(), power_target: false, voltage: 3.3, software_breakpoints: false, complex_breakpoints: None, simple_breakpoints: None }
+        Tool { debugger: DebugWith::Mdb, hwtool: "pickit5".into(), power_target: false, voltage: 3.3, software_breakpoints: false, complex_breakpoints: None, simple_breakpoints: None }
     }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Build {
+    // empty together with `elf`: worked out from the chip (autobuild.rs)
     pub command: String,
+    // what Clean and build runs first. Unset: worked out from the command when that is make or cmake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean: Option<String>,
     pub elf: String,
+    // what Program writes when the ELF is not the whole firmware (a bootloader and an application,
+    // the secure and non-secure halves of a TrustZone chip): the combined hex. Unset: MPLAB X's
+    // unified hex next to the ELF, else the ELF.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    // Program builds first. Unset: yes, when there is something to build (`builds_first`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_before_program: Option<bool>,
     // folder the compiler ran in: DWARF file names are relative to it
     pub source_root: String,
     // -D macros the build passes (NAME or NAME=value), for greying inactive #if branches.
@@ -68,9 +112,90 @@ pub struct Build {
     pub defines: Vec<String>,
 }
 
+impl Build {
+    // Nothing of its own: MPSDE builds. With only an ELF set, that file is programmed as it is.
+    pub fn is_automatic(&self) -> bool {
+        self.command.trim().is_empty() && self.elf.trim().is_empty()
+    }
+
+    // What is really run and programmed: `command` is the chip's automatic one, if there is one.
+    pub fn with_automatic(&self, command: Option<&str>) -> Build {
+        let mut b = self.clone();
+        if let Some(c) = command.filter(|_| self.is_automatic()) {
+            b.command = c.into();
+            b.elf = autobuild::ELF.into();
+            b.clean.get_or_insert(autobuild::CLEAN.into());
+        }
+        b
+    }
+
+    pub fn clean_command(&self) -> Option<String> {
+        let own = self.clean.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        own.map(String::from).or_else(|| clean_for(&self.command))
+    }
+
+    // What Program does when the project does not say: build first, unless there is no build command
+    // or an ELF was chosen as the thing to program. That one is written as it is.
+    pub fn builds_by_default(&self) -> bool {
+        let elf = |p: &String| Path::new(p.trim()).extension().is_some_and(|x| x.eq_ignore_ascii_case("elf"));
+        !self.command.trim().is_empty() && !self.image.as_ref().is_some_and(elf)
+    }
+
+    pub fn builds_first(&self) -> bool {
+        !self.command.trim().is_empty() && self.build_before_program.unwrap_or_else(|| self.builds_by_default())
+    }
+}
+
+// `make debug -j8` -> `make -j8 clean`: the same makefile and options with another target. None for
+// anything that is not plainly make or cmake: what a script leaves behind is not known here.
+fn clean_for(command: &str) -> Option<String> {
+    if command.contains(['"', '\'', '\\', '`', '$', ';', '|', '<', '>', '\n']) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut found = false;
+    for part in command.split("&&").map(str::trim) {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        // CC=xc16-gcc make
+        let at = words.iter().position(|w| !w.contains('='))?;
+        let name = Path::new(words[at]).file_name()?.to_str()?;
+        let mut keep: Vec<&str> = words[..=at].to_vec();
+        let mut rest = words[at + 1..].iter().copied();
+        match name {
+            "cd" => keep = words,
+            "make" | "gmake" | "gnumake" => {
+                let mut x = false;
+                while let Some(w) = rest.next() {
+                    if matches!(w, "-C" | "-f" | "-I") {
+                        keep.push(w);
+                        keep.push(rest.next()?);
+                        x |= w == "-f" && keep.last().is_some_and(|f| f.starts_with("nbproject/"));
+                    } else if w.starts_with('-') || w.contains('=') {
+                        keep.push(w);
+                    }
+                }
+                // MPLAB X's own makefiles have their own name for it
+                keep.push(if x { ".clean-conf" } else { "clean" });
+                found = true;
+            }
+            "cmake" if words.get(at + 1) == Some(&"--build") => {
+                keep.extend(["--build", words.get(at + 2)?]);
+                if let Some(i) = words.iter().position(|w| *w == "--config" || *w == "--preset") {
+                    keep.extend([words[i], words.get(i + 1)?]);
+                }
+                keep.extend(["--target", "clean"]);
+                found = true;
+            }
+            _ => return None,
+        }
+        out.push(keep.join(" "));
+    }
+    found.then(|| out.join(" && "))
+}
+
 impl Default for Build {
     fn default() -> Build {
-        Build { command: String::new(), elf: String::new(), source_root: ".".into(), defines: Vec::new() }
+        Build { command: String::new(), clean: None, elf: String::new(), image: None, build_before_program: None, source_root: ".".into(), defines: Vec::new() }
     }
 }
 
@@ -130,9 +255,17 @@ impl ProjectFile {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.save_to(&Workspace::default(), path)
+    }
+
+    pub fn to_text(&self) -> Result<String, String> {
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let text = format!("# MPSDE project. Relative paths are relative to this file.\n{body}");
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+        Ok(format!("# MPSDE project. Relative paths are relative to this file.\n{body}"))
+    }
+
+    pub fn save_to(&self, files: &Workspace, path: &Path) -> Result<(), String> {
+        let text = self.to_text()?;
+        files.write(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -146,12 +279,19 @@ pub struct Config {
     pub device: String,
     // from the chip name; None when it is empty or not a PIC MDB knows
     pub family: Option<Family>,
+    pub debugger: DebugWith,
+    // MDB's name of the probe, or OPEN-ICSP
     pub tool: String,
     pub power_target: bool,
     pub voltage: f64,
     pub software_breakpoints: bool,
     pub elf: PathBuf,
-    pub build_command: String,
+    // the file Program writes, when the project names one
+    pub own_image: Option<PathBuf>,
+    // the file's [build], or the automatic one
+    pub build: Build,
+    // the build command for this chip, or what is missing for one
+    pub automatic: Result<String, String>,
     pub source_root: PathBuf,
     pub mdb: Option<PathBuf>,
     pub toolchain_bin: Option<PathBuf>,
@@ -170,8 +310,12 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
-        let path = &std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Config::load_from(&Workspace::default(), path)
+    }
+
+    pub fn load_from(files: &Workspace, path: &Path) -> Result<Config, String> {
+        let path = &files.canonical(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = files.read_text(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file: ProjectFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Config::resolve(file, path))
     }
@@ -205,17 +349,21 @@ impl Config {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let name = if file.name.is_empty() { path.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned()) } else { file.name.clone() };
-        Config {
+        let mut cfg = Config {
             path: path.to_path_buf(),
             name,
             device,
             family,
-            tool: file.tool.hwtool.trim().to_string(),
-            power_target: file.tool.power_target,
+            debugger: file.tool.debugger,
+            tool: if file.tool.debugger == DebugWith::OpenIcsp { icsp::NAME.into() } else { file.tool.hwtool.trim().to_string() },
+            // the box does not power the target
+            power_target: file.tool.power_target && file.tool.debugger == DebugWith::Mdb,
             voltage: file.tool.voltage,
             software_breakpoints: file.tool.software_breakpoints,
-            elf: if file.build.elf.is_empty() { PathBuf::new() } else { abs(&file.build.elf) },
-            build_command: file.build.command.clone(),
+            elf: PathBuf::new(),
+            own_image: opt(&file.build.image),
+            build: Build::default(),
+            automatic: Err(String::new()),
             source_root: abs(&file.build.source_root),
             mdb,
             toolchain_bin,
@@ -231,6 +379,38 @@ impl Config {
             mods_dir: abs(if file.mods.trim().is_empty() { "mpsde-mods" } else { file.mods.trim() }),
             dir,
             file,
+        };
+        cfg.automatic = autobuild::command(&cfg);
+        cfg.build = cfg.file.build.with_automatic(cfg.automatic.as_deref().ok());
+        if !cfg.build.elf.is_empty() {
+            cfg.elf = crate::elf::normalize(&cfg.dir.join(&cfg.build.elf));
+        }
+        cfg
+    }
+
+    // Why there is nothing to build with, for the places that need a build.
+    pub fn no_build(&self) -> Option<String> {
+        if !self.build.command.trim().is_empty() {
+            return None;
+        }
+        Some(match &self.automatic {
+            Err(why) => format!("No build command: {why} (Settings > Project)"),
+            Ok(_) => "No build command: the project only names an ELF (Settings > Project)".into(),
+        })
+    }
+
+    // What Program writes: the project's own image, else the unified hex MPLAB X makes from a project
+    // and its loadables (app.production.elf -> app.production.unified.hex), else the ELF. A unified
+    // hex older than the ELF is from an earlier build.
+    pub fn image(&self) -> PathBuf {
+        if let Some(p) = &self.own_image {
+            return p.clone();
+        }
+        let time = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+        let unified = self.elf.with_extension("unified.hex");
+        match (time(&unified), time(&self.elf)) {
+            (Some(u), Some(e)) if u >= e => unified,
+            _ => self.elf.clone(),
         }
     }
 
@@ -277,6 +457,9 @@ impl Config {
     // The device's EDC file: <pack>/edc/<DEVICE>.PIC
     // The chip's breakpoints with this tool, when Microchip's files tell.
     pub fn breakpoints(&self) -> Option<Breakpoints> {
+        if self.debugger == DebugWith::OpenIcsp {
+            return icsp::can_debug(&self.device).then_some(icsp::BREAKPOINTS);
+        }
         let table = self.mdb.as_deref().and_then(|m| device::breakpoints(m, &self.device, &self.tool));
         // the device file lists all of them only for 8-bit chips
         let listed = || device::hw_breakpoints(&self.edc_path()?).filter(|_| self.family == Some(Family::Pic8));
@@ -437,11 +620,97 @@ pub fn installed_packs(mdb: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-// The newest installed pack that has the chip (its EDC file is <pack>/edc/<DEVICE>.PIC).
+// The folder of a pack that has the chip's files: the pack itself, or the chip series' folder in it.
+fn device_folder(pack: &Path, edc: &str) -> Option<PathBuf> {
+    let has = |d: &Path| d.join("edc").join(edc).is_file();
+    if has(pack) {
+        return Some(pack.to_path_buf());
+    }
+    std::fs::read_dir(pack).ok()?.flatten().map(|e| e.path()).find(|d| has(d))
+}
+
+// The newest installed pack that has the chip. Its EDC file is <pack>/edc/<DEVICE>.PIC, or for the
+// Arm chips one folder deeper, <pack>/PIC32CK-SG01/edc/<DEVICE>.PIC: then that folder is the one
+// with the headers, and the one -mdfp= takes.
 pub fn find_pack(device: &str, mdb: Option<&Path>) -> Option<PathBuf> {
     if device.trim().is_empty() {
         return None;
     }
     let edc = format!("{}.PIC", device.trim().to_uppercase());
-    installed_packs(mdb).into_iter().filter(|p| p.join("edc").join(&edc).is_file()).max_by_key(|p| pack_version(p))
+    installed_packs(mdb).into_iter().filter_map(|p| Some((pack_version(&p), device_folder(&p, &edc)?))).max_by(|a, b| a.0.cmp(&b.0)).map(|(_, dir)| dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_chip_folder_and_the_image() {
+        let dir = std::env::temp_dir().join(format!("mpsde-image-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let series = dir.join("pack/PIC32CK-SG01");
+        std::fs::create_dir_all(series.join("edc")).unwrap();
+        std::fs::write(series.join("edc/PIC32CK2051SG01100.PIC"), "").unwrap();
+        assert_eq!(device_folder(&dir.join("pack"), "PIC32CK2051SG01100.PIC"), Some(series.clone()));
+        assert_eq!(device_folder(&series, "PIC32CK2051SG01100.PIC"), Some(series.clone()));
+        assert_eq!(device_folder(&dir.join("pack"), "PIC16F18877.PIC"), None);
+
+        let mut file = ProjectFile::new("t");
+        file.build.elf = "app.X.production.elf".into();
+        let resolve = |f: &ProjectFile| Config::resolve(f.clone(), &dir.join("t.mpsde")).image();
+        let (elf, unified) = (dir.join("app.X.production.elf"), dir.join("app.X.production.unified.hex"));
+        // from an earlier build: not used
+        std::fs::write(&unified, "").unwrap();
+        std::fs::File::options().write(true).open(&unified).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        std::fs::write(&elf, "").unwrap();
+        assert_eq!(resolve(&file), elf);
+        std::fs::write(&unified, "x").unwrap();
+        assert_eq!(resolve(&file), unified);
+        file.build.image = Some("all.hex".into());
+        assert_eq!(resolve(&file), dir.join("all.hex"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_clean_command_follows_the_build_command() {
+        let clean = |c: &str| Build { command: c.into(), ..Default::default() }.clean_command();
+        for (build, want) in [
+            ("make debug", "make clean"),
+            ("make", "make clean"),
+            ("make -C fw -j8 debug CONF=release", "make -C fw -j8 CONF=release clean"),
+            ("cd fw && make debug", "cd fw && make clean"),
+            ("CC=gcc /usr/bin/make all", "CC=gcc /usr/bin/make clean"),
+            ("make -f nbproject/Makefile-default.mk SUBPROJECTS= .build-conf", "make -f nbproject/Makefile-default.mk SUBPROJECTS= .clean-conf"),
+            ("cmake --build build -j8", "cmake --build build --target clean"),
+        ] {
+            assert_eq!(clean(build).as_deref(), Some(want), "{build}");
+        }
+        for build in ["", "./build.sh debug", "make debug && ./sign.sh", "make CFLAGS=\"-O1 -g\" all", "mkdir -p build && xc-dsc-gcc *.c", "make -C"] {
+            assert_eq!(clean(build), None, "{build}");
+        }
+        let own = Build { command: "./build.sh".into(), clean: Some("rm -rf out".into()), ..Default::default() };
+        assert_eq!(own.clean_command().as_deref(), Some("rm -rf out"));
+    }
+
+    #[test]
+    fn program_builds_first_unless_there_is_nothing_to_build() {
+        let mut b = Build { elf: "app.elf".into(), ..Default::default() };
+        assert!(!b.builds_first());
+        b.command = "make".into();
+        assert!(b.builds_first());
+        // the combined hex comes from the build, an ELF named here is programmed as it is
+        b.image = Some("all.hex".into());
+        assert!(b.builds_first());
+        b.image = Some("release/app.ELF".into());
+        assert!(!b.builds_first());
+        b.build_before_program = Some(true);
+        assert!(b.builds_first());
+        (b.image, b.build_before_program) = (None, Some(false));
+        assert!(!b.builds_first());
+        let file = ProjectFile { build: b, ..Default::default() };
+        let text = toml::to_string_pretty(&file).unwrap();
+        assert!(text.contains("build_before_program = false"));
+        assert_eq!(toml::from_str::<ProjectFile>(&text).unwrap(), file);
+        assert!(!toml::to_string_pretty(&ProjectFile::new("t")).unwrap().contains("build_before"));
+    }
 }

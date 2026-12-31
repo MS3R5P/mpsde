@@ -3,22 +3,29 @@
 use crate::egui;
 use crate::cond;
 use crate::files;
-use crate::project::{Config, VOLTAGE_RANGE};
+use crate::git::{self, Git};
+use crate::branch_page::Ask;
+use crate::remote::session::Then;
+use crate::project::{Config, DebugWith, VOLTAGE_RANGE};
 use crate::settings::Action;
 use crate::device::{self, Breakpoints, Sfr};
-use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, TypeId};
-use crate::elf::{self, LineTable, Symbols};
+use crate::dwarf::{self, Dwarf, Edit, Fmt, Node, Place, TypeId};
+use crate::elf::{LineTable, Symbols};
+use crate::family::Family;
 use crate::mdb::{LineKind, Out, Session};
+use crate::probe::Probe;
+use crate::icsp;
 use crate::parse::{self, Event, Frame, Stop};
 use crate::mods::{self, Mods, Sample};
-use crate::source::{self, SourceView};
+use crate::source::SourceView;
 use crate::syslog;
+use crate::workspace::{Kind, Stamp, Workspace, disk_stamp};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Tag {
@@ -33,6 +40,11 @@ pub enum Tag {
     BreakSet(u64),
     BreakDelete,
     Backtrace,
+    // the core registers, then the stack around the top frame's locals (from this address)
+    CoreRegs,
+    Stack(u32),
+    // locals with a fixed address: frame, name, address, type
+    Locals(Vec<(usize, String, u32, TypeId)>),
     Watch(u64),
     // a watch read straight from memory: id, its address and type, first address read
     WatchMem(u64, u32, TypeId, u32),
@@ -135,7 +147,7 @@ pub struct LogView {
 pub struct Build {
     pub running: bool,
     pub lines: Arc<Mutex<Vec<String>>>,
-    result: Arc<Mutex<Option<bool>>>,
+    pub(crate) result: Arc<Mutex<Option<bool>>>,
 }
 
 // Debug (Cmd+D): build, connect if needed, program, run. Each step starts when the one before succeeds.
@@ -144,14 +156,21 @@ pub enum Chain {
     Build,
     Connect,
     Program,
-    // Program (without Debug): connect as a plain programmer, write the firmware, disconnect
+    // Program (without Debug): build, connect as a plain programmer, write the firmware, disconnect
+    FlashBuild,
     FlashConnect,
     Flash,
 }
 
 impl Chain {
+    // MDB is a plain programmer now
     pub fn flashing(self) -> bool {
         matches!(self, Chain::FlashConnect | Chain::Flash)
+    }
+
+    // Program was pressed, and not Debug
+    pub fn programs(self) -> bool {
+        self == Chain::FlashBuild || self.flashing()
     }
 }
 
@@ -160,6 +179,15 @@ pub enum Request {
     Open,
     New,
     Settings,
+    // the Project tab of it
+    ProjectSettings,
+    // the quick menu, at one of its lists
+    Menu(crate::palette::Mode),
+    OpenPath(PathBuf),
+    // back to the start page
+    Close,
+    // something with the branches of a remote project
+    Branch(crate::branch_page::Ask),
     // software breakpoints were turned on outside the Settings window
     SoftwareBreakpointsOn,
 }
@@ -171,6 +199,36 @@ pub enum Notice {
     TooMany,
     // software breakpoints are on, but the running session started without them
     NewSession,
+}
+
+// Something that did not work and needs more room than the status line.
+pub struct Message {
+    pub title: String,
+    pub text: String,
+    pub offer: Option<Offer>,
+}
+
+pub struct Creating {
+    // the folder it goes into
+    pub dir: PathBuf,
+    pub folder: bool,
+    pub name: String,
+}
+
+pub enum Offer {
+    // copy the project file here (another worktree) and open it
+    CopyProject(PathBuf),
+    // the project in this worktree
+    OpenWorktree(PathBuf),
+    DropStash(git::Stash),
+    // a file or folder to the Trash
+    Delete(PathBuf),
+    // end the debug session, which keeps the files as they are
+    StopDebugging,
+    // the branch main of the remote project
+    OpenMain,
+    // a copy of it to work on alone
+    Lock,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -186,7 +244,14 @@ pub enum BottomTab {
 
 pub struct App {
     pub cfg: Config,
-    pub mdb: Option<Session<Tag>>,
+    // where the project's files are; `source` and `mods` have the same one (set_files)
+    pub files: Workspace,
+    // the project is on a server
+    pub remote: Option<crate::remote::session::Session>,
+    // the project is a copy of a server's branch: a local one, until it is unlocked
+    pub locked: Option<crate::remote::lock::Held>,
+    // MDB or the OPEN-ICSP box
+    pub mdb: Option<Probe<Tag>>,
     pub target: Target,
     pub busy: Option<String>,
     pub stop: Option<Stop>,
@@ -200,6 +265,16 @@ pub struct App {
     pub hw: Option<Breakpoints>,
     pub sw_support: Option<bool>,
     pub notice: Option<Notice>,
+    pub message: Option<Message>,
+    pub git: Git,
+    // the message being written; kept until it is committed
+    pub commit_text: String,
+    // the commit a new branch starts at; None: where we are
+    pub branch_from: Option<git::Commit>,
+    // the lower left panel shows the commits and not the breakpoints
+    pub git_tab: bool,
+    // write the commit once the files are added
+    pub commit_next: bool,
     // MDB refused a breakpoint. Nothing can be set or deleted from then on: its Delete reports
     // no error, but the tool keeps the old breakpoints until a new session.
     pub bp_stuck: bool,
@@ -211,11 +286,19 @@ pub struct App {
     session_sw: bool,
     pub modules: Vec<(u32, String)>,
     pub source: SourceView,
-    pub tree: files::Dir,
+    pub tree: Arc<files::Dir>,
+    // the project folder being read, and how long the last time took
+    scan: Option<files::Scan>,
+    scan_took: Duration,
     pub tree_file: Option<PathBuf>,
     pub file_filter: String,
+    // the files that match it: the filter, the tree they are from, and each with its shown name
+    pub filtered: Option<(String, Arc<files::Dir>, Vec<(PathBuf, String)>)>,
     // the file or folder being renamed in the Files tree, and the text typed so far
     pub renaming: Option<(PathBuf, String)>,
+    // the file or folder being made there, until it has its name
+    pub creating: Option<Creating>,
+    pub find: crate::find::Find,
     pub breakpoints: Vec<Breakpoint>,
     pub new_bp: String,
     pub frames: Vec<Frame>,
@@ -224,6 +307,10 @@ pub struct App {
     // each frame's locals as value trees, and what changed since the last stop
     pub locals: Vec<Vec<Node>>,
     pub locals_changed: HashSet<String>,
+    // W0 to W15 at this stop (PIC24/dsPIC), to find the top frame's locals
+    core_regs: Vec<u32>,
+    // where locals are from W14, for an ELF that gives them from the frame; learned at a stop
+    frame_base: Option<i32>,
     pub dwarf: Dwarf,
     // the value being edited: tree path and text
     pub editing: Option<(String, String)>,
@@ -242,26 +329,39 @@ pub struct App {
     pub show_noise: bool,
     pub build: Build,
     pub bottom_tab: BottomTab,
+    // the Console and Build text: whether the last click was in there, and whether Cmd+A took it all
+    pub text_active: bool,
+    pub text_all: bool,
     pub chain: Option<Chain>,
+    // the Program that is running built first
+    pub built_first: bool,
     pub request: Option<Request>,
     pub hints: HashMap<Action, String>,
     pub mods: Mods,
     // the ELF as last loaded, and as last seen on disk (reloaded once it stops changing)
-    elf_stamp: Option<(SystemTime, u64)>,
-    elf_seen: Option<(SystemTime, u64)>,
+    elf_stamp: Option<Stamp>,
+    elf_seen: Option<Stamp>,
     disk_checked: Instant,
+    scanned: Instant,
     // the preprocessor run that greys the open file's inactive #if branches
     pub(crate) cond_job: Option<(PathBuf, std::sync::mpsc::Receiver<cond::Result>)>,
     // the time base of value history (seconds since this project was opened)
     started: Instant,
     next_id: u64,
-    ctx: egui::Context,
+    pub(crate) ctx: egui::Context,
 }
 
 impl App {
     pub fn new(cfg: Config, ctx: egui::Context) -> App {
+        App::new_in(Workspace::default(), cfg, ctx)
+    }
+
+    pub fn new_in(files: Workspace, cfg: Config, ctx: egui::Context) -> App {
         let mut app = App {
             cfg,
+            files: files.clone(),
+            remote: None,
+            locked: None,
             mdb: None,
             target: Target::Off,
             busy: None,
@@ -275,6 +375,12 @@ impl App {
             hw: None,
             sw_support: None,
             notice: None,
+            message: None,
+            git: Git::new(Path::new("")),
+            commit_text: String::new(),
+            branch_from: None,
+            git_tab: false,
+            commit_next: false,
             bp_stuck: false,
             bp_leaving: 0,
             setup: Vec::new(),
@@ -282,16 +388,23 @@ impl App {
             session_sw: false,
             modules: Vec::new(),
             source: SourceView::default(),
-            tree: files::Dir::default(),
+            tree: Arc::default(),
+            scan: None,
+            scan_took: Duration::ZERO,
             tree_file: None,
             file_filter: String::new(),
+            filtered: None,
             renaming: None,
+            creating: None,
+            find: Default::default(),
             breakpoints: Vec::new(),
             new_bp: String::new(),
             frames: Vec::new(),
             frame: 0,
             locals: Vec::new(),
             locals_changed: HashSet::new(),
+            core_regs: Vec::new(),
+            frame_base: None,
             dwarf: Dwarf::default(),
             editing: None,
             watches: Vec::new(),
@@ -307,18 +420,23 @@ impl App {
             show_noise: false,
             build: Build::default(),
             bottom_tab: BottomTab::Console,
+            text_active: false,
+            text_all: false,
             chain: None,
+            built_first: false,
             request: None,
             hints: HashMap::new(),
             mods: Mods::new(PathBuf::new()),
             elf_stamp: None,
             elf_seen: None,
             disk_checked: Instant::now(),
+            scanned: Instant::now(),
             cond_job: None,
             started: Instant::now(),
             next_id: 1,
             ctx,
         };
+        app.set_files(files);
         app.mods.set_dir(app.cfg.mods_dir.clone());
         app.sync_mod_watches();
         app.load_project_files();
@@ -326,6 +444,12 @@ impl App {
             app.source.show_line(&f, l);
         }
         app
+    }
+
+    fn set_files(&mut self, files: Workspace) {
+        self.source.files = files.clone();
+        self.mods.files = files.clone();
+        self.files = files;
     }
 
     // After the project file was edited. A running MDB keeps its tool settings until the next connect.
@@ -366,7 +490,7 @@ impl App {
         };
         self.hw_bps = self.hw.map(Breakpoints::total);
         if let Some(s) = &self.cfg.syslog {
-            match std::fs::read_to_string(&s.header) {
+            match self.files.read_text(Path::new(&s.header)) {
                 Ok(h) => self.modules = syslog::parse_enum(&h, &s.module_enum),
                 Err(e) => problems.push(format!("{}: {e}", s.header)),
             }
@@ -379,6 +503,10 @@ impl App {
 
     // Read everything from disk again: the folder, the open file, the ELF, the SFR and syslog headers.
     pub fn rescan(&mut self) {
+        // the server too: what is new there comes a moment later
+        if let Some(r) = &self.remote {
+            r.store.refresh();
+        }
         let status = self.status.clone();
         self.status.clear();
         self.load_project_files();
@@ -393,19 +521,22 @@ impl App {
     // Changes made outside MPSDE (an editor, a terminal build, git): the Files tree follows the
     // folder and a new ELF is loaded once its writer is done with it.
     fn watch_disk(&mut self) {
+        if self.take_scan(Duration::ZERO) && self.cfg.elf.is_file() {
+            // code of files that were not known before
+            self.load_lines();
+        }
         if self.disk_checked.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.disk_checked = Instant::now();
-        let tree = files::scan(&self.cfg.source_root);
-        if tree != self.tree {
-            self.tree = tree;
-            self.sources = elf::source_files(&self.cfg.source_root);
+        // a folder that takes long is read less often: at most a tenth of the time
+        if self.scan.is_none() && self.scanned.elapsed() >= self.scan_took * 10 {
+            self.start_scan();
         }
         if self.build.running {
             return;
         }
-        let now = source::stamp(&self.cfg.elf);
+        let now = disk_stamp(&self.cfg.elf);
         // unchanged, or still being written: wait a second more
         if now == self.elf_stamp || now != self.elf_seen {
             self.elf_seen = now;
@@ -422,18 +553,14 @@ impl App {
     }
 
     // The flags the build compiles with, as far as the preprocessor cares: the chip and its pack,
-    // -D, and every source folder as -I.
+    // -D, and every folder with headers as -I.
     fn cond_flags(&self) -> Option<cond::Flags> {
         let mut args = self.cfg.chip_flags()?;
         if self.symbols.absolute.contains("__DEBUG") {
             args.push("-D__DEBUG".into());
         }
-        args.extend(self.cfg.file.build.defines.iter().map(|d| format!("-D{}", d.trim())));
-        let mut dirs = vec![&self.tree];
-        while let Some(d) = dirs.pop() {
-            args.push(format!("-I{}", d.path.display()));
-            dirs.extend(&d.dirs);
-        }
+        args.extend(self.cfg.build.defines.iter().map(|d| format!("-D{}", d.trim())));
+        args.extend(self.tree.include_dirs().iter().map(|d| format!("-I{}", d.display())));
         Some(cond::Flags { gcc: self.cfg.compiler(), args })
     }
 
@@ -468,7 +595,7 @@ impl App {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        let (lines, spans, file, ctx) = (self.source.lines.clone(), self.source.spans.clone(), path.clone(), self.ctx.clone());
+        let (lines, spans, file, ctx) = (self.source.code.lines.clone(), self.source.code.spans.clone(), path.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(cond::inactive(&file, &lines, &spans, &flags));
             ctx.request_repaint();
@@ -477,18 +604,18 @@ impl App {
     }
 
     pub fn reload_elf(&mut self) {
+        self.frame_base = None;
         // a debug build or not: __DEBUG may change
         self.source.cond_wanted = true;
-        self.elf_stamp = source::stamp(&self.cfg.elf);
+        self.elf_stamp = disk_stamp(&self.cfg.elf);
         self.elf_seen = self.elf_stamp;
-        self.sources = elf::source_files(&self.cfg.source_root);
-        self.tree = files::scan(&self.cfg.source_root);
+        self.scan_files();
         if !self.cfg.elf.is_file() {
             self.symbols = Symbols::default();
             self.lines = LineTable::default();
             self.dwarf = Dwarf::default();
             self.status = if self.cfg.elf.as_os_str().is_empty() {
-                "no ELF set: Settings > Project".into()
+                self.cfg.no_build().unwrap_or_else(|| "no ELF set: Settings > Project".into())
             } else {
                 format!("no ELF yet at {} (build first)", self.cfg.elf.display())
             };
@@ -498,21 +625,39 @@ impl App {
             Ok(s) => self.symbols = s,
             Err(e) => self.status = format!("nm: {e}"),
         }
-        match LineTable::load(&self.cfg.binutil("readelf"), &self.cfg.elf, &self.cfg.source_root, &self.sources) {
-            Ok(t) => self.lines = t,
-            Err(e) => self.status = format!("readelf: {e}"),
-        }
+        self.load_lines();
         match Dwarf::load(&self.cfg.binutil("readelf"), &self.cfg.elf) {
             Ok(d) => self.dwarf = d,
             Err(e) => self.status = format!("readelf: {e}"),
         }
     }
 
+    fn load_lines(&mut self) {
+        match LineTable::load(&self.cfg.binutil("readelf"), &self.cfg.elf, &self.cfg.source_root, &self.sources) {
+            Ok(t) => self.lines = t,
+            Err(e) => self.status = format!("readelf: {e}"),
+        }
+        self.tell_lines();
+    }
+
     pub fn elf_time(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(&self.cfg.elf).and_then(|m| m.modified()).ok()
     }
 
-    // ---- MDB plumbing
+    // OPEN-ICSP steps by the ELF's lines; MDB reads the ELF itself.
+    fn tell_lines(&self) {
+        if let Some(s) = self.mdb.as_ref().and_then(Probe::icsp) {
+            s.set_lines(self.lines.starts());
+        }
+    }
+
+    // ---- MDB plumbing. The OPEN-ICSP box takes the same commands (icsp.rs).
+
+    // Why this chip cannot be debugged with what the project uses.
+    pub fn no_debug(&self) -> Option<String> {
+        let icsp = self.cfg.debugger == DebugWith::OpenIcsp && !self.cfg.device.is_empty();
+        (icsp && !icsp::can_debug(&self.cfg.device)).then(|| format!("{} can only program the {}, not debug it: use Program, or choose MDB in Settings > Project", icsp::NAME, self.cfg.device))
+    }
 
     fn send(&self, cmd: impl Into<String>, tag: Tag) {
         if let Some(m) = &self.mdb {
@@ -534,6 +679,10 @@ impl App {
     // What a session starts with. MDB reads these when the tool connects, not later.
     fn setup_commands(&self) -> Vec<String> {
         let mut v = vec![format!("Device {}", self.cfg.device)];
+        if self.cfg.debugger == DebugWith::OpenIcsp {
+            v.push(format!("set debugoptions.useswbreakpoints {}", self.cfg.software_breakpoints));
+            return v;
+        }
         // Power is always set explicitly, so the tool never keeps a setting from an earlier session.
         if self.cfg.power_target {
             v.push(format!("set voltagevalue {}", self.cfg.voltage));
@@ -559,20 +708,36 @@ impl App {
             self.status = "set the PIC in Settings > Project".into();
             return;
         }
-        let Some(mdb) = self.cfg.mdb.clone() else {
+        let icsp = self.cfg.debugger == DebugWith::OpenIcsp;
+        if let Some(why) = self.no_debug().filter(|_| !programmer) {
+            self.status = why;
+            return;
+        }
+        if let Some(why) = icsp::unsupported(&self.cfg.device).filter(|_| icsp) {
+            self.status = format!("{}: {why}", icsp::NAME);
+            return;
+        }
+        if !icsp && self.cfg.mdb.is_none() {
             self.status = "MDB not found: install MPLAB X or set paths.mdb in the project".into();
             return;
-        };
+        }
         if self.cfg.power_target && !VOLTAGE_RANGE.contains(&self.cfg.voltage) {
             self.status = format!("target voltage {} V is outside {:?} V", self.cfg.voltage, VOLTAGE_RANGE);
             return;
         }
         let ctx = self.ctx.clone();
-        match Session::start(&mdb, move || ctx.request_repaint()) {
-            Ok(s) => self.mdb = Some(s),
-            Err(e) => {
-                self.status = format!("cannot start MDB: {e}");
-                return;
+        let wake = move || ctx.request_repaint();
+        match &self.cfg.mdb {
+            Some(mdb) if !icsp => match Session::start(mdb, wake) {
+                Ok(s) => self.mdb = Some(Probe::Mdb(s)),
+                Err(e) => {
+                    self.status = format!("cannot start MDB: {e}");
+                    return;
+                }
+            },
+            _ => {
+                self.mdb = Some(Probe::Icsp(icsp::Session::start(&self.cfg.device, self.cfg.compiler(), wake)));
+                self.tell_lines();
             }
         }
         self.target = Target::Connecting;
@@ -586,6 +751,10 @@ impl App {
         self.session_tool = self.cfg.tool.clone();
         for cmd in self.setup.clone() {
             self.send(cmd, Tag::Setup);
+        }
+        if icsp {
+            self.send("Connect", Tag::Connected);
+            return;
         }
         if programmer {
             // else MDB leaves the chip in reset after programming, and the firmware never starts
@@ -621,7 +790,7 @@ impl App {
     pub fn poll(&mut self) {
         let mut outs = Vec::new();
         if let Some(m) = &self.mdb {
-            while let Ok(o) = m.from_worker.try_recv() {
+            while let Ok(o) = m.replies().try_recv() {
                 outs.push(o);
             }
         }
@@ -634,6 +803,11 @@ impl App {
         self.watch_disk();
         self.poll_cond();
         self.poll_mods();
+        // the folder of a remote project is only for building
+        if self.remote.is_none() && self.locked.is_none() {
+            self.poll_git();
+        }
+        self.poll_remote();
     }
 
     fn handle(&mut self, o: Out<Tag>) {
@@ -651,10 +825,10 @@ impl App {
                 }
             }
             Out::Busy(b) => self.busy = b,
-            Out::Exited => {
+            Out::Exited(why) => {
                 self.mdb = None;
                 self.after_exit();
-                self.status = "MDB exited".into();
+                self.status = why;
             }
             Out::Event(Event::Running) => {
                 self.target = Target::Running;
@@ -692,11 +866,13 @@ impl App {
                         !l.contains("....") && (l.contains("failed") || l.contains("unable") || l.contains("error") || l.contains("not found") || l.contains("device must be set") || l.contains("invalid device id"))
                     });
                 if failed {
-                    self.status = format!("{cmd} failed, see the console");
+                    let why = lines.iter().find(|l| self.is_icsp() && l.starts_with("Connection failed"));
+                    self.status = why.cloned().unwrap_or_else(|| format!("{cmd} failed, see the console"));
                     self.kill_mdb();
                 } else if self.chain == Some(Chain::FlashConnect) {
                     self.chain = Some(Chain::Flash);
-                    self.send(format!("Program {}", self.cfg.elf.display()), Tag::Flashed);
+                    let cmd = if self.is_icsp() { "Flash" } else { "Program" };
+                    self.send(format!("{cmd} {}", self.cfg.image().display()), Tag::Flashed);
                 } else {
                     self.target = Target::Halted;
                     self.status = format!("connected to {}", self.cfg.tool);
@@ -721,21 +897,27 @@ impl App {
                     }
                 } else {
                     self.chain = None;
-                    self.status = "programming failed, see the console".into();
+                    self.status = program_failed(lines);
                 }
             }
             Tag::Flashed => {
                 let ok = lines.iter().any(|l| l.contains("Program succeeded"));
                 self.disconnect();
                 self.status = if ok {
-                    format!("programmed: the firmware stays on the chip and runs without {}", self.cfg.tool)
+                    let image = self.cfg.image();
+                    let what = image.file_name().filter(|_| image != self.cfg.elf).map_or(String::new(), |n| format!(" {}", n.to_string_lossy()));
+                    format!("programmed{what}: the firmware stays on the chip and runs without {}", self.cfg.tool)
                 } else {
-                    "programming failed, see the console".into()
+                    program_failed(lines)
                 };
             }
             Tag::Reset => self.send("Print /x PC", Tag::Pc),
             Tag::Pc => match parse::parse_print(lines).ok().and_then(|v| parse::parse_hex(&v)) {
-                Some(pc) => self.on_stop(Stop { address: pc, file: None, line: None }),
+                Some(pc) => {
+                    self.on_stop(Stop { address: pc, file: None, line: None });
+                    // on_stop takes a stop at 0 for a reset nobody asked for
+                    self.status = "reset".into();
+                }
                 // MDB has no PC symbol for PIC32: the chip waits at its reset vector, which has no
                 // source line
                 None => {
@@ -744,9 +926,30 @@ impl App {
                 }
             },
             Tag::BreakSet(id) => self.on_break_set(id, lines),
+            Tag::Backtrace if self.is_icsp() => self.on_addresses(&icsp::parse_backtrace(lines)),
+            Tag::Locals(vars) => {
+                let mut locals = vec![Vec::new(); self.frames.len()];
+                for ((frame, name, addr, ty), line) in vars.into_iter().zip(lines) {
+                    let bytes: Option<Vec<u8>> = line.split_whitespace().map(|b| u8::from_str_radix(b, 16).ok()).collect();
+                    if let (Some(b), Some(f)) = (bytes, locals.get_mut(frame)) {
+                        f.push(self.dwarf.decode(&name, ty, &b, addr));
+                    }
+                }
+                self.show_locals(locals);
+            }
             Tag::Backtrace => {
                 self.frames = parse::parse_backtrace(lines);
                 self.build_locals();
+                self.find_locals();
+            }
+            Tag::CoreRegs => {
+                self.core_regs = parse::parse_x(lines).unwrap_or_default();
+                self.read_stack();
+            }
+            Tag::Stack(start) => {
+                if let Ok(words) = parse::parse_x(lines) {
+                    self.place_locals(start, &to_bytes(&words, self.unit()));
+                }
             }
             Tag::Watch(id) => {
                 let v = parse::parse_print(lines).map(|text| {
@@ -845,10 +1048,45 @@ impl App {
 
     // ---- files
 
+    // Debug is on its way or its session is open. Program alone is not debugging.
+    pub fn debugging(&self) -> bool {
+        let session = self.mdb.is_some() && !self.chain.is_some_and(Chain::flashing);
+        session || matches!(self.chain, Some(Chain::Build | Chain::Connect | Chain::Program))
+    }
+
+    // The lines the debugger shows are those of the firmware on the chip, so the files stay as they
+    // are during a session. Says so, with `title`, when that is why something is not done. Saving is
+    // no change here: it writes what the editor already shows.
+    pub fn may_change(&mut self, title: &str) -> bool {
+        if let Some(why) = self.no_changes() {
+            self.message = Some(Message { title: title.into(), text: format!("{why}. Lock makes a copy to work on alone, and what you change there you can publish as a branch."), offer: Some(Offer::Lock) });
+            return false;
+        }
+        if !self.debugging() {
+            return true;
+        }
+        let text = format!("Files cannot be changed while they are in an active debug session. Stop debugging first: that disconnects {}.", self.cfg.tool);
+        self.message = Some(Message { title: title.into(), text, offer: Some(Offer::StopDebugging) });
+        false
+    }
+
+    // True, and said so: the project cannot go away now.
+    pub fn is_debugged(&mut self, title: &str) -> bool {
+        if self.build.running {
+            self.cannot(title, "It is being built: wait until that is done.".into());
+        } else if self.debugging() || self.chain.is_some() {
+            self.message = Some(Message { title: title.into(), text: format!("It is in an active debug session. Stop debugging first: that disconnects {}.", self.cfg.tool), offer: Some(Offer::StopDebugging) });
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn save_file(&mut self, p: &Path, overwrite: bool) -> bool {
         match self.source.save(p, overwrite) {
             Ok(()) => {
                 self.status = format!("saved {}", name_of(p));
+                self.git.stale();
                 true
             }
             Err(e) => {
@@ -866,16 +1104,33 @@ impl App {
         }
     }
 
-    fn save_all(&mut self) -> bool {
+    pub(crate) fn save_all(&mut self) -> bool {
         self.source.dirty_files().iter().all(|p| self.save_file(p, false))
     }
 
     // Unsaved changes an earlier session left (quit, crash) come back as unsaved changes.
     pub fn restore_unsaved(&mut self) {
-        let Some(dir) = crate::settings::config_dir() else { return };
+        if let Some(dir) = crate::settings::config_dir() {
+            self.restore_unsaved_in(&dir.join("unsaved"));
+        }
+    }
+
+    pub(crate) fn restore_unsaved_in(&mut self, dir: &Path) {
         let mut h = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&self.cfg.path, &mut h);
-        let n = self.source.restore(dir.join("unsaved").join(format!("{:016x}.json", std::hash::Hasher::finish(&h))));
+        let r = match self.source.restore_left(dir, &format!("{:016x}", std::hash::Hasher::finish(&h))) {
+            Ok(r) => r,
+            Err(e) => {
+                self.cannot("Unsaved changes are not kept safe", format!("MPSDE keeps a copy of them for the next start, but something is wrong with it: {e}"));
+                return;
+            }
+        };
+        if !r.other.is_empty() {
+            let names: Vec<String> = r.other.iter().map(|p| p.strip_prefix(&self.cfg.dir).unwrap_or(p).display().to_string()).collect();
+            let text = format!("Two MPSDE windows left different unsaved changes in {}. The newer ones are in the editor. The older ones are kept: to get them, save or reload the file, then open the project again.", names.join(", "));
+            self.cannot("Two versions of unsaved changes", text);
+        }
+        let n = r.back;
         if n > 0 {
             self.status = format!("unsaved changes from the last session are back in {n} file{}", if n == 1 { "" } else { "s" });
         }
@@ -903,12 +1158,51 @@ impl App {
         };
     }
 
-    fn scan_files(&mut self) {
-        self.tree = files::scan(&self.cfg.source_root);
-        self.sources = elf::source_files(&self.cfg.source_root);
+    // Read the project folder now. A normal one is done at once; a huge one goes on in the
+    // background and watch_disk takes it when it is ready.
+    pub fn scan_files(&mut self) {
+        self.start_scan();
+        self.take_scan(Duration::from_millis(200));
+    }
+
+    fn start_scan(&mut self) {
+        if self.tree.path != self.cfg.source_root {
+            self.tree = Arc::new(files::Dir::empty(&self.cfg.source_root));
+            self.sources.clear();
+        }
+        let ctx = self.ctx.clone();
+        self.scan = Some(files::Scan::start(self.files.clone(), self.cfg.source_root.clone(), self.tree.clone(), move || ctx.request_repaint()));
+    }
+
+    // True when the folder was read and something in it changed.
+    fn take_scan(&mut self, wait: Duration) -> bool {
+        let Some(s) = self.scan.as_ref().and_then(|s| s.wait(wait)) else { return false };
+        self.scan = None;
+        self.scanned = Instant::now();
+        self.scan_took = s.took;
+        let Some((tree, sources)) = s.changed else { return false };
+        self.tree = tree;
+        let new = sources != self.sources;
+        self.sources = sources;
+        new
+    }
+
+    // Still reading the folder for the first time.
+    pub fn scanning(&self) -> bool {
+        self.scan.is_some() && self.tree.dirs.is_empty() && self.tree.files.is_empty()
+    }
+
+    // Wait until the whole folder is read (`mpsde check`).
+    pub fn finish_scan(&mut self) {
+        if self.take_scan(Duration::from_secs(120)) && self.cfg.elf.is_file() {
+            self.load_lines();
+        }
     }
 
     pub fn rename_path(&mut self, from: &Path, name: &str) {
+        if !self.may_change(&format!("Cannot rename {}", name_of(from))) {
+            return;
+        }
         match files::check_name(name) {
             Ok(n) if from.file_name().is_some_and(|f| f == n) => {}
             Ok(n) => {
@@ -919,8 +1213,89 @@ impl App {
         }
     }
 
+    // Make the file or folder; a file is opened.
+    pub fn create(&mut self, new: &Creating) {
+        if !self.may_change("Cannot make a new file") {
+            return;
+        }
+        let name = match files::check_name(&new.name) {
+            Ok(n) => n,
+            Err(e) => {
+                self.status = format!("not created: {e}");
+                return;
+            }
+        };
+        let p = new.dir.join(name);
+        if let Err(e) = self.files.create(&p, new.folder) {
+            self.status = format!("not created: {e}");
+            return;
+        }
+        self.scan_files();
+        self.git.stale();
+        self.status = format!("created {name}");
+        if files::skipped(name) {
+            self.status += "; the Files list leaves out hidden and build folders and files";
+        } else if matches!(p.extension().and_then(|x| x.to_str()), Some("c" | "s" | "S")) && !new.folder {
+            self.status += "; the build files are not changed";
+        }
+        if !new.folder {
+            self.source.open(&p);
+        }
+    }
+
+    // Ask first.
+    pub fn ask_delete(&mut self, p: &Path) {
+        if !self.may_change(&format!("Cannot delete {}", name_of(p))) {
+            return;
+        }
+        if self.cfg.path.starts_with(p) || self.cfg.source_root.starts_with(p) {
+            self.status = format!("{} stays: this project is open from it", name_of(p));
+            return;
+        }
+        let what = match self.files.kind(p) {
+            k if self.remote.is_some() => {
+                let what = if k == Some(Kind::Folder) { "The folder and everything in it are" } else { "It is" };
+                self.message = Some(Message { title: format!("Delete {}?", name_of(p)), text: format!("{what} deleted on the server, for everyone in the project."), offer: Some(Offer::Delete(p.to_path_buf())) });
+                return;
+            }
+            Some(Kind::Folder) => "The folder and everything in it, hidden files too, go to the Trash.",
+            Some(k) if k.is_link() => "It is a link: the link goes to the Trash, what it leads to stays.",
+            _ => "It goes to the Trash.",
+        };
+        let lost = match self.source.dirty_files().iter().filter(|f| f.starts_with(p)).count() {
+            0 => String::new(),
+            1 => " Unsaved changes in 1 file are lost.".into(),
+            n => format!(" Unsaved changes in {n} files are lost."),
+        };
+        self.message = Some(Message { title: format!("Delete {}?", name_of(p)), text: format!("{what}{lost}"), offer: Some(Offer::Delete(p.to_path_buf())) });
+    }
+
+    pub(crate) fn delete_path(&mut self, p: &Path) {
+        // a session may have started since the question
+        if !self.may_change(&format!("Cannot delete {}", name_of(p))) {
+            return;
+        }
+        if let Err(e) = self.files.trash(p) {
+            self.cannot("Not deleted", format!("{}: {e}", p.display()));
+            return;
+        }
+        self.source.forget(p);
+        self.tree_file = self.tree_file.take().filter(|f| !f.starts_with(p));
+        let gone: Vec<u64> = self.breakpoints.iter().filter(|b| matches!(&b.at, Where::Line(f, _) if f.starts_with(p))).map(|b| b.id).collect();
+        for id in gone {
+            self.delete_breakpoint(id);
+        }
+        self.scan_files();
+        self.git.stale();
+        let gone = if self.remote.is_some() { "is deleted" } else { "is in the Trash" };
+        self.status = format!("{} {gone}; #include lines and the build files are not changed", name_of(p));
+    }
+
     pub fn move_into(&mut self, from: &Path, dir: &Path) {
         let Some(name) = from.file_name().filter(|_| from.parent() != Some(dir)) else { return };
+        if !self.may_change(&format!("Cannot move {}", name_of(from))) {
+            return;
+        }
         self.relocate(from, &dir.join(name), format!("moved {} to {}", name_of(from), name_of(dir)));
     }
 
@@ -929,10 +1304,11 @@ impl App {
             self.status = format!("{} stays: this project is open from it", name_of(from));
             return;
         }
-        if let Err(e) = files::rename(from, to) {
+        if let Err(e) = self.files.rename(from, to) {
             self.status = format!("{} not moved: {e}", name_of(from));
             return;
         }
+        let kept = self.locked.as_mut().map_or(Ok(()), |h| h.renamed(from, to));
         // the open file, unsaved changes and breakpoints go along
         self.source.relocate(|p| files::moved(p, from, to));
         self.tree_file = self.tree_file.take().map(|p| files::moved(&p, from, to));
@@ -942,19 +1318,238 @@ impl App {
             }
         }
         self.scan_files();
-        self.status = format!("{done}; #include lines and the build files are not changed");
+        self.git.stale();
+        self.status = match kept {
+            Ok(()) => format!("{done}; #include lines and the build files are not changed"),
+            Err(e) => format!("{done}, but at the server it will be a new file: {e}"),
+        };
+    }
+
+    // ---- git
+
+    fn poll_git(&mut self) {
+        let Some((job, result)) = self.git.poll(&self.cfg.source_root, &self.ctx) else { return };
+        let commit_next = std::mem::take(&mut self.commit_next);
+        match result {
+            Ok(done) => {
+                self.status = done;
+                match &job {
+                    git::Job::Commit(_) => self.commit_text.clear(),
+                    git::Job::NewWorktree { path, branch } => {
+                        let text = format!("{} has the branch {branch} checked out. This window stays where it is until you open it.", path.display());
+                        self.message = Some(Message { title: "Worktree made".into(), text, offer: Some(Offer::OpenWorktree(path.clone())) });
+                    }
+                    git::Job::Stage { .. } if commit_next => self.request = Some(Request::Menu(crate::palette::Mode::Commit)),
+                    _ => {}
+                }
+            }
+            Err(e) => {
+                self.status.clear();
+                self.cannot(job.failed(), e);
+            }
+        }
+        if job.changes_files() {
+            // the files on disk are others now
+            self.source.refresh();
+            self.scan_files();
+        }
+    }
+
+    pub(crate) fn cannot(&mut self, title: &str, text: String) {
+        self.message = Some(Message { title: title.into(), text, offer: None });
+    }
+
+    // Start a git command, and say so.
+    fn git_job(&mut self, job: git::Job) {
+        self.message = None;
+        self.status = job.doing().into();
+        self.git.start(job);
+    }
+
+    pub fn commit(&mut self) {
+        if !self.git.busy && !self.commit_text.trim().is_empty() {
+            self.git_job(git::Job::Commit(self.commit_text.clone()));
+        }
+    }
+
+    pub fn push(&mut self) {
+        if !self.git.busy {
+            self.git_job(git::Job::Push);
+        }
+    }
+
+    pub fn pull(&mut self) {
+        if !self.git.busy && self.files_may_change("Not pulled") {
+            self.git_job(git::Job::Pull);
+        }
+    }
+
+    pub fn switch_branch(&mut self, b: &git::Branch) {
+        if !b.current && !self.git.busy && self.files_may_change("Branch not switched") {
+            self.git_job(git::Job::Switch(b.clone()));
+        }
+    }
+
+    pub fn new_branch(&mut self, name: String) {
+        let at = self.branch_from.take().map(|c| c.id);
+        // here and now it changes no file
+        if !self.git.busy && (at.is_none() || self.files_may_change("Branch not made")) {
+            self.git_job(git::Job::NewBranch { name, at });
+        }
+    }
+
+    pub fn checkout(&mut self, c: &git::Commit) {
+        if !self.git.busy && self.files_may_change("Commit not checked out") {
+            self.git_job(git::Job::Checkout(c.id.clone()));
+        }
+    }
+
+    // Where a new worktree goes: beside the first one, named after it and the branch.
+    pub fn worktree_path(&self, branch: &str) -> Option<PathBuf> {
+        let first = &self.git.repo.as_ref()?.worktrees.first()?.path;
+        Some(first.with_file_name(format!("{}-{}", name_of(first), branch.replace(['/', '\\', ':'], "-"))))
+    }
+
+    pub fn new_worktree(&mut self, branch: String) {
+        if let Some(path) = self.worktree_path(&branch).filter(|_| !self.git.busy) {
+            self.git_job(git::Job::NewWorktree { path, branch });
+        }
+    }
+
+    pub fn new_stash(&mut self, message: String) {
+        if !self.git.busy && self.files_may_change("Not stashed") {
+            self.git_job(git::Job::NewStash(message));
+        }
+    }
+
+    pub fn unstash(&mut self, s: &git::Stash, delete: bool) {
+        if !self.git.busy && self.files_may_change("Stash not put back") {
+            self.git_job(git::Job::Unstash(s.clone(), delete));
+        }
+    }
+
+    pub fn drop_stash(&mut self, s: &git::Stash) {
+        let (text, branch) = s.parts();
+        let text = format!("\"{text}\", made on {branch} {}. Its changes are nowhere else, and this cannot be undone.", git::since(s.time));
+        self.message = Some(Message { title: "Delete this stash?".into(), text, offer: Some(Offer::DropStash(s.clone())) });
+    }
+
+    // Git is about to change files on disk: not under a debug session, unsaved changes or a build.
+    fn files_may_change(&mut self, title: &str) -> bool {
+        if !self.may_change(title) {
+            return false;
+        }
+        let dirty = self.source.dirty_files().len();
+        if dirty > 0 {
+            let files = if dirty == 1 { "One file has".to_string() } else { format!("{dirty} files have") };
+            self.cannot(title, format!("{files} unsaved changes here. Save or reload first: git is about to change files on disk."));
+        } else if self.build.running || self.chain.is_some() {
+            self.cannot(title, "Wait until the build or the programming is done: it reads the files on disk.".into());
+        } else {
+            return true;
+        }
+        false
+    }
+
+    // Open this project's file in another worktree.
+    pub fn open_worktree(&mut self, path: &Path) {
+        let Some(root) = self.git.repo.as_ref().map(|r| r.root.clone()).filter(|r| r != path) else { return };
+        let Ok(rel) = self.cfg.path.strip_prefix(&root).map(Path::to_path_buf) else {
+            self.cannot("Worktree not opened", format!("{} is not in the repository, so the other worktree has none of its own.", self.cfg.path.display()));
+            return;
+        };
+        let to = path.join(&rel);
+        if to.is_file() {
+            self.request = Some(Request::OpenPath(to));
+        } else {
+            let text = format!("The worktree {} has no {}: project files are often left out of git. MPSDE can copy this one there. Paths in it that lead to this worktree will lead to that one.", name_of(path), rel.display());
+            self.message = Some(Message { title: "No project in that worktree".into(), text, offer: Some(Offer::CopyProject(to)) });
+        }
+    }
+
+    pub fn accept(&mut self, o: Offer) {
+        match o {
+            Offer::CopyProject(to) => match self.copy_project(&to) {
+                Ok(()) => self.request = Some(Request::OpenPath(to)),
+                Err(e) => self.cannot("Project not copied", e),
+            },
+            Offer::OpenWorktree(path) => self.open_worktree(&path),
+            Offer::DropStash(s) if !self.git.busy => self.git_job(git::Job::DropStash(s)),
+            Offer::DropStash(_) => {}
+            // what was typed in it goes to the server first
+            Offer::Delete(p) if self.has_unsent() => self.delete_later(&p),
+            Offer::Delete(p) => self.delete_path(&p),
+            Offer::OpenMain => self.request = Some(Request::Branch(Ask::Open(None))),
+            Offer::Lock => self.request = Some(Request::Branch(Ask::Lock)),
+            Offer::StopDebugging => {
+                self.disconnect();
+                self.status = "debugging stopped: the files can be changed".into();
+            }
+        }
+    }
+
+    fn copy_project(&self, to: &Path) -> Result<(), String> {
+        let named = |e: std::io::Error| format!("{}: {e}", to.display());
+        let root = self.git.repo.as_ref().map(|r| r.root.clone()).ok_or("not in a git repository")?;
+        let rel = self.cfg.path.strip_prefix(&root).map_err(|e| e.to_string())?;
+        let there = to.ancestors().nth(rel.components().count()).ok_or("no such folder")?;
+        let text = std::fs::read_to_string(&self.cfg.path).map_err(|e| e.to_string())?;
+        // only whole folders: not /fw in /fw-old
+        let text = text.replace(&format!("{}/", root.display()), &format!("{}/", there.display()));
+        let mut f = std::fs::File::options().write(true).create_new(true).open(to).map_err(named)?;
+        std::io::Write::write_all(&mut f, text.as_bytes()).map_err(named)
+    }
+
+    // git add, and the opposite. A file with unsaved changes is saved first: git reads the disk.
+    pub fn stage(&mut self, add: Vec<PathBuf>, remove: Vec<PathBuf>) {
+        if self.git.busy || add.is_empty() && remove.is_empty() {
+            return;
+        }
+        for p in &add {
+            if self.source.is_dirty(p) && !self.save_file(p, false) {
+                return;
+            }
+        }
+        self.git_job(git::Job::Stage { add, remove });
     }
 
     // ---- toolbar actions
 
     // Program: write the firmware so that it stays on the chip and runs without the probe. A debug
     // session ends first, because MDB programs differently there (debug code, chip held by the probe).
+    // It builds first, unless the project says not to: what is on the chip is then what is in the
+    // editor.
     pub fn program(&mut self) {
-        if !self.can_program() {
+        self.program_with(false);
+    }
+
+    // `clean`: build everything again first, whatever the project says about building.
+    pub fn program_with(&mut self, clean: bool) {
+        if !self.can_program() || clean && !self.can_clean() {
             return;
         }
-        if !self.cfg.elf.is_file() {
-            self.status = format!("no firmware to program: {} is missing, build first", self.cfg.elf.display());
+        self.built_first = clean || self.cfg.build.builds_first();
+        if self.built_first {
+            self.chain = Some(Chain::FlashBuild);
+            self.start_build_with(clean);
+        } else if self.remote.is_some() {
+            self.chain = Some(Chain::FlashBuild);
+            self.build_remote(false, Then::Program);
+        } else {
+            self.flash();
+        }
+    }
+
+    pub(crate) fn flash(&mut self) {
+        self.chain = None;
+        let image = self.cfg.image();
+        if image.as_os_str().is_empty() {
+            self.status = self.cfg.no_build().unwrap_or_else(|| "no ELF set: Settings > Project".into());
+            return;
+        }
+        if !image.is_file() {
+            let why = if self.built_first { "the build did not make it" } else { "build first" };
+            self.status = format!("no firmware to program: {} is missing, {why}", image.display());
             return;
         }
         if self.mdb.is_some() {
@@ -986,7 +1581,7 @@ impl App {
 
     pub fn halt(&mut self) {
         if let Some(m) = &self.mdb {
-            m.urgent("Halt", true);
+            m.halt(true);
         }
     }
 
@@ -1019,18 +1614,29 @@ impl App {
     }
 
     pub fn debug(&mut self) {
-        if self.chain.is_some() || self.build.running {
+        self.debug_with(false);
+    }
+
+    pub fn debug_with(&mut self, clean: bool) {
+        if self.chain.is_some() || self.build.running || clean && !self.can_clean() {
             return;
         }
-        if self.cfg.build_command.is_empty() {
+        if let Some(why) = self.no_debug() {
+            self.status = why;
+            return;
+        }
+        if self.cfg.build.command.is_empty() && self.remote.is_some() {
+            self.chain = Some(Chain::Build);
+            self.build_remote(false, Then::Debug);
+        } else if self.cfg.build.command.is_empty() {
             self.debug_next();
         } else {
             self.chain = Some(Chain::Build);
-            self.start_build();
+            self.start_build_with(clean);
         }
     }
 
-    fn debug_next(&mut self) {
+    pub(crate) fn debug_next(&mut self) {
         if self.mdb.is_some() && (self.bp_stuck || self.session_outdated()) {
             self.disconnect();
         }
@@ -1053,8 +1659,32 @@ impl App {
         self.load();
     }
 
+    pub fn can_clean(&self) -> bool {
+        !self.cfg.build.command.is_empty() && self.cfg.build.clean_command().is_some()
+    }
+
     pub fn start_build(&mut self) {
-        if self.build.running || self.cfg.build_command.is_empty() || self.chain.is_some_and(Chain::flashing) {
+        self.start_build_with(false);
+    }
+
+    pub fn start_build_with(&mut self, clean: bool) {
+        if self.build.running || self.cfg.build.command.is_empty() || self.chain.is_some_and(Chain::flashing) {
+            return;
+        }
+        if self.remote.is_some() {
+            return self.build_remote(clean, Then::Build);
+        }
+        // the answer goes on with it
+        if self.locked_asks(clean) {
+            return;
+        }
+        self.run_build(clean);
+    }
+
+    pub(crate) fn run_build(&mut self, clean: bool) {
+        if self.cfg.file.build.is_automatic() && !crate::autobuild::has_code(&self.cfg.dir) {
+            self.status = format!("nothing to build: no .c file in {}", self.cfg.dir.display());
+            self.chain = None;
             return;
         }
         // the compiler reads the files on disk: build what the editor shows
@@ -1066,15 +1696,19 @@ impl App {
         self.build.running = true;
         self.build.lines.lock().unwrap().clear();
         *self.build.result.lock().unwrap() = None;
-        let cmd = self.cfg.build_command.clone();
+        let clean = self.cfg.build.clean_command().filter(|_| clean);
+        let commands: Vec<String> = clean.into_iter().chain([self.cfg.build.command.clone()]).collect();
         let dir = self.cfg.dir.clone();
         let lines = self.build.lines.clone();
-        let result = self.build.result.clone();
+        let done = self.build.result.clone();
         let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
+        let wake = ctx.clone();
+        // a remote project's folder stays until the build is over, also when the project is closed
+        let folder = self.remote.as_ref().map(|r| r.work.clone()).or_else(|| self.locked.as_ref().map(|h| h.work.clone()));
+        let run = move |cmd: &str| {
             lines.lock().unwrap().push(format!("$ {cmd}"));
-            let child = Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).current_dir(dir).env("PATH", build_path()).stdout(Stdio::piped()).spawn();
-            let ok = match child {
+            let child = Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).current_dir(&dir).env("PATH", build_path()).stdout(Stdio::piped()).spawn();
+            match child {
                 Ok(mut c) => {
                     for l in BufReader::new(c.stdout.take().unwrap()).lines().map_while(Result::ok) {
                         lines.lock().unwrap().push(l);
@@ -1086,14 +1720,32 @@ impl App {
                     lines.lock().unwrap().push(e.to_string());
                     false
                 }
-            };
-            *result.lock().unwrap() = Some(ok);
-            ctx.request_repaint();
+            }
+        };
+        std::thread::spawn(move || {
+            // a build after a failed clean would not be a clean one
+            let ok = commands.iter().all(|c| run(c));
+            drop(folder);
+            *done.lock().unwrap() = Some(ok);
+            wake.request_repaint();
         });
     }
 
     pub fn build_result(&self) -> Option<bool> {
         *self.build.result.lock().unwrap()
+    }
+
+    // The Build tab empty again; a build that is running goes on and adds its next lines.
+    pub fn clear_build(&mut self) {
+        self.build.lines.lock().unwrap().clear();
+        if !self.build.running {
+            *self.build.result.lock().unwrap() = None;
+        }
+    }
+
+    pub fn clear_console(&mut self) {
+        self.console_dropped += self.console.len();
+        self.console.clear();
     }
 
     fn poll_build(&mut self) {
@@ -1102,15 +1754,24 @@ impl App {
         }
         let Some(ok) = *self.build.result.lock().unwrap() else { return };
         self.build.running = false;
+        self.remote_built(ok);
         if ok {
             self.status = "build OK".into();
             self.reload_elf();
-            if self.chain == Some(Chain::Build) {
-                self.debug_next();
+            // a remote project has no ELF when it is opened: main() shows after the first build
+            if (self.remote.is_some() || self.locked.is_some())
+                && self.source.path.is_none()
+                && let Some((f, l)) = self.symbols.get("main").and_then(|s| self.lines.location(s.address))
+            {
+                self.source.show_line(&f, l);
+            }
+            match self.chain {
+                Some(Chain::Build) => self.debug_next(),
+                Some(Chain::FlashBuild) => self.flash(),
+                _ => {}
             }
         } else {
-            self.chain = None;
-            self.status = "build FAILED".into();
+            self.status = if self.chain.take() == Some(Chain::FlashBuild) { "build FAILED, nothing programmed" } else { "build FAILED" }.into();
         }
     }
 
@@ -1136,9 +1797,20 @@ impl App {
 
     // The notice's button: on in the project file, and with the next session in MDB.
     pub fn enable_software_breakpoints(&mut self) {
+        if self.remote.is_some() {
+            self.enable_remote_software_breakpoints();
+            self.notice = self.session_outdated().then_some(Notice::NewSession);
+            return;
+        }
+        if self.locked.is_some() {
+            self.enable_locked_software_breakpoints();
+            self.request = self.no_settings().is_none().then_some(Request::SoftwareBreakpointsOn);
+            self.notice = self.session_outdated().then_some(Notice::NewSession);
+            return;
+        }
         let mut file = self.cfg.file.clone();
         file.tool.software_breakpoints = true;
-        if let Err(e) = file.save(&self.cfg.path) {
+        if let Err(e) = file.save_to(&self.files, &self.cfg.path) {
             self.status = e;
             return;
         }
@@ -1396,15 +2068,40 @@ impl App {
         self.mods.dirty = true;
     }
 
+    pub fn is_icsp(&self) -> bool {
+        self.mdb.as_ref().is_some_and(|m| m.icsp().is_some())
+    }
+
+    // The call stack from OPEN-ICSP: addresses, the ELF knows what is there. XC8 gives every local
+    // a fixed address, so they are read from memory.
+    fn on_addresses(&mut self, at: &[u32]) {
+        let mut vars = Vec::new();
+        self.frames.clear();
+        for (i, a) in at.iter().enumerate() {
+            // a return address is the instruction after the call
+            let a = if i == 0 { *a } else { a.saturating_sub(1) };
+            let func = self.dwarf.function_at(a);
+            let place = func.and_then(|_| self.lines.location(a));
+            for (name, ty) in func.map(|f| self.dwarf.locals_of(f)).unwrap_or_default() {
+                if let Some(addr) = self.dwarf.variable(func, name).and_then(|v| v.address) {
+                    vars.push((i, name.to_string(), addr, ty));
+                }
+            }
+            let (file, line) = place.map_or((None, None), |(f, l)| (Some(f.to_string_lossy().into_owned()), Some(l)));
+            let at = file.as_ref().zip(line).map_or(String::new(), |(f, l)| format!(" at {f}:{l}"));
+            self.frames.push(Frame { text: format!("{} (){at}", func.map_or(format!("0x{a:x}"), String::from)), file, line, locals: Vec::new() });
+        }
+        if vars.is_empty() {
+            self.show_locals(vec![Vec::new(); at.len()]);
+        } else {
+            let list: Vec<String> = vars.iter().map(|(.., a, ty)| format!("0x{a:x},{}", self.dwarf.size_of(*ty).clamp(1, MAX_WATCH_BYTES))).collect();
+            self.send_quiet(format!("read {}", list.join(" ")), Tag::Locals(vars));
+        }
+    }
+
     // Locals as trees: MDB's values with the names from the function's types.
     fn build_locals(&mut self) {
-        let mut old = HashMap::new();
-        for (i, f) in self.locals.iter().enumerate() {
-            for n in f {
-                n.flatten(&format!("#{i}"), &mut old);
-            }
-        }
-        self.locals = self
+        let locals = self
             .frames
             .iter()
             .map(|f| {
@@ -1418,6 +2115,17 @@ impl App {
                     .collect()
             })
             .collect();
+        self.show_locals(locals);
+    }
+
+    fn show_locals(&mut self, locals: Vec<Vec<Node>>) {
+        let mut old = HashMap::new();
+        for (i, f) in self.locals.iter().enumerate() {
+            for n in f {
+                n.flatten(&format!("#{i}"), &mut old);
+            }
+        }
+        self.locals = locals;
         let mut new = HashMap::new();
         for (i, f) in self.locals.iter().enumerate() {
             for n in f {
@@ -1426,6 +2134,101 @@ impl App {
         }
         self.locals_changed = new.into_iter().filter(|(k, v)| old.get(k).is_some_and(|o| o != v)).map(|(k, _)| k).collect();
         self.mods.dirty = true;
+    }
+
+    // MDB prints a local's value but not where it is. Statics have an address in the ELF. Others are
+    // on the stack or in a core register, and on PIC24/dsPIC both are data memory: W0 to W15 are at
+    // 0x0 to 0x1E, and W14 points to the running function's frame. So the top frame's locals are
+    // found there, and each one can be edited once its memory holds the value MDB printed.
+    fn find_locals(&mut self) {
+        self.core_regs.clear();
+        if self.cfg.family == Some(Family::Pic16) && !self.at_entry() && !self.placed_locals().is_empty() {
+            self.send_quiet("x /rxh16 0x0", Tag::CoreRegs);
+        }
+    }
+
+    // Stopped on a function's first instruction: its frame does not exist yet.
+    fn at_entry(&self) -> bool {
+        let func = self.frames.first().and_then(|f| f.text.split(" (").next()).map(str::trim);
+        let entry = func.and_then(|f| self.symbols.get(f)).map(|s| s.address);
+        entry.is_some() && entry == self.stop.as_ref().map(|s| s.address)
+    }
+
+    // The top frame's locals that have no address yet: which one, its type and its place.
+    fn placed_locals(&self) -> Vec<(usize, TypeId, Place)> {
+        let (Some(f), Some(nodes)) = (self.frames.first(), self.locals.first()) else { return Vec::new() };
+        let func = f.text.split(" (").next().map(str::trim);
+        let twice = |n: &Node| nodes.iter().filter(|m| m.name == n.name).count() > 1;
+        let var = |n: &Node| self.dwarf.variable(func, &n.name).filter(|v| v.address.is_none());
+        nodes.iter().enumerate().filter(|(_, n)| !twice(n)).filter_map(|(i, n)| var(n).and_then(|v| Some((i, v.ty, v.place?)))).collect()
+    }
+
+    // `base`: the frame from W14, for locals the ELF gives from the frame.
+    fn address_of(&self, p: Place, base: i32) -> Option<u32> {
+        let reg = |n: u32| self.core_regs.get(n as usize).copied();
+        match p {
+            Place::Reg(n) if n < 16 => Some(n * 2),
+            Place::Reg(_) => None,
+            Place::Based(n, o) => reg(n)?.checked_add_signed(o),
+            Place::Frame(o) => reg(14)?.checked_add_signed(base + o),
+        }
+    }
+
+    fn read_stack(&mut self) {
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for (_, ty, p) in self.placed_locals() {
+            let size = self.dwarf.size_of(ty);
+            for base in FRAME_BASES {
+                spans.extend(self.address_of(p, base).filter(|_| !matches!(p, Place::Reg(_))).map(|a| (a, a + size)));
+            }
+        }
+        // registers only: they are here already
+        let Some(start) = spans.iter().map(|s| s.0 & !1).min() else {
+            let regs = to_bytes(&self.core_regs, 2);
+            return self.place_locals(0, &regs);
+        };
+        let end = spans.iter().map(|s| s.1).max().unwrap_or(start).min(start + MAX_WATCH_BYTES);
+        self.send_quiet(format!("x /rxh{} 0x{start:x}", (end - start).div_ceil(2)), Tag::Stack(start));
+    }
+
+    // The stack was read: give the locals whose memory holds the value MDB printed their addresses.
+    fn place_locals(&mut self, start: u32, stack: &[u8]) {
+        let regs = to_bytes(&self.core_regs, 2);
+        let placed = self.placed_locals();
+        let read = |ty: TypeId, p: Place, base: i32| {
+            let addr = self.address_of(p, base)?;
+            let (from, bytes) = if matches!(p, Place::Reg(_)) { (0, &regs[..]) } else { (start, stack) };
+            let at = addr.checked_sub(from)? as usize;
+            Some(self.dwarf.decode("", ty, bytes.get(at..at + self.dwarf.size_of(ty) as usize)?, addr))
+        };
+        // from the frame: the distance from W14 at which the most of them have their values, if that
+        // is at least half of them and no other distance does as well
+        let framed: Vec<_> = placed.iter().filter(|(.., p)| matches!(p, Place::Frame(_))).collect();
+        let base = self.frame_base.or_else(|| {
+            let fits = |b: i32| framed.iter().filter(|(i, ty, p)| read(*ty, *p, b).is_some_and(|m| self.locals[0][*i].same_as(&m))).count();
+            let counts = FRAME_BASES.map(|b| (fits(b), b));
+            let most = counts.iter().max_by_key(|c| c.0).filter(|c| c.0 > 0 && c.0 * 2 >= framed.len())?;
+            (counts.iter().filter(|c| c.0 == most.0).count() == 1).then_some(most.1)
+        });
+        let found: Vec<(usize, Node)> = placed
+            .iter()
+            .filter(|(.., p)| base.is_some() || !matches!(p, Place::Frame(_)))
+            .filter_map(|&(i, ty, p)| Some((i, read(ty, p, base.unwrap_or(0))?)))
+            .collect();
+        self.frame_base = base;
+        for (i, mem) in found {
+            self.locals[0][i].take_edits(&mem);
+        }
+    }
+
+    // Why a value of the locals cannot be changed.
+    pub fn fixed_reason(&self) -> &'static str {
+        match self.cfg.family {
+            _ if self.frame > 0 => "Only locals of the top function in the call stack can be changed here",
+            Some(Family::Pic16) if self.at_entry() => "The function has only just been entered: step once to change its locals",
+            Some(Family::Pic16) => "The build does not say where this local is stored right now (optimized code), so it cannot be changed",
+            _ => "MDB does not say where this local is stored on this chip, so it cannot be changed. Static and global variables can",
+        }
     }
 
     // ---- mods
@@ -1566,7 +2369,7 @@ impl App {
             self.status = "halt the target to change a value".into();
             return;
         }
-        let value = match self.dwarf.encode(edit, text) {
+        let value = match dwarf::encode(edit, text) {
             Ok(v) => v,
             Err(e) => {
                 self.status = format!("edit: {e}");
@@ -1605,7 +2408,7 @@ impl App {
             self.sample.last = Instant::now();
             self.sample.active = Some(Instant::now());
             if let Some(m) = &self.mdb {
-                m.urgent("Halt", false);
+                m.halt(false);
             }
         }
     }
@@ -1743,6 +2546,10 @@ impl App {
 
 const MAX_WATCH_BYTES: u32 = 4096;
 
+// How far from W14 a PIC24/dsPIC function's frame can begin: a call pushes the return address
+// (4 bytes) and LNK the old W14 (2), and the stack grows up.
+const FRAME_BASES: [i32; 7] = [0, -2, -4, -6, -8, -10, -12];
+
 const BP_STUCK: &str = "MDB refused a breakpoint: the chip has no more, and breakpoints cannot change in this session. Press Debug to start a new one";
 
 fn name_of(p: &Path) -> String {
@@ -1757,7 +2564,7 @@ fn hwtool_command(tool: &str, programmer: bool) -> String {
 
 // Opened from Finder or Spotlight the app gets only /usr/bin:/bin:/usr/sbin:/sbin;
 // build scripts often need Homebrew's tools too.
-fn build_path() -> String {
+pub fn build_path() -> String {
     let mut path = std::env::var("PATH").unwrap_or_default();
     for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
         if !path.split(':').any(|p| p == extra) {
@@ -1798,6 +2605,12 @@ fn changed_paths(old: &Node, new: &Node, prefix: &str) -> HashSet<String> {
     old.flatten(prefix, &mut a);
     new.flatten(prefix, &mut b);
     b.into_iter().filter(|(k, v)| a.get(k).is_some_and(|o| o != v)).map(|(k, _)| k).collect()
+}
+
+// The reason, when the tool gives one in a line of its own (OPEN-ICSP does).
+fn program_failed(lines: &[String]) -> String {
+    let why = lines.iter().find_map(|l| l.strip_prefix("Program failed: "));
+    why.map_or("programming failed, see the console".into(), |w| format!("programming failed: {w}"))
 }
 
 fn first_word(lines: &[String]) -> u32 {
@@ -2046,6 +2859,191 @@ done
         assert!(!f.shows("Software breakpoints are on") && f.app.notice.is_none());
     }
 
+    // MDB prints locals without saying where they are: found on the stack and in the registers.
+    #[test]
+    fn locals_on_the_stack_get_an_address_when_the_memory_agrees() {
+        let mut f = Fake::new("stack", 1);
+        let a = &mut f.app;
+        a.cfg.family = Some(Family::Pic16);
+        let var = |off: u32, name: &str, ty: u32, at: &str| format!(" <2><{off:x}>: Abbrev Number: 3 (DW_TAG_variable)\n    <1>   DW_AT_name        : {name}\n    <1>   DW_AT_type        : <0x{ty:x}>\n    <1>   DW_AT_location    : 2 byte block: 0 0 \t({at})\n");
+        let elf = |frame: &str, i: &str| {
+            Dwarf::parse(&[
+                " <1><10>: Abbrev Number: 1 (DW_TAG_base_type)\n    <1>   DW_AT_name        : int\n    <1>   DW_AT_byte_size   : 2\n    <1>   DW_AT_encoding    : 5\t(signed)\n".to_string(),
+                " <1><11>: Abbrev Number: 4 (DW_TAG_structure_type)\n    <1>   DW_AT_name        : pt\n    <1>   DW_AT_byte_size   : 4\n <2><12>: Abbrev Number: 5 (DW_TAG_member)\n    <1>   DW_AT_name        : x\n    <1>   DW_AT_type        : <0x10>\n    <1>   DW_AT_data_member_location: 0\n <2><13>: Abbrev Number: 5 (DW_TAG_member)\n    <1>   DW_AT_name        : y\n    <1>   DW_AT_type        : <0x10>\n    <1>   DW_AT_data_member_location: 2\n".to_string(),
+                format!(" <1><20>: Abbrev Number: 2 (DW_TAG_subprogram)\n    <1>   DW_AT_name        : step\n    <1>   DW_AT_frame_base  : 1 byte block: 0 \t({frame})\n"),
+                var(0x30, "i", 0x10, i),
+                var(0x40, "p", 0x11, "DW_OP_fbreg: 8"),
+                var(0x50, "r", 0x10, "DW_OP_reg2 (r2)"),
+                var(0x60, "wrong", 0x10, "DW_OP_breg14 (r14): 20"),
+            ].concat())
+        };
+        let edits = |a: &App| -> Vec<Option<u32>> {
+            let mut v = Vec::new();
+            for n in &a.locals[0] {
+                n.visit("", &mut |_, n| if n.children.is_empty() { v.push(n.edit.as_ref().map(|e| e.addr)) });
+            }
+            v
+        };
+        let mut stop = |frame: &str, i: &str, shift: usize| {
+            a.dwarf = elf(frame, i);
+            a.frame_base = None;
+            let local = |n: &str, v: &str| (n.to_string(), v.to_string());
+            a.frames = vec![Frame { text: "step () ".into(), locals: vec![local("i", "-3"), local("p", "{ 7 300 }"), local("r", "258"), local("wrong", "9")], ..Default::default() }];
+            a.build_locals();
+            assert_eq!(edits(a), [None; 5], "not before the memory was read");
+            a.core_regs = vec![0; 16];
+            (a.core_regs[2], a.core_regs[14]) = (258, 0x1010);
+            // from 0x1000: i at 0x1014, p at 0x1018 (both moved by `shift`)
+            let mut stack = vec![0u8; 64];
+            stack[0x14 - shift..0x16 - shift].copy_from_slice(&(-3i16).to_le_bytes());
+            stack[0x18 - shift..0x1C - shift].copy_from_slice(&[7, 0, 0x2C, 1]);
+            a.place_locals(0x1000, &stack);
+            edits(a)
+        };
+        // XC16: the frame is W14. The memory of `wrong` holds something else, so it stays as it is
+        assert_eq!(stop("DW_OP_reg14 (r14)", "DW_OP_fbreg: 4", 0), [Some(0x1014), Some(0x1018), Some(0x101A), Some(4), None]);
+        // a newer ELF: the frame starts before the return address, which the values tell
+        assert_eq!(stop("DW_OP_call_frame_cfa", "DW_OP_fbreg: 4", 6), [Some(0x100E), Some(0x1012), Some(0x1014), Some(4), None]);
+        assert_eq!(a.frame_base, Some(-6));
+        assert_eq!(a.fixed_reason().split(':').next(), Some("The build does not say where this local is stored right now (optimized code), so it cannot be changed"));
+        // on the function's first instruction W14 is still the caller's
+        a.stop = Some(Stop::default());
+        assert!(!a.at_entry());
+    }
+
+    #[test]
+    fn program_builds_first_and_stops_when_the_build_fails() {
+        let mut f = Fake::new("build-program", 1);
+        f.app.cfg.build.command = "echo x > t.elf".into();
+        f.app.program();
+        assert_eq!(f.app.chain, Some(Chain::FlashBuild));
+        f.until("programming", |a| a.chain.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        assert!(f.dir.join("t.elf").is_file() && f.log().contains("Hwtool pickit5 -p"));
+        // a failed build leaves the chip alone, and an open session too
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        f.app.cfg.build.command = "false".into();
+        f.app.program();
+        f.until("the build", |a| a.chain.is_none() && !a.build.running);
+        assert_eq!(f.app.status, "build FAILED, nothing programmed");
+        assert!(f.app.mdb.is_some());
+        assert_eq!(f.log().matches("Program ").count(), 1);
+        // switched off in the project: straight to the chip
+        f.app.cfg.build.build_before_program = Some(false);
+        f.app.program();
+        assert_eq!(f.app.chain, Some(Chain::FlashConnect));
+        f.until("programming", |a| a.chain.is_none());
+        assert_eq!(f.log().matches("Program ").count(), 2);
+    }
+
+    #[test]
+    fn clean_and_build_runs_both_and_stops_when_the_first_fails() {
+        let mut f = Fake::new("clean", 1);
+        let set = |a: &mut App, clean: &str| {
+            a.cfg.build.command = "cat old.o; echo built # really".into();
+            a.cfg.build.clean = Some(clean.into());
+        };
+        std::fs::write(f.dir.join("old.o"), "old\n").unwrap();
+        let lines = |f: &mut Fake, clean: bool| {
+            f.app.start_build_with(clean);
+            f.until("the build", |a| !a.build.running);
+            f.app.build.lines.lock().unwrap().join("|")
+        };
+        set(&mut f.app, "rm old.o; exit 3");
+        assert_eq!(lines(&mut f, false), "$ cat old.o; echo built # really|old|built");
+        assert_eq!(lines(&mut f, true), "$ rm old.o; exit 3");
+        assert_eq!(f.app.build_result(), Some(false));
+        set(&mut f.app, "rm -f old.o");
+        assert!(lines(&mut f, true).starts_with("$ rm -f old.o|$ cat old.o; echo built # really|cat: "));
+        f.app.clear_build();
+        assert!(f.app.build.lines.lock().unwrap().is_empty() && f.app.build_result().is_none());
+        // Program with a clean build builds even when the project says not to
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        f.app.cfg.build.build_before_program = Some(false);
+        f.app.program_with(true);
+        assert_eq!(f.app.chain, Some(Chain::FlashBuild));
+        f.until("programming", |a| a.chain.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        // no way to clean: nothing starts
+        f.app.cfg.build.clean = None;
+        f.app.debug_with(true);
+        assert!(!f.app.can_clean() && f.app.chain.is_none() && !f.app.build.running);
+    }
+
+    #[test]
+    fn open_icsp_is_a_choice_in_the_project() {
+        let mut f = Fake::new("icsp", 1);
+        let path = f.dir.join("t.mpsde");
+        // MDB unless the project says otherwise, and then nothing about it is in the file
+        assert_eq!((f.app.cfg.debugger, f.app.cfg.tool.as_str()), (DebugWith::Mdb, "pickit5"));
+        let mut file = f.app.cfg.file.clone();
+        file.save(&path).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("debugger"));
+        file.tool.debugger = DebugWith::OpenIcsp;
+        (file.tool.power_target, file.tool.hwtool) = (true, "snap".into());
+        file.save(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("debugger = \"openicsp\""));
+        // a running MDB session needs a new one; the box never powers the target
+        f.app.connect();
+        f.until("connection", |a| a.target == Target::Halted);
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!((cfg.tool.as_str(), cfg.power_target, cfg.file.tool.hwtool.as_str()), ("OPEN-ICSP", false, "snap"));
+        f.app.set_config(cfg);
+        assert!(f.app.session_outdated() && !f.app.is_icsp());
+        assert_eq!((f.app.hw_bps, f.app.sw_support), (Some(1), Some(true)));
+        f.app.disconnect();
+        assert_eq!(f.app.setup_commands(), ["Device PIC16F18877", "set debugoptions.useswbreakpoints false"]);
+        // a chip it can program but not debug: Debug says so and starts nothing
+        f.app.cfg.device = "PIC18F47Q10".into();
+        f.app.cfg.build.command = "touch built".into();
+        f.app.debug();
+        assert!(f.app.status.contains("not debug it") && f.app.chain.is_none() && f.app.mdb.is_none(), "{}", f.app.status);
+        f.app.connect();
+        assert!(f.app.mdb.is_none() && f.app.can_program() && !f.dir.join("built").exists());
+    }
+
+    #[test]
+    fn files_stay_as_they_are_during_a_debug_session() {
+        let mut f = Fake::new("locked", 1);
+        let a = f.dir.join("a.c");
+        std::fs::write(&a, "one\n").unwrap();
+        std::fs::write(f.dir.join("t.elf"), "").unwrap();
+        assert!(!f.app.debugging());
+        // from the build on, and what the editor has is still saved for it
+        f.app.source.open(&a);
+        f.app.source.buf.text = "two\n".into();
+        f.app.cfg.build.command = "sleep 0.2".into();
+        f.app.debug();
+        assert!(f.app.chain == Some(Chain::Build) && f.app.debugging());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "two\n");
+        f.until("the debug session", |a| a.mdb.is_some() && a.chain.is_none());
+        f.app.rename_path(&a, "b.c");
+        assert_eq!(f.app.message.as_ref().unwrap().title, "Cannot rename a.c");
+        f.app.move_into(&a, &f.dir.join("src"));
+        assert_eq!(f.app.message.as_ref().unwrap().title, "Cannot move a.c");
+        f.app.create(&Creating { dir: f.dir.clone(), folder: false, name: "n.c".into() });
+        f.app.accept(Offer::Delete(a.clone()));
+        assert!(a.exists() && !f.dir.join("n.c").exists());
+        assert_eq!(f.app.message.as_ref().unwrap().title, "Cannot delete a.c");
+        assert!(!f.app.files_may_change("Not pulled") && f.shows("Not pulled") && f.shows("Stop debugging"));
+        // the button ends the session, and the message goes with it
+        f.app.accept(Offer::StopDebugging);
+        assert!(f.app.mdb.is_none() && !f.app.debugging() && !f.shows("Not pulled") && f.app.message.is_none());
+        f.app.rename_path(&a, "b.c");
+        assert!(f.dir.join("b.c").exists(), "{}", f.app.status);
+        // Program is no debug session
+        f.app.cfg.build.command.clear();
+        f.app.program();
+        assert!(f.app.chain == Some(Chain::FlashConnect) && !f.app.debugging());
+        f.until("programming", |a| a.mdb.is_none());
+        // a build that fails leaves no session behind
+        f.app.cfg.build.command = "false".into();
+        f.app.debug();
+        f.until("the build", |a| !a.build.running);
+        assert!(!f.app.debugging());
+    }
+
     #[test]
     fn program_lets_the_chip_run() {
         let mut f = Fake::new("program", 1);
@@ -2055,5 +3053,64 @@ done
         assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
         let log = f.log();
         assert!(log.find("set HoldInReset false").unwrap() < log.find("Hwtool pickit5 -p").unwrap(), "{log}");
+    }
+
+    #[test]
+    fn it_says_when_two_windows_left_different_changes() {
+        let mut f = Fake::new("versions", 1);
+        let (a, copies) = (f.dir.join("a.c"), f.dir.join("unsaved"));
+        std::fs::write(&a, "a\n").unwrap();
+        let open = |text: &str| {
+            let mut app = App::new(Config::load(&f.dir.join("t.mpsde")).unwrap(), egui::Context::default());
+            app.restore_unsaved_in(&copies);
+            app.source.open(&a);
+            app.source.buf.text = text.into();
+            app.source.on_edit();
+            app.source.write_backup();
+            app
+        };
+        let both = (open("one\n"), open("two\n"));
+        assert!(both.1.message.is_none() && !both.1.status.contains("unsaved"), "{}", both.1.status);
+        drop(both);
+        f.app.restore_unsaved_in(&copies);
+        let m = f.app.message.take().unwrap();
+        assert!(m.title.starts_with("Two versions") && m.text.contains("changes in a.c.") && f.app.status.contains("back in 1 file"), "{} {}", m.text, f.app.status);
+        // no place for a copy: said, not silent
+        f.app.restore_unsaved_in(&a);
+        assert!(f.app.message.take().unwrap().title.contains("not kept safe"));
+    }
+
+    #[test]
+    fn an_automatic_build_needs_a_c_file() {
+        let mut f = Fake::new("automatic", 1);
+        let mut file = f.app.cfg.file.clone();
+        file.build.elf.clear();
+        let set = |f: &mut Fake, file: &crate::project::ProjectFile| {
+            let path = f.dir.join("t.mpsde");
+            f.app.set_config(Config::resolve(file.clone(), &path));
+        };
+        // no compiler for it: says so instead of naming an empty path
+        file.pic = "PIC99X1".into();
+        set(&mut f, &file);
+        f.app.program();
+        assert!(f.app.status.contains("PIC99X1 is not a PIC") && f.app.chain.is_none(), "{}", f.app.status);
+        // a compiler that writes down how it was called
+        let bin = f.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("xc8-cc"), "#!/bin/sh\necho \"$@\" > build/app.elf\n").unwrap();
+        std::fs::set_permissions(bin.join("xc8-cc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        file.pic = "PIC16F18877".into();
+        file.paths.toolchain_bin = Some("bin".into());
+        file.paths.pack = Some("pack".into());
+        file.build.defines = vec!["RATE=5".into()];
+        set(&mut f, &file);
+        f.app.program();
+        assert!(f.app.status.starts_with("nothing to build: no .c file in") && f.app.chain.is_none(), "{}", f.app.status);
+        std::fs::write(f.dir.join("main.c"), "").unwrap();
+        f.app.program();
+        f.until("programming", |a| a.chain.is_none());
+        assert!(f.app.status.starts_with("programmed"), "{}", f.app.status);
+        let args = std::fs::read_to_string(f.dir.join("build/app.elf")).unwrap();
+        assert!(args.contains("-mcpu=16F18877") && args.contains("-DRATE=5") && args.contains("main.c -o build/app.elf"), "{args}");
     }
 }

@@ -60,11 +60,13 @@ pub struct Btn<'a> {
     chevron: bool,
     bold: bool,
     quiet: bool,
+    corners: CornerRadius,
+    small_icon: bool,
 }
 
 impl<'a> Btn<'a> {
     pub fn new(label: &'a str) -> Self {
-        Btn { icon: None, label, name: label, after: "", look: Look::Ghost, color: None, height: 28.0, width: None, max_width: f32::INFINITY, enabled: true, busy: false, chevron: false, bold: false, quiet: false }
+        Btn { icon: None, label, name: label, after: "", look: Look::Ghost, color: None, height: 28.0, width: None, max_width: f32::INFINITY, enabled: true, busy: false, chevron: false, bold: false, quiet: false, corners: CornerRadius::same(RADIUS), small_icon: false }
     }
     // icon only; `name` is what screen readers say
     pub fn icon_only(icon: Icon, name: &'a str) -> Self {
@@ -125,6 +127,16 @@ impl<'a> Btn<'a> {
         self.bold = true;
         self
     }
+    // The button and next to it a small one with an arrow, for a menu of its other ways. Gives both.
+    pub fn split(mut self, ui: &mut Ui, on: bool, name: &str) -> (Response, Response) {
+        let mut arrow = Btn { icon: Some(Icon::ChevronDown), name, look: self.look, height: self.height, width: Some(17.0), enabled: on, small_icon: true, ..Btn::new("") };
+        self.corners = CornerRadius { ne: 0, se: 0, ..self.corners };
+        arrow.corners = CornerRadius { nw: 0, sw: 0, ..arrow.corners };
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
+        let r = self.show(ui);
+        ui.spacing_mut().item_spacing.x = gap;
+        (r, arrow.show(ui))
+    }
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
         self
@@ -158,10 +170,10 @@ impl<'a> Btn<'a> {
             Look::Ghost => None,
         };
         if let Some(f) = fill {
-            p.rect_filled(rect, CornerRadius::same(RADIUS), f);
+            p.rect_filled(rect, self.corners, f);
         }
         if self.look == Look::Line {
-            p.rect_stroke(rect, CornerRadius::same(RADIUS), Stroke::new(1.0, c.line2), StrokeKind::Inside);
+            p.rect_stroke(rect, self.corners, Stroke::new(1.0, c.line2), StrokeKind::Inside);
         }
         focus_ring(ui, rect, &resp, RADIUS);
         let color = if !self.enabled {
@@ -175,7 +187,7 @@ impl<'a> Btn<'a> {
         let y = rect.center().y;
         let mut x = if content + pad * 2.0 > w && !icon_only { rect.left() + pad } else { rect.center().x - content / 2.0 };
         if has_icon {
-            let r = icon_rect(pos2(x + 8.0, y), 16.0);
+            let r = icon_rect(pos2(x + 8.0, y), if self.small_icon { 11.0 } else { 16.0 });
             if self.busy {
                 spinner(ui, &p, r.center(), 5.5, color);
             } else if let Some(i) = self.icon {
@@ -198,6 +210,63 @@ impl<'a> Btn<'a> {
         }
         resp
     }
+}
+
+// A button that shows what is chosen and opens a menu of the others. Its text ends in … when it is
+// longer than the button.
+pub fn dropdown(ui: &mut Ui, icon: Icon, label: &str, width: f32, busy: bool) -> Response {
+    let c = theme::c();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let fill = if resp.is_pointer_button_down_on() { c.press } else if resp.hovered() { c.hover } else { c.raised };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(1.0, c.line2), StrokeKind::Inside);
+    focus_ring(ui, rect, &resp, RADIUS);
+    let y = rect.center().y;
+    let at = icon_rect(pos2(rect.left() + 14.0, y), 14.0);
+    if busy {
+        spinner(ui, p, at.center(), 5.0, c.tx2);
+    } else {
+        icons::paint(p, at, icon, c.tx2);
+    }
+    icons::paint(p, icon_rect(pos2(rect.right() - 12.0, y), 11.0), Icon::ChevronDown, c.tx2);
+    let text = elided(ui, label, &theme::medium(11.0), rect.width() - 46.0);
+    ui.painter().text(pos2(rect.left() + 25.0, y), Align2::LEFT_CENTER, text, theme::medium(11.0), c.tx);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+// The first row of a menu: + and what it makes.
+pub fn new_row(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    let c = theme::c();
+    let (row, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), if enabled { Sense::click() } else { Sense::hover() });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if r.hovered() && enabled {
+        ui.painter().rect_filled(row, 5.0, c.hover);
+    }
+    let color = if enabled { c.tx } else { c.tx3 };
+    icons::paint(ui.painter(), icon_rect(pos2(row.left() + 17.0, row.center().y), 13.0), Icon::Plus, color);
+    ui.painter().text(pos2(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, label, theme::medium(12.0), color);
+    if r.clicked() {
+        ui.close();
+    }
+    r.clicked()
+}
+
+// The width at which a dropdown shows all of its text.
+pub fn dropdown_w(ui: &Ui, label: &str) -> f32 {
+    text_w(ui, label, &theme::medium(11.0)) + 47.0
+}
+
+// `text`, or as much of it as fits and …
+pub fn elided(ui: &Ui, text: &str, font: &FontId, width: f32) -> String {
+    if text_w(ui, text, font) <= width {
+        return text.to_string();
+    }
+    let mut t: String = text.to_string();
+    while !t.is_empty() && text_w(ui, &format!("{t}…"), font) > width {
+        t.pop();
+    }
+    format!("{}…", t.trim_end())
 }
 
 // 1 pt separator between toolbar groups.
@@ -315,18 +384,6 @@ pub fn state(ui: &mut Ui, kind: State, label: &str, extra: Option<&str>) -> Resp
         p.text(pos2(x + tw + 8.0, y), Align2::LEFT_CENTER, e, xfont, fg);
     }
     icons::paint(p, icon_rect(pos2(rect.right() - 16.0, y), 12.0), Icon::ChevronDown, fg);
-    resp
-}
-
-// The red label shown while the probe powers the board. Never shortened.
-pub fn power_label(ui: &mut Ui, text: &str) -> Response {
-    let font = theme::bold(12.0);
-    let tw = text_w(ui, text, &font);
-    let (rect, resp) = ui.allocate_exact_size(vec2(8.0 + 16.0 + 6.0 + tw + 10.0, 28.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(RADIUS), theme::c().pwr);
-    icons::paint(p, icon_rect(pos2(rect.left() + 16.0, rect.center().y), 16.0), Icon::Bolt, Color32::WHITE);
-    p.text(pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, text, font, Color32::WHITE);
     resp
 }
 
